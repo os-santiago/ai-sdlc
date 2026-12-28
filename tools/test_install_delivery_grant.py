@@ -521,7 +521,7 @@ class LocalGateOrderTests(DeliveryGrantHarness):
         class Reached(Exception):
             pass
 
-        def gate(state, args, rotation_=None, reader=None, uid=None, contents=None):
+        def gate(state, args, rotation_=None, reader=None, uid=None, contents=None, authority=None):
             seen.append((reader is not None, uid, contents))
             if reader is not None:
                 self.assertTrue(callable(reader.run) and reader.kubectl and reader.helm)
@@ -558,8 +558,8 @@ class CollisionCoverageTests(DeliveryGrantHarness):
     """Audit item 4: every granted target's production, module names, every
     module."""
 
-    restore_plan = harness.RestoreTests.restore_plan
-    restored = harness.RestoreTests.restored
+    restore_plan = harness.RestoreHelpers.restore_plan
+    restored = harness.RestoreHelpers.restored
 
     def test_an_earlier_granted_target_still_running_collides(self):
         self.confirmed(target=OTHER, manifest=self.granted(deployment='rest-fights', node_port=30085))
@@ -692,8 +692,8 @@ class ReviewFollowUpTests(DeliveryGrantHarness):
         (self.state / rotation.HISTORY / 'zz-broken.json').unlink()
         self.assert_delivery_kept(self.planned(target=THIRD, manifest=path)['plan'])
 
-    restore_plan = harness.RestoreTests.restore_plan
-    restored = harness.RestoreTests.restored
+    restore_plan = harness.RestoreHelpers.restore_plan
+    restored = harness.RestoreHelpers.restored
 
     def test_a_second_rotation_to_a_target_keeps_the_first_manifest_verifiable(self):
         self.confirmed(target=OTHER, manifest=self.granted(deployment='rest-fights', node_port=30085))

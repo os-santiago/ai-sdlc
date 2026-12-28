@@ -1022,8 +1022,8 @@ and `./install.sh openshift repository status --config FILE` show the bound repo
 - **What keeps running:** the plan's `residual` lists what a dropped option leaves installed. For example, the
   vulnerability intake keeps filing issues in the home repository, and they wait for the return home. External
   review and delivery are chart-rendered, so the upgrade removes them.
-- **Tests:** `tools/test_install_repository_rotate.py` runs every phase against stubbed kubectl, helm, podman and
-  gh. It covers each refusal, the happy path, A→B→A and B→C→A restores, a crash and resume at each phase of a
+- **Tests:** `tools/test_install_repository_rotate.py` (with `tools/test_install_repository_restore.py` for the
+  restores) runs every phase against stubbed kubectl, helm, podman and gh. It covers each refusal, the happy path, A→B→A and B→C→A restores, a crash and resume at each phase of a
   rotation and of a restore, a canary sentinel that never reaches an output, argument or state file, and the plan's
   determinism. The migrator's two commands run against a real database in
   `runtime/k8s/components/migrator/cmd/repository_disconnect_test.go`; the live A→B→A run is #1645.
@@ -1136,7 +1136,7 @@ which only `repository allowlist` changes, one recorded revision at a time.
 - **Tests:** real-database tests are in `runtime/k8s/internal/store/repository_allowlist_test.go` (including the
   TRUNCATE guards read on a freshly migrated database, before any fixture) and
   `runtime/k8s/components/migrator/cmd/repository_allowlist_test.go`. The upgrade fence admits a source
-  without 0098 (`RepositoryAllowlistMigrations`). `tools/test_install_repository_rotate.py` covers the command
+  without 0098 (`RepositoryAllowlistMigrations`). `tools/test_install_repository_allowlist.py` covers the command
   (`AllowlistCommandTests`), the rotation's consumption, refusals and resume (`AllowlistRotationTests`), parity of
   the front doors and the installer identity.
 
@@ -1169,6 +1169,7 @@ which only `repository allowlist` changes, one recorded revision at a time.
   uses:
   - the installed (departing) manifest;
   - the recorded home binding's manifest;
+  - each earlier home's binding a set-home left (its recorded binding, and the bindings moved to `bindings/epoch-<n>/`, §6.13);
   - the validated manifest of every finished rotation that kept a grant (A to B granted, B to home, home to C: B's
     production still runs), its digest verified. Phase 0 writes each validated manifest to a path named by its
     digest, so a later rotation to the same target never overwrites an earlier one.
@@ -1456,6 +1457,105 @@ installer commands are S8b.
 - Tests: `internal/store/repository_home_test.go` (genesis G1/G2, the lifecycle, every refusal with its admitted
   twin, the exclusion both ways, the evaluation owner, a broken chain, the table guards) and
   `components/migrator/cmd/repository_home_test.go`.
+
+### 6.13 Repository home: `repository home --init` and `repository set-home` (#1757 S8b)
+
+S8b is the installer half of S8 (design v1 to v1.3 on #1757): the home reader and its local cache, the genesis
+command, the set-home operation, its markers and holds. The database half (migration 0105, the store and the
+five migrator operations) is S8a (§6.12).
+
+**The home reader.** Once a chain exists, the database head decides the home; the configuration file is only a
+cross-check and never moves it. The local file `repository-home.json` becomes a cache
+(`ai-sdlc.repository-home/v2`: repository, epoch, head digest), compared case-insensitively. A cache that names
+another repository or digest refuses `home-cache-disagrees`; a cache ahead of the head (a database restored from
+a backup) refuses `home-rolled-back`. A v1 file is accepted only as the genesis cross-check. "No chain" is read
+only from a migrator that knows 0105: an older migrator, any error, an invalid answer or an unreadable cache
+refuses `home-unverified` (C3). Readers write nothing; the validate phases of rotate, connect and disconnect
+rebuild a missing cache from the head and write v1 only while no chain exists.
+
+**`./install.sh repository home --config LOCAL.json --init --reason TEXT (--plan | --confirm TOKEN)`** records
+the genesis (epoch 1). G1: no connection record in the database and no local rotation evidence (served record,
+bindings, history, abandoned, closed connect or set-home records; C7). G2: the newest connected record names
+the live policy repository, as does a local served record when present. A built-in evaluation repository, a
+reference installation, an unbound installation, an active connect plan or a set-home marker refuse. A repeat
+of the same genesis only rewrites the cache.
+
+**`./install.sh repository set-home --config LOCAL.json [--end-home-work] (--plan | --confirm TOKEN [--resume])`**
+makes the repository the installation serves (connected and allowlisted, its reviewed manifest pinned) the new
+home. The configuration must already name it. Phases: validate, snapshot, mark (the `ai-sdlc.io/home-plan`,
+`home-target` and `home-heartbeat` annotations on the authority ConfigMap, and the plan registered `active`),
+end-home-work (only with `--end-home-work`: the old home's work is ended by the disconnect machinery; this is
+irreversible), identities and upgrade (the installer run with the policy frozen, intake paused, the external
+review policy held back, and the vulnerability intake CronJob suspended), record (`set-repository-home`: the
+next epoch, forward only), and verify (unfreeze, restore the external review policy, resume intake, write the
+cache, move the old home's binding to `bindings/epoch-<n>/` when a finished rotation recorded it, then remove the marker
+last).
+
+While the marker is present, every installer run and live writer except this set-home's own installer run is
+refused `home-plan-active` (C4); rotate, disconnect and `allowlist --remove` refuse it at plan, at validate and on
+every execute pass, as does a connect plan, and the store excludes connect and set-home plans both ways (N4, C6).
+A done intent whose local close was lost is closed on resume even after a later disconnect or connect (its
+binding-state annotation or connect marker is admitted then), and so is a verify resumed from its step 4 once the
+marker is already removed: that resume requires only the token done at its epoch and the head the local cache
+recorded at step 4, so a later connect and set-home from another workstation (the head moved on) cannot strand the intent;
+the served record is written only while this
+set-home's connection row is still the newest and bound (`servedUntouched` otherwise).
+
+A delivering set-home checks delivery collisions (§6.9, shared namespace) against the home it leaves too: its
+recorded binding (when a rotation recorded one) and every earlier home's binding moved to
+`bindings/epoch-<n>/`, an unreadable one refused `delivery-collision`, because those homes' production keeps
+running. A moved binding of another (recreated) cluster is skipped, as a served record of another cluster is; a
+previous home's binding that an archived rotation recorded, missing and not moved aside, is refused.
+
+**An old home's binding no finished rotation recorded (operator path).** A rotation abandoned after its snapshot
+leaves the home's binding file in place, and its record goes to the abandoned archive, not the history. Verify
+moves only a binding that a finished rotation recorded (`home_binding` verifies it). It leaves any other binding
+where it is and names it in the result (`bindingNotMoved`), so the file never reaches `bindings/epoch-<n>/`, where
+it would refuse every later delivering rotation; `--recover` reports it the same way. A delivering set-home in that
+state refuses `unverified-home-binding` before any effect. The route that works is a set-home without delivery: it
+leaves the file in place and reports it. Delivery is then enabled by a later installer run, and keeping it clear of the
+old home's production (if any still runs; the file, `repository-bindings/<owner>__<name>.json` in the state directory,
+names its modules) is the operator's responsibility. Moving the file out and planning the delivering set-home
+again is not a route: when a finished rotation recorded a binding at that path before the abandoned rotation
+overwrote it, the plan then refuses `delivery-collision` (the recorded binding of the previous home is missing).
+
+Exits, each writing exactly one terminal record under `repository-set-homes-closed/`:
+- `--abandon --confirm TOKEN`: before any runtime change; refused `use-rollback` once the old home's work was
+  ended (C1);
+- `--rollback --confirm TOKEN`: past mark and not recorded: the snapshot values return, the plan is aborted, and
+  every intake object this run created (journaled by UID, labelled `ai-sdlc.io/home-plan=<digest prefix>`) is
+  deleted with a UID precondition (C5, I4). The intake Namespace itself is never deleted, even one this run
+  created: a Namespace deletion cascades to everything in it, an operator's own Secrets included, and no
+  precondition guards its contents. The result and the closed record name it (`namespaceKept`) with the manual
+  command, for the operator to run once it holds nothing of theirs;
+- `--recover --confirm TOKEN`: a recorded set-home whose intent is lost is finished forward, and its history
+  record written when absent. Only while the installation is bound and the database's newest connection record is
+  the one the set-home recorded (a later disconnect or connect is refused, nothing changed), with the home-only
+  options the head recorded; a finished set-home (marker gone, cache at the head, its history record present, and
+  the served record this cluster's, and its own or that of a rotation archived done on this cluster that was planned
+  under this home and ends on it,
+  such as a rotation away and back; ordered causally, never by the second-resolution `finishedAt`) is reported
+  and nothing is written, a recover that writes the history record after such a rotation keeps its served record
+  (`servedUntouched`), and one whose local close was lost (or a recover
+  stopped before its served record) gets that close without any runtime change;
+- `--clear-marker --confirm TOKEN`: a stale marker with no local intent. It watches the heartbeat, requires the
+  runtime parked on the token's connection row (policy revision, project digest, intake digest, no external
+  review policy, the intake not paused, no delivery without the allowlist grant; N1), deletes only labelled intake objects of the
+  rendered kinds (N2, N2a), keeps and reports the namespace as `--rollback` does, aborts the plan and removes
+  the marker last (C2). `--rollback-candidates` lists the
+  Helm revisions that bind, read-only.
+
+**Vulnerability intake for a non-genesis home (N3 option 1).** The intake Secrets of a home recorded by a
+set-home (epoch > 1) carry a scoped name, `<base>-<first 16 hex of sha256(lowercase repository)>`, so the old
+home's Secrets are never read for the new one; a genesis home keeps the fixed names. The database's home chain
+decides (the local home cache is only its cross-check), so neither a lost cache nor a lost state directory
+falls back to the fixed names; the installer applies the intake after the chart, so the database is there to read. A
+resumed set-home run keeps the label of the intake objects its earlier interrupted run created and journals
+them again. The installer has no Secret
+verb in the intake namespace: the operator creates the scoped Secrets the run's output names
+(`kubectl -n ai-sdlc-vuln-intake create secret generic <scoped name> ...`, the same keys as the fixed ones), then
+unsuspends the CronJob. A set-home refuses while an intake is installed for the old home
+(`vulnerability-intake-installed`): remove it first.
 
 ## 7. Impact on the in-flight PRs (2026-12-21)
 

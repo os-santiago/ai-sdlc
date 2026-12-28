@@ -789,6 +789,20 @@ class ResumeTests(ConnectHarness):
             document['log'] = []
         self.assertEqual(after, before, 'a refused resume changed the cluster')
         self.assertEqual(rotation.read_intent(self.state)['verifyStep'], 2)
+        # #1804 audit low (N3 twin): binding-state absent but this plan's own
+        # marker present is not the signature either (half of one annotate).
+        plan_ = rotation.read_intent(self.state)['plan']
+        self.update(lambda c: c['configmaps'][AUTHORITY]['metadata']['annotations'].pop(rotation.BINDING_STATE_ANNOTATION))
+        self.update(lambda c: c['configmaps'][AUTHORITY]['metadata']['annotations'].update(
+            {rotation.CONNECT_PLAN_ANNOTATION: token, rotation.CONNECT_TARGET_ANNOTATION: plan_['target']}))
+        before = self.cluster()
+        with self.assertRaisesRegex(rotation.Refused, 'layers-disagree: The authority ConfigMap records the installation bound'):
+            self.run_connect(confirm=token, resume=True, **self.inputs())
+        after = self.cluster()
+        for document in (before, after):
+            document['log'] = []
+        self.assertEqual(after, before, 'a refused resume changed the cluster')
+        self.assertEqual(rotation.read_intent(self.state)['verifyStep'], 2)
         # Twin: the exact crash signature (both absent) is admitted.
         self.setUp()
         token = self.removed_before_save()
@@ -880,6 +894,11 @@ class AbandonTests(ConnectHarness):
         # Stable between --plan and --confirm (the second connect itself is
         # the path test_the_same_inputs_plan_a_new_attempt_after_an_abandon runs).
         self.assertEqual(self.planned_connect(restore=True)['confirm'], again['confirm'])
+        # #1804 audit low: the attempt-1 restore itself connects, and its
+        # token is a new row beside the first connected one.
+        self.assert_connected(self.run_connect(confirm=again['confirm'], **self.inputs(restore=True)),
+                              target=TARGET, restore=True)
+        self.assertEqual([plan_['state'] for plan_ in self.plans()], ['connected', 'connected'])
 
     def test_past_mark_an_active_token_needs_rollback(self):
         self.allow_other()

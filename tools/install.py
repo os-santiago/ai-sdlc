@@ -1928,9 +1928,10 @@ def _main(argv, stack):
     # the authority ConfigMap of an unbound installation refuses every
     # changing run but a connect's (rotation), even when the local served
     # record (local_gate) is lost. configure_identities checks it again.
+    reader = None
     if COMMAND_EFFECTS.get(args.command) == WRITES:
-        install_repository_rotate.refuse_unbound_cluster(read_resource(kubectl, 'configmap', 'ai-sdlc-authority'),
-                                                         rotation)
+        live_authority = read_resource(kubectl, 'configmap', 'ai-sdlc-authority')
+        install_repository_rotate.refuse_unbound_cluster(live_authority, rotation)
         reader = SimpleNamespace(
             state=state, run=run, kubectl=kubectl, provider=provider,
             helm=[binaries['helm'], '--kubeconfig', str(kubeconfig), '--kube-context', kube_context],
@@ -1943,7 +1944,8 @@ def _main(argv, stack):
         # non-home repository's delivery rests on its allowlist entry as the
         # database chain records it, and on no collision in the shared
         # namespace (its offline half ran in local_gate).
-        install_repository_rotate.delivery_gate(state, args, rotation, reader, cluster_uid, delivery_contents)
+        install_repository_rotate.delivery_gate(state, args, rotation, reader, cluster_uid, delivery_contents,
+                                                live_authority)
 
     # The derived production link, read on every install once the cluster is
     # known to be ours: the address changes when the cluster is recreated,
@@ -2372,13 +2374,19 @@ def _main(argv, stack):
     if args.vulnerability_intake:
         # After Tekton CI: its Tasks and Pipeline need the Tekton CRDs.
         import vulnerability_intake_install
+        # A home that is not the genesis home references repository-scoped
+        # Secret names; a repository set-home's run holds the CronJob
+        # suspended, labels and journals what it creates (#1757 S8b).
+        import install_repository_home
+        intake_scope = install_repository_home.intake_scope(rotation, reader, args.repository)
         vulnerability_intake = vulnerability_intake_install.install(run, kubectl, cluster_uid, args.repository,
                                                                     args.vulnerability_intake_login, args.platform,
                                                                     intake_endpoints,
                                                                     **({'storage_class': args.storage_class}
                                                                        if args.storage_class else {}),
                                                                     **({'policy_document': intake_policy}
-                                                                       if intake_policy is not None else {}))
+                                                                       if intake_policy is not None else {}),
+                                                                    **intake_scope)
     if repository_manager:
         # After the chart (the Service's cluster IP) and Tekton CI (the
         # consumer namespace).

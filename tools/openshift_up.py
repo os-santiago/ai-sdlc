@@ -1688,8 +1688,10 @@ def repository_rotate(argv, binaries=None, runner=install.run, installer=None):
     import install_repository_rotate as rotation
     import install_repository_disconnect as disconnection
     import install_repository_connect as connection
+    import install_repository_home as home_chain
+    import install_repository_set_home as set_home
     selected = list(argv)
-    if not selected or selected[0] not in ('rotate', 'status', 'allowlist', 'disconnect', 'connect'):
+    if not selected or selected[0] not in ('rotate', 'status', 'allowlist', 'disconnect', 'connect', 'home', 'set-home'):
         raise ValueError('Usage: ./install.sh openshift repository rotate --config FILE (--to OWNER/NAME '
                          '--project-manifest FILE | --restore) [--plan | --confirm TOKEN [--resume]], '
                          './install.sh openshift repository rotate --config FILE --abandon --confirm TOKEN, '
@@ -1698,13 +1700,18 @@ def repository_rotate(argv, binaries=None, runner=install.run, installer=None):
                          './install.sh openshift repository connect --config FILE (--to OWNER/NAME --project-manifest FILE '
                          '| --restore) [--plan | --confirm TOKEN [--resume]], (--abandon | --rollback | --recover | '
                          '--clear-marker) --confirm TOKEN, or --rollback-candidates, '
+                         './install.sh openshift repository home --config FILE --init --reason TEXT (--plan | --confirm '
+                         'TOKEN), ./install.sh openshift repository set-home --config FILE [--end-home-work] [--plan | '
+                         '--confirm TOKEN [--resume]], (--abandon | --rollback | --recover | --clear-marker) --confirm '
+                         'TOKEN, or --rollback-candidates, '
                          './install.sh openshift repository status --config FILE, or ./install.sh openshift repository '
                          'allowlist --config FILE (--add OWNER/NAME --project-manifest FILE [--grant-delivery] | '
                          '--remove OWNER/NAME) --reason TEXT (--plan | --confirm TOKEN) | --show')
     command = selected[0]
     parser = argparse.ArgumentParser(prog='install.sh openshift repository ' + command,
                                      description=(allowlist if command == 'allowlist' else disconnection if command == 'disconnect'
-                                                  else connection if command == 'connect' else rotation).__doc__.split('\n\n')[0])
+                                                  else connection if command == 'connect' else home_chain if command == 'home'
+                                                  else set_home if command == 'set-home' else rotation).__doc__.split('\n\n')[0])
     parser.add_argument('--config', type=Path, required=True, help='OpenShift beta configuration of the installation')
     if command == 'rotate':
         rotation.add_arguments(parser)
@@ -1714,6 +1721,12 @@ def repository_rotate(argv, binaries=None, runner=install.run, installer=None):
     elif command == 'connect':
         # repository connect (#1757 S7c): the same base and session.
         connection.add_arguments(parser)
+    elif command == 'home':
+        # The home chain's genesis (#1757 S8b): one migrator write.
+        home_chain.add_arguments(parser)
+    elif command == 'set-home':
+        # repository set-home (#1757 S8b): the same base and session.
+        set_home.add_arguments(parser)
     if command == 'allowlist':
         # The operator allowlist (#1757): the shared base does everything;
         # its one write is a migrator call through the database forward.
@@ -1724,7 +1737,7 @@ def repository_rotate(argv, binaries=None, runner=install.run, installer=None):
     # --abandon only reads the cluster (and writes local state): no renewal,
     # no installer session. An allowlist --plan or --show only reads.
     read_only = command == 'status' or (command != 'status' and args.plan) or abandon or (
-        command == 'allowlist' and args.show) or (command == 'connect' and args.rollback_candidates)
+        command == 'allowlist' and args.show) or (command in ('connect', 'set-home') and args.rollback_candidates)
     raw = read_configuration(args.config)
     # status needs only what a read needs (no model or bootstrap write checks).
     # --abandon only reads the cluster, so it needs only what a read needs
@@ -1783,6 +1796,10 @@ def repository_rotate(argv, binaries=None, runner=install.run, installer=None):
             return rotation.report(disconnection.run_from_args(adapter(bound), args))
         if command == 'connect':
             return rotation.report(connection.run_from_args(adapter(bound), args))
+        if command == 'home':
+            return rotation.report(home_chain.run_from_args(adapter(bound), args))
+        if command == 'set-home':
+            return rotation.report(set_home.run_from_args(adapter(bound), args))
         if command == 'allowlist':
             return rotation.report(allowlist.run_from_args(adapter(bound), args))
         return rotation.report(rotation.run_from_args(adapter(bound), args))
@@ -4833,6 +4850,13 @@ def forget_plan(config):
                             + str(intent['phase']) + '): forgetting its state would drop the intent that resumes or '
                             'rolls it back while its marker and token stay, so --forget-state is refused until it is '
                             'resumed, rolled back or abandoned')
+        if intent is not None and install_repository_rotate.setting_home(intent):
+            # #1757 S8b: only this state resumes, rolls back or abandons the
+            # set-home; the cluster carries its marker and database token.
+            warnings.append('A repository set-home is interrupted (plan ' + str(intent['planDigest']) + ', phase '
+                            + str(intent['phase']) + '): forgetting its state would drop the intent that resumes, '
+                            'rolls back or abandons it while its marker and token stay, so --forget-state is refused '
+                            'until it is resumed, rolled back or abandoned')
         if warnings:
             plan['warnings'] = warnings
     if marker.exists() and bridge_egress.settings(config):
