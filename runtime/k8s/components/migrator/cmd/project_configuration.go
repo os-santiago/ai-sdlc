@@ -31,7 +31,10 @@ func compileProjectInstallation(input io.Reader, output io.Writer) error {
 		return err
 	}
 	manifest, err := project.ParseManifest(request.Manifest)
-	if errors.Is(err, project.ErrGenerationEnv) || errors.Is(err, project.ErrGenerationLength) || errors.Is(err, project.ErrServiceBudget) || errors.Is(err, project.ErrReactorSelection) {
+	// A refusal names the field and the rule it breaks (project.FieldError)
+	// or is a reviewed sentinel; neither quotes a manifest string value, so
+	// the installer can show it to the operator (issue #1839).
+	if errors.Is(err, project.ErrManifest) {
 		return err
 	}
 	if err != nil || manifest.Repository != policy.Repository {

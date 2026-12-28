@@ -9,6 +9,8 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import subprocess
+import unicodedata
 
 import dependency_cache_install
 import install_container_run
@@ -69,11 +71,50 @@ def reviewed(repository, manifest):
     return repository in REFERENCES or (manifest is not None and manifest.get('repository') == repository)
 
 
+# The migrator's refusals of a project manifest (issue #1839): a field error
+# ("invalid project manifest: verification.timeoutSeconds 1200 is outside
+# 30..600") or one of its fixed messages, after the Go log timestamp. They
+# name fields, reviewed bounds and integers, never a manifest string value.
+_REFUSAL = re.compile(r'(?:\d{4}/\d\d/\d\d \d\d:\d\d:\d\d )?'
+                      r'(invalid project manifest: \S.*|project manifest does not match the installation repository'
+                      r'|a reference repository uses its built-in manifest)')
+REFUSAL_LIMIT = 1024
+
+
+def refusal_reason(stderr):
+    """The migrator's refusal from a failed compile's standard error, or None.
+
+    Only the last line that is wholly a migrator refusal is kept, with
+    control and format characters replaced and its length bounded; any other
+    output (a panic, the container runtime's own lines) is never echoed: the
+    input holds the manifest, which may carry secrets.
+    """
+    if isinstance(stderr, bytes):
+        stderr = stderr.decode('utf-8', 'replace')
+    for line in reversed((stderr if isinstance(stderr, str) else '').splitlines()):
+        line = ''.join(' ' if unicodedata.category(c) in ('Cc', 'Cf', 'Zl', 'Zp') else c for c in line).strip()
+        match = _REFUSAL.fullmatch(line)
+        if match:
+            reason = match.group(1)
+            return reason if len(reason) <= REFUSAL_LIMIT else reason[:REFUSAL_LIMIT] + '...'
+    return None
+
+
 def compile_installation(run, provider, image, policy, manifest):
-    """Compile with the pinned migrator; it refuses references and mismatches."""
-    result = install_container_run.run(run, [provider, 'run', '--rm', '-i', '--network=none', '--log-driver=none', image,
-                                             'compile-project-installation'],
-                                       input=json.dumps({'policy': policy, 'manifest': manifest}), capture_output=True)
+    """Compile with the pinned migrator; it refuses references and mismatches.
+
+    A refusal is raised with the migrator's bounded reason (refusal_reason),
+    so the operator sees which field to correct.
+    """
+    try:
+        result = install_container_run.run(run, [provider, 'run', '--rm', '-i', '--network=none', '--log-driver=none',
+                                                 image, 'compile-project-installation'],
+                                           input=json.dumps({'policy': policy, 'manifest': manifest}), capture_output=True)
+    except subprocess.CalledProcessError as error:
+        reason = refusal_reason(error.stderr)
+        if reason is None:
+            raise
+        raise ValueError('The pinned migrator refused the project manifest: ' + reason) from None
     if len(result.stdout) > 4 * MAX_BYTES:
         raise ValueError('Project installation output exceeded its bound')
     compiled = json.loads(result.stdout)

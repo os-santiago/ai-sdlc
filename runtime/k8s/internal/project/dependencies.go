@@ -563,17 +563,28 @@ func reactorSelection(word string) bool {
 }
 
 func (d Dependencies) validate() error {
-	if validCachePath(d.CachePath) != nil || len(d.KeyGlobs) == 0 || len(d.KeyGlobs) > MaxDependencyKeyGlobs {
-		return ErrManifest
+	if err := validCachePath(d.CachePath); err != nil {
+		return asField("verification.dependencies.cachePath", err)
 	}
-	if d.OverlayPath != "" && (validCachePath(d.OverlayPath) != nil || d.OverlayPath == d.CachePath ||
-		strings.HasPrefix(d.OverlayPath, d.CachePath+"/") || strings.HasPrefix(d.CachePath, d.OverlayPath+"/")) {
-		return ErrManifest
+	if len(d.KeyGlobs) == 0 || len(d.KeyGlobs) > MaxDependencyKeyGlobs {
+		return sizeErr("verification.dependencies.keyGlobs", len(d.KeyGlobs), 1, MaxDependencyKeyGlobs)
+	}
+	if d.OverlayPath != "" {
+		if err := validCachePath(d.OverlayPath); err != nil {
+			return asField("verification.dependencies.overlayPath", err)
+		}
+		if d.OverlayPath == d.CachePath || strings.HasPrefix(d.OverlayPath, d.CachePath+"/") || strings.HasPrefix(d.CachePath, d.OverlayPath+"/") {
+			return invalid("verification.dependencies.overlayPath", "is, contains or lies under cachePath")
+		}
 	}
 	seen := map[string]bool{}
-	for _, g := range d.KeyGlobs {
-		if validGlob(g) != nil || seen[g] {
-			return ErrManifest
+	for i, g := range d.KeyGlobs {
+		field := fmt.Sprintf("verification.dependencies.keyGlobs[%d]", i)
+		if err := validGlob(g); err != nil {
+			return asField(field, err)
+		}
+		if seen[g] {
+			return invalid(field, "repeats an earlier pattern")
 		}
 		seen[g] = true
 	}
@@ -583,14 +594,17 @@ func (d Dependencies) validate() error {
 // validCachePath accepts an absolute, clean path of at most 16 components in
 // the conservative character set, outside the excluded directories.
 func validCachePath(p string) error {
-	if ValidateToolchainRoot(p) != nil || strings.Count(p, "/") > maxDependencyCachePathComponents {
-		return ErrManifest
+	if err := ValidateToolchainRoot(p); err != nil {
+		return err
+	}
+	if strings.Count(p, "/") > maxDependencyCachePathComponents {
+		return invalid("path", "has more than %d components", maxDependencyCachePathComponents)
 	}
 	for _, excluded := range dependencyExcluded {
 		// The cache may not hide an excluded directory either: /usr would
 		// shadow /usr/bin and /usr/lib.
 		if p == excluded || strings.HasPrefix(p, excluded+"/") || strings.HasPrefix(excluded, p+"/") {
-			return ErrManifest
+			return invalid("path", "is, contains or lies under %s", excluded)
 		}
 	}
 	return nil
