@@ -1066,7 +1066,7 @@ causes as `helper-transport`.
 
 ### Envelope refusal rules
 
-Issue #1842: a generator stopped after 17 successful calls with `step=envelope`, and the stop did not say which rule refused the request. The controller's read (and the tool read) now names the rule as `envelope-<rule>`. `modelmailbox.Decode` and `Envelope.Validate` check the rules in this order, and the first broken rule is named:
+Issue #1842: a generator stopped after 17 successful calls with `step=envelope`, and the stop did not say which rule refused the request. The controller's read (and the tool read) now names the rule as `envelope-<rule>`. `modelmailbox.Decode` and `Envelope.Validate` check the rules in this order, and the first broken rule is named. There are two exceptions. For a tool request, the tool call cap (16) is checked after `expired` and the digest format, so an expired tool request past the cap names `expired`. For both request kinds, `status` is checked before the digest binds the payload:
 
 | Rule | Meaning |
 |---|---|
@@ -1089,7 +1089,7 @@ Issue #1842: a generator stopped after 17 successful calls with `step=envelope`,
 
 The read helper runs the same `Decode` and `Validate` inside the pod, on the pod's clock, and exits 1 on any refusal (`helper-exit-1`). So an `envelope-<rule>` stop at the controller can come only from:
 
-- **`envelope-expired`**: the only rule that depends on the clock. The request's window passed between the helper's check and the controller's, or the pod clock runs behind the controller's. The stop line tells the two apart using controller timestamps only:
+- **`envelope-expired`**: the only rule that depends on the clock. The request's window passed between the helper's check and the controller's, or the pod clock runs behind the controller's. The stop line records controller timestamps only. It proves a pod clock behind when the window ended before the read started, and otherwise leaves the cause open (see below):
 
   ```text
   generator model read stopping: step=envelope-expired transient=false consecutive=1 windowPassedMs=95000 readMs=300 podClock=behind
@@ -1098,14 +1098,16 @@ The read helper runs the same `Decode` and `Validate` inside the pod, on the pod
   `windowPassedMs` is how long before the refusal the window ended, and `readMs` is how long the read took. The verdict compares the window's end with the start of the read on the controller's wall clock. When the window ended before the read started (`podClock=behind`), the helper accepted an envelope that had already expired by the controller's clock. That proves the pod clock was behind, for example a drifting guest clock under a VM-based sandbox runtime. Otherwise the window ended while the read was in flight (`podClock=window-ended-during-read`). That value does not prove the cause. The request may have aged in the mailbox until the end of its window: a drive that waits on stale issue evidence, or a long streak of tolerated transient reads, does not read requests while it waits. Or the pod clock may be behind by less than the read took.
 - **Any other rule**: the read helper image and the controller were built from different rules (a version skew between the mailbox image and the worker).
 
-Neither case raises a limit. The mailbox already keeps the generator and the controller within the same request bounds before publication. It compacts a request over 126 KiB by replacing earlier tool results (`CompactRequest`). It refuses a request it cannot compact, or one over 1 MiB, with `413 request_too_large`. It refuses any other invalid request with `400 invalid_chat_request`. These refusals are logged in the mailbox container with their rule and counts only:
+Neither case raises a limit. The mailbox already keeps the generator and the controller within the same request bounds before publication. A request over 126 KiB is compacted by replacing earlier tool results (`CompactRequest`). One that cannot be compacted, or that is over 1 MiB, is refused with `413 request_too_large`. Any other invalid request is refused with `400 invalid_chat_request`, or with `400 reviewed_profile_rejected` on a mailbox restricted to the reviewed profile, whatever the rule. These refusals are logged in the mailbox container with their rule and counts only:
 
 ```text
 model request refused reason=messages bytes=131000 messages=257
 reviewed model request rejected reason=profile bytes=2048 messages=3
 ```
 
-An expired request cannot be delivered. Before the keepalive commit (240 seconds), the mailbox answers the generator `504 mailbox_deadline` when the window ends. In a window longer than that, the mailbox has already sent `200` and cuts the body instead, so the generator sees a transport failure. In both cases the mailbox has numbered the call, while the call ledger requires consecutive sequences. So the stop is final, and it names the call window as the limit that ended the run.
+An expired model request cannot be delivered. Before the keepalive commit (240 seconds), the mailbox answers the generator `504 mailbox_deadline` when the window ends. In a window longer than that, the mailbox has already sent `200` and cuts the body instead, so the generator sees a transport failure. In both cases the mailbox has numbered the call, while the call ledger requires consecutive sequences. So the stop is final, and it names the call window as the limit that ended the run.
+
+An expired tool request is different. The mailbox answers it `504 tool_deadline`, with no keepalive, and the tool dispatch admits skipped sequences. A controller read that refuses it still stops the run, as `execution-tool-read-envelope-expired`, because an integrity or window refusal of a read is never tolerated.
 
 ### Transient read failures across polls (generator)
 
