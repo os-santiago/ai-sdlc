@@ -34,7 +34,7 @@ func TestToolReadClassifiesTransientFailures(t *testing.T) {
 		"exec-503":      {"helper-transport-exec", true},
 		"exit-124":      {"helper-exit-124", true},
 		"exit-1":        {"helper-exit-1", false},
-		"wrong-kind":    {"envelope", false},
+		"wrong-kind":    {"envelope-version", false},
 		"exec-403":      {"helper-transport", false},
 		"exec-404":      {"helper-transport", false},
 		"pod-503":       {"before-observation", true},
@@ -136,6 +136,7 @@ func TestTransientReadNeedsANamedTransportStep(t *testing.T) {
 	for step, transient := range map[string]bool{
 		"helper-transport-exec": true, "helper-transport-relay": true, "helper-transport-deadline": true, "helper-exit-124": true,
 		"helper-transport-expired": false, "helper-transport": false, "helper-exit-1": false, "helper-exit-3": false, "envelope": false,
+		"envelope-expired": false, "envelope-messages": false, "envelope-size": false, "envelope-identity": false,
 	} {
 		if got := TransientRead(readFailure(step, ErrTransport)); got != transient {
 			t.Fatalf("%s: transient %v", step, got)

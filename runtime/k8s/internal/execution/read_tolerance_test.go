@@ -353,3 +353,59 @@ func TestModelReadStreakRespectsTheAnswerDeadline(t *testing.T) {
 		t.Fatalf("deadline stop not logged:\n%s", got)
 	}
 }
+
+// expiredRead is an envelope-expired read failure with its controller-clock
+// timing, like podtransport's.
+type expiredRead struct {
+	fakeReadError
+	passed, read time.Duration
+	behind       bool
+}
+
+func (e expiredRead) WindowEndedBeforeRead() bool { return e.behind }
+
+func (e expiredRead) ExpiryObservation() (time.Duration, time.Duration, bool) {
+	return e.passed, e.read, true
+}
+
+// An expired request stops at once as execution-read-envelope-expired, and
+// the stop line says how long its window had passed, how long the read took
+// and which cause that proves (issue #1842): only integers and fixed words.
+func TestExpiredRequestStopNamesTheWindowAndTheClock(t *testing.T) {
+	allow := func(context.Context) error { return nil }
+	for name, tc := range map[string]struct {
+		err  error
+		want string
+	}{
+		"pod clock behind": {expiredRead{fakeReadError{"envelope-expired", false}, 95 * time.Second, 300 * time.Millisecond, true},
+			"generator model read stopping: step=envelope-expired transient=false consecutive=1 windowPassedMs=95000 readMs=300 podClock=behind"},
+		"aged during read": {expiredRead{fakeReadError{"envelope-expired", false}, 200 * time.Millisecond, 1500 * time.Millisecond, false},
+			"generator model read stopping: step=envelope-expired transient=false consecutive=1 windowPassedMs=200 readMs=1500 podClock=window-ended-during-read"},
+		"verdict from the wall-clock instants, not the durations": {expiredRead{fakeReadError{"envelope-expired", false}, 2200 * time.Millisecond, 400 * time.Millisecond, false},
+			"windowPassedMs=2200 readMs=400 podClock=window-ended-during-read"},
+		"other rule has no timing": {fakeReadError{"envelope-messages", false},
+			"generator model read stopping: step=envelope-messages transient=false consecutive=1"},
+		"timing on another step is ignored": {expiredRead{fakeReadError{"envelope-identity", false}, time.Minute, time.Second, true},
+			"generator model read stopping: step=envelope-identity transient=false consecutive=1"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			logs := captureReadLog(t)
+			s := &scriptedModelSession{driverSession: driverSession{exitAfter: -1}, script: []error{tc.err}}
+			err := driveModel(context.Background(), s, allow, func(context.Context, modelmailbox.Envelope) error {
+				t.Fatal("delivered")
+				return nil
+			})
+			step := tc.err.(interface{ ReadStep() string }).ReadStep()
+			if stopStage(err) != "execution-read-"+step {
+				t.Fatalf("got %v, want execution-read-%s", err, step)
+			}
+			got := strings.Join(logs(), "\n")
+			if !strings.Contains(got, tc.want) {
+				t.Fatalf("log %q, want %q", got, tc.want)
+			}
+			if !strings.Contains(tc.want, "windowPassedMs") && strings.Contains(got, "windowPassedMs") {
+				t.Fatalf("timing logged for %s: %q", step, got)
+			}
+		})
+	}
+}
