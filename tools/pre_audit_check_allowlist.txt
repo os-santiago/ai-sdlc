@@ -116,7 +116,7 @@ runtime/k8s/tools/test_codex_completion_boundary.py:1:fake peer trickles bytes t
 runtime/k8s/tools/test_codex_completion_process.py:5:child processes sleep to model a late writer and a hung process; waits past the completion window
 runtime/k8s/tools/test_copy_guard.py:2:fake SSE upstream streams with a delay; polls for the upstream disconnect
 runtime/k8s/tools/test_delete_guard.py:4:fake SSE upstream streams with delays and keepalive pings; polls for the disconnect
-runtime/k8s/tools/test_model_gateway.py:10:fake upstream trickles SSE chunks and holds answers; polls the model slot; waits past the abandon poll
+runtime/k8s/tools/test_model_gateway.py:13:fake upstream trickles SSE chunks and holds answers; polls the model slot; waits past the abandon poll; fake upstream hangs before its headers and drips a stream so the real-socket stall timer (#1857) fires or not
 runtime/k8s/tools/test_rewrite_guard.py:3:fake SSE upstream streams with delays and keepalive pings; polls for the disconnect
 #
 # Helpers outside the test_*.py / *_test.go pattern, scanned by name (HELPERS in the check, issue #1784).
