@@ -439,7 +439,7 @@ func TestWithheldProposalAfterCommitAbortsTheBody(t *testing.T) {
 
 // mirroredSCCPin is the SCC revision checkResponseTools and embeddedMarkup
 // mirror.
-const mirroredSCCPin = "1f2367abf0ded5cfb15009d633094a6570ed3d04"
+const mirroredSCCPin = "c531e3c2934c3162d47ab6168ec4ae84d36a4bc7"
 
 // checkResponseTools mirrors how one SCC revision reads tool calls from an
 // answer. Bumping the pin must revisit it (and embeddedMarkup), whether the
