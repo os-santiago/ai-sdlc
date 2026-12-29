@@ -96,21 +96,28 @@ func TestParseCountsRepeatsOnlyInTracedSteps(t *testing.T) {
 	}
 }
 
-// The exploration form is exactly "<trace>~<repeatReads>", with no more
-// repeats than traced successful reads.
+// The exploration form is exactly "<trace>~<repeatReads>~<guardStop>", with
+// no more repeats than Parse can produce: one less than the traced successful
+// reads (the first read of a digest is never a repeat), 0 when there is none.
 func TestExplorationFormIsBounded(t *testing.T) {
-	for _, raw := range []string{"2:rk12rk12~0~0", "2:rk12rk12~2~1", "0:~0~0", "1:ek11~0~1", "2:rk12rf00~1~0"} {
+	for _, raw := range []string{"2:rk12rk12~0~0", "2:rk12rk12~1~0", "2:rk12rk12~1~1", "0:~0~0", "1:ek11~0~1", "1:rk11~0~0", "2:rk12rf00~0~0"} {
 		if _, err := DecodeExploration(raw); err != nil {
 			t.Fatal("valid exploration form refused", raw, err)
 		}
 	}
-	for _, raw := range []string{"2:rk12rk12", "2:rk12rk12~1", "2:rk12rk12~3~0", "2:rk12rf00~2~0", "1:sk11~1~0", "2:rk12rk12~01~0", "2:rk12rk12~-1~0", "2:rk12rk12~1~2", "2:rk12rk12~1~", "2:rk12rk12~1~1~1", "2:rk12rk12~1~01", "2:rk12~0~0", "2:rk12rk12~x~0", "2:rk12rk12~ 1~0", "2:rk12rk12;0", "2:rk12rk12~100~0"} {
+	for _, raw := range []string{"2:rk12rk12", "2:rk12rk12~1", "2:rk12rk12~2~0", "2:rk12rk12~2~1", "2:rk12rk12~3~0", "1:rk11~1~0", "2:rk12rf00~1~0", "2:rk12rf00~2~0", "0:~1~0", "1:sk11~1~0", "2:rk12rk12~01~0", "2:rk12rk12~-1~0", "2:rk12rk12~1~2", "2:rk12rk12~1~", "2:rk12rk12~1~1~1", "2:rk12rk12~1~01", "2:rk12~0~0", "2:rk12rk12~x~0", "2:rk12rk12~ 1~0", "2:rk12rk12;0", "2:rk12rk12~100~0"} {
 		if _, err := DecodeExploration(raw); err == nil {
 			t.Fatal("invalid exploration form accepted", raw)
 		}
 	}
 	if _, err := (Trace{Total: 1, Steps: []Step{{Class: ClassRead, OK: false}}, RepeatReads: 1}).EncodeExploration(); err == nil {
 		t.Fatal("a repeat without a successful read encoded")
+	}
+	if _, err := (Trace{Total: 1, Steps: []Step{{Class: ClassRead, OK: true}}, RepeatReads: 1}).EncodeExploration(); err == nil {
+		t.Fatal("a repeat of the only successful read encoded")
+	}
+	if _, err := (Trace{Total: 2, Steps: []Step{{Class: ClassRead, OK: true}, {Class: ClassRead, OK: true}}, RepeatReads: 1}).EncodeExploration(); err != nil {
+		t.Fatal("one repeat of two successful reads refused", err)
 	}
 	if _, err := (Trace{Total: 1, Steps: []Step{{Class: ClassRead, OK: true}}, RepeatReads: -1}).EncodeExploration(); err == nil {
 		t.Fatal("a negative repeat count encoded")

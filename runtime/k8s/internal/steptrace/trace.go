@@ -439,9 +439,7 @@ func DecodeNoChange(raw string) (Trace, error) {
 	return t, nil
 }
 
-// tracedReads is the number of traced successful read steps: the bound of
-// RepeatReads (the first read of a digest is never a repeat, so it is at most
-// one less, but a forged log is only held to this).
+// tracedReads is the number of traced successful read steps.
 func (t Trace) tracedReads() int {
 	n := 0
 	for _, s := range t.Steps {
@@ -452,13 +450,20 @@ func (t Trace) tracedReads() int {
 	return n
 }
 
+// maxRepeatReads is the largest RepeatReads Parse can produce: the first read
+// of each digest is never a repeat, so one less than the traced successful
+// reads, and 0 when there is none.
+func (t Trace) maxRepeatReads() int {
+	return max(0, t.tracedReads()-1)
+}
+
 // EncodeExploration is the trace's exploration form (issue #1845),
 // "<trace>~<repeatReads>~<guardStop>": the wire form Encode writes, the
 // repeat read count and 1 when the guard stop event was logged, else 0. At
 // most 5+4*MaxSteps+5 bytes.
 func (t Trace) EncodeExploration() (string, error) {
 	encoded, err := t.Encode()
-	if err != nil || t.RepeatReads < 0 || t.RepeatReads > t.tracedReads() {
+	if err != nil || t.RepeatReads < 0 || t.RepeatReads > t.maxRepeatReads() {
 		return "", ErrInvalid
 	}
 	stop := "0"
@@ -469,8 +474,8 @@ func (t Trace) EncodeExploration() (string, error) {
 }
 
 // DecodeExploration accepts exactly the form EncodeExploration writes: a
-// trace Decode accepts, a repeat read count no larger than its traced
-// successful reads, and a guard stop flag 0 or 1.
+// trace Decode accepts, a repeat read count no larger than one less than its
+// traced successful reads (0 when there is none), and a guard stop flag 0 or 1.
 func DecodeExploration(raw string) (Trace, error) {
 	encoded, rest, ok := strings.Cut(raw, "~")
 	if !ok {
@@ -486,7 +491,7 @@ func DecodeExploration(raw string) (Trace, error) {
 	}
 	t.RepeatReads, _ = strconv.Atoi(repeats)
 	t.GuardStop = stop == "1"
-	if t.RepeatReads > t.tracedReads() {
+	if t.RepeatReads > t.maxRepeatReads() {
 		return Trace{}, ErrInvalid
 	}
 	return t, nil
