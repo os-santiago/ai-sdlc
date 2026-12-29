@@ -17,10 +17,14 @@ type explorationEnd struct {
 	*fakeEnd
 	rereads, reads int
 	ok, guardStop  bool
+	// deadline and bounded record the context the read was given.
+	deadline time.Time
+	bounded  bool
 }
 
-func (e *explorationEnd) ExplorationTrace(context.Context) (steptrace.Trace, bool) {
+func (e *explorationEnd) ExplorationTrace(ctx context.Context) (steptrace.Trace, bool) {
 	e.reads++
+	e.deadline, e.bounded = ctx.Deadline()
 	if !e.ok {
 		return steptrace.Trace{}, false
 	}
@@ -135,8 +139,12 @@ func TestExplorationDetailKeepsTheReserve(t *testing.T) {
 	if got, stopped := explorationDetail(context.Background(), end, time.Now().Add(time.Second)); got != -1 || stopped || end.reads != 0 {
 		t.Fatal("read without room", got, stopped, end.reads)
 	}
-	if got, stopped := explorationDetail(context.Background(), end, time.Now().Add(3*time.Second)); got != 4 || !stopped || end.reads != 1 {
+	reserve := time.Now().Add(3 * time.Second)
+	if got, stopped := explorationDetail(context.Background(), end, reserve); got != 4 || !stopped || end.reads != 1 {
 		t.Fatal("read with room", got, stopped, end.reads)
+	}
+	if !end.bounded || end.deadline.After(reserve) {
+		t.Fatal("read not bounded by the reserve", end.bounded, end.deadline, reserve)
 	}
 	if got, stopped := explorationDetail(context.Background(), &fakeEnd{}, time.Now().Add(3*time.Second)); got != -1 || stopped {
 		t.Fatal("end without the reader", got)
