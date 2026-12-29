@@ -461,22 +461,7 @@ func runWithMailbox(ctx context.Context, db *store.DB, load PolicyLoader, id str
 			current, _, _, e := CurrentProof(ctx, db, load, id)
 			return current, e
 		})
-		var limited fenceLimitReached
-		if errors.As(e, &limited) {
-			return limited
-		}
-		// Every other refusal names its cause (renewalStop, issue #1861) and
-		// still refuses as verification.ErrVerification.
-		if e != nil {
-			return renewalStop{proofCause(e)}
-		}
-		if current != c {
-			return renewalStop{renewProofChanged}
-		}
-		if e := db.CheckVerificationClaim(ctx, claim); e != nil {
-			return renewalStop{claimCause(e)}
-		}
-		return nil
+		return fenceOutcome(current, c, e, func() error { return db.CheckVerificationClaim(ctx, claim) })
 	}
 	fence := func() error { return fenceBy(time.Time{}) }
 	if fence() != nil {
@@ -577,15 +562,13 @@ func runWithMailbox(ctx context.Context, db *store.DB, load PolicyLoader, id str
 		ctx, bounded = context.WithDeadline(parent, time.UnixMilli(c.ExpiresAt))
 		defer bounded()
 		renewBy := func(limit time.Time) error {
-			if time.Until(claim.Until) > 150*time.Second {
-				return nil
-			}
-			renewed, e := db.RenewVerificationClaim(ctx, claim)
-			if e != nil {
-				return renewalStop{claimCause(e)}
-			}
-			claim = renewed
-			return fenceBy(limit)
+			return renewThenFence(time.Until(claim.Until), func() error {
+				renewed, e := db.RenewVerificationClaim(ctx, claim)
+				if e == nil {
+					claim = renewed
+				}
+				return e
+			}, func() error { return fenceBy(limit) })
 		}
 		renew := func() error { return renewBy(time.Time{}) }
 		// A manifest with dependencies reads the sealed cache of the base

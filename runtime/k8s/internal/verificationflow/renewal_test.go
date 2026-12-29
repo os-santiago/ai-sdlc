@@ -171,20 +171,78 @@ func TestFenceWaitNamesTheLimitThatEndedIt(t *testing.T) {
 	})
 }
 
-// runWithMailbox's renewal and fence are closures over a database, so their
-// wiring is checked on the source: every failure carries its cause, and the
-// renewal before the creates names it too.
-func TestRenewalAndFenceCarryTheirCause(t *testing.T) {
+// The renewal and fence decisions (issue #1861): every refusal names its
+// cause on the stage the controller derives from it, and still refuses as
+// verification.ErrVerification; a fence's limit refusal stays as it is.
+func TestRenewalAndFenceNameTheirCause(t *testing.T) {
+	c := verification.Command{CandidateID: "current"}
+	held := func() error { return nil }
+	stage := func(e error) string { return renewalStage("runs-renew", e) }
+	limit := fenceLimitReached{at: time.Now()}
+	for name, tc := range map[string]struct {
+		current verification.Command
+		proof   error
+		check   func() error
+		want    string
+	}{
+		"stale at the claim reserve": {proof: evidenceWaitLimited{evidenceStale{wait: time.Minute}}, check: held, want: "runs-renew-claim-bound-stale"},
+		"stale at its own bound":     {proof: evidenceStale{wait: time.Minute}, check: held, want: "runs-renew-evidence-stale"},
+		"issue observation":          {proof: issueObservationStale{}, check: held, want: "runs-renew-issue-observation-stale"},
+		"unavailable":                {proof: store.ErrObservationUnavailable, check: held, want: "runs-renew-evidence-unavailable"},
+		"refused":                    {proof: verification.ErrVerification, check: held, want: "runs-renew-proof-refused"},
+		"another command":            {current: verification.Command{CandidateID: "other"}, check: held, want: "runs-renew-proof-changed"},
+		"claim lost":                 {current: c, check: func() error { return store.ErrVerificationClaimLost }, want: "runs-renew-claim-lost"},
+		"claim unavailable":          {current: c, check: func() error { return store.ErrExecution }, want: "runs-renew-claim-unavailable"},
+	} {
+		e := fenceOutcome(tc.current, c, tc.proof, tc.check)
+		if !errors.Is(e, verification.ErrVerification) || stage(e) != tc.want {
+			t.Errorf("fence %s: %q %v", name, stage(e), e)
+		}
+	}
+	checked := false
+	if e := fenceOutcome(verification.Command{}, c, verification.ErrVerification, func() error { checked = true; return nil }); e == nil || checked {
+		t.Error("the claim was checked after a refused proof")
+	}
+	if e := fenceOutcome(c, c, nil, held); e != nil {
+		t.Error("a current proof and a held claim refused", e)
+	}
+	// The limit's refusal passes as is, so windowOr can still name the
+	// window; on its own it is no-wait-stale.
+	if e := fenceOutcome(verification.Command{}, c, limit, held); e != error(limit) || stage(e) != "runs-renew-no-wait-stale" {
+		t.Error("the limit's refusal was not passed on", e)
+	}
+
+	renewed, fenced := 0, 0
+	fence := func() error { fenced++; return renewalStop{renewProofRefused} }
+	if e := renewThenFence(151*time.Second, func() error { renewed++; return nil }, fence); e != nil || renewed+fenced != 0 {
+		t.Error("renewed with more than 150 s left", e)
+	}
+	for cause, err := range map[string]error{renewClaimLost: store.ErrVerificationClaimLost, renewClaimUnavailable: context.DeadlineExceeded} {
+		fenced = 0
+		e := renewThenFence(150*time.Second, func() error { return err }, fence)
+		if stage(e) != "runs-renew-"+cause || !errors.Is(e, verification.ErrVerification) || fenced != 0 {
+			t.Errorf("failed renewal %s: %q %d", cause, stage(e), fenced)
+		}
+	}
+	fenced = 0
+	if e := renewThenFence(time.Second, func() error { return nil }, fence); stage(e) != "runs-renew-proof-refused" || fenced != 1 {
+		t.Error("renewal did not fence", stage(e), fenced)
+	}
+}
+
+// runWithMailbox's closures need a cluster and a database
+// (TestRealVerificationFlowFixture), so only their call sites are checked
+// on the source: each delegates to the decisions tested above, and the
+// renewal before the creates names its stage from the refusal.
+func TestRenewalAndFenceUseTheNamedDecisions(t *testing.T) {
 	src, err := os.ReadFile("controller.go")
 	if err != nil {
 		t.Fatal(err)
 	}
 	text := string(src)
 	for _, want := range []string{
-		"if e != nil {\n\t\t\treturn renewalStop{proofCause(e)}\n\t\t}",
-		"if current != c {\n\t\t\treturn renewalStop{renewProofChanged}\n\t\t}",
-		"if e := db.CheckVerificationClaim(ctx, claim); e != nil {\n\t\t\treturn renewalStop{claimCause(e)}\n\t\t}",
-		"renewed, e := db.RenewVerificationClaim(ctx, claim)\n\t\t\tif e != nil {\n\t\t\t\treturn renewalStop{claimCause(e)}\n\t\t\t}",
+		"return fenceOutcome(current, c, e, func() error { return db.CheckVerificationClaim(ctx, claim) })",
+		"return renewThenFence(time.Until(claim.Until), func() error {\n\t\t\t\trenewed, e := db.RenewVerificationClaim(ctx, claim)",
 		"if renewed := renew(); renewed != nil {\n\t\t\tstage = renewalStage(\"runs-renew\", renewed)",
 		"\tstage = renewalStage(stage, e)\n\treturn stage, ControllerError{stage}\n}",
 	} {

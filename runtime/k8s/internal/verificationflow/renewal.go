@@ -3,6 +3,7 @@ package verificationflow
 import (
 	"errors"
 	"strings"
+	"time"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/store"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/verification"
@@ -127,4 +128,40 @@ func renewalStageBase(base string) bool {
 		return true
 	}
 	return false
+}
+
+// fenceOutcome is a fence's refusal after its wait returned current and e: a
+// limit's own refusal (fenceLimitReached) as is, so the runs' loop can tell
+// the window's refusal from any other; every other refusal names its cause
+// (renewalStop, issue #1861) and still refuses as verification.ErrVerification:
+// a refused or stale proof, a proof for another command, or a claim that
+// check reports as no longer held. check runs only after the proof passed.
+func fenceOutcome(current, c verification.Command, e error, check func() error) error {
+	var limited fenceLimitReached
+	if errors.As(e, &limited) {
+		return limited
+	}
+	if e != nil {
+		return renewalStop{proofCause(e)}
+	}
+	if current != c {
+		return renewalStop{renewProofChanged}
+	}
+	if e := check(); e != nil {
+		return renewalStop{claimCause(e)}
+	}
+	return nil
+}
+
+// renewThenFence renews the claim (renew) once 150 s or less of it are left,
+// naming a failed renewal by its claim cause, then runs the fence; with more
+// left it does neither.
+func renewThenFence(left time.Duration, renew func() error, fence func() error) error {
+	if left > 150*time.Second {
+		return nil
+	}
+	if e := renew(); e != nil {
+		return renewalStop{claimCause(e)}
+	}
+	return fence()
 }
