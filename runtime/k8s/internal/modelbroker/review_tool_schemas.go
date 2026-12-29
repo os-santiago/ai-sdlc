@@ -21,21 +21,29 @@ import (
 var reviewToolSchemas = map[string]struct{ description, parameters string }{
 	"read_file": {
 		description: "Read a file of the workspace, optionally a line range.",
-		parameters:  `{"type":"object","properties":{"path":{"type":"string","description":"File path relative to the workspace root, such as src/app.py: no leading ./ or /, no .. or .git segment, no trailing slash, no glob characters."},"offset":{"type":"integer","minimum":1,"maximum":100000,"description":"Optional first line to read, 1-indexed."},"limit":{"type":"integer","minimum":1,"maximum":100000,"description":"Optional number of lines to read."}},"required":["path"],"additionalProperties":false}`,
+		parameters:  `{"type":"object","properties":{"path":{"type":"string","description":"File path relative to the workspace root, such as src/app.py: ` + reviewPathRules + `, no glob characters."},"offset":{"type":"integer","minimum":1,"maximum":100000,"description":"Optional first line to read, 1-indexed. ` + reviewIntegerRule + `"},"limit":{"type":"integer","minimum":1,"maximum":100000,"description":"Optional number of lines to read. ` + reviewIntegerRule + `"}},"required":["path"],"additionalProperties":false}`,
 	},
 	"list_dir": {
 		description: "List the entries of one directory of the workspace (one level, not recursive).",
-		parameters:  `{"type":"object","properties":{"path":{"type":"string","description":"Directory relative to the workspace root, such as src/lib, or \".\" for the root: no leading ./ or /, no .. or .git segment, no trailing slash. Omit for the root."}},"additionalProperties":false}`,
+		parameters:  `{"type":"object","properties":{"path":{"type":"string","description":"Directory relative to the workspace root, such as src/lib, or \".\" for the root: ` + reviewPathRules + `, no glob characters. Omit for the root."}},"additionalProperties":false}`,
 	},
 	"search_text": {
 		description: "Search files of the workspace for a literal text. Give exactly one of path or glob.",
-		parameters:  `{"type":"object","properties":{"pattern":{"type":"string","description":"Literal text to find, case-insensitive; not a regular expression."},"path":{"type":"string","description":"One file to search, relative to the workspace root. Use either path or glob, never both."},"glob":{"type":"string","description":"Glob of the files to search, relative to the workspace root, such as src/**/*.py. No braces, no leading ./ or /. Use either path or glob, never both."},"regex":{"type":"boolean","enum":[false],"description":"Optional; only false is accepted."}},"required":["pattern"],"additionalProperties":false}`,
+		parameters:  `{"type":"object","properties":{"pattern":{"type":"string","minLength":1,"description":"Literal text to find, case-insensitive; not a regular expression. 1 to 512 bytes of UTF-8, no control characters (no tab or newline)."},"path":{"type":"string","description":"One file to search, relative to the workspace root: ` + reviewPathRules + `. Use either path or glob, never both."},"glob":{"type":"string","description":"Glob of the files to search, relative to the workspace root, such as src/**/*.py: ` + reviewPathRules + `. Use either path or glob, never both."},"regex":{"type":"boolean","enum":[false],"description":"Optional; only false is accepted."}},"required":["pattern"],"additionalProperties":false}`,
 	},
 	"code_query": {
 		description: "List the classes, functions and signatures of one source file (.ts, .js, .java, .py, .go, .rs).",
-		parameters:  `{"type":"object","properties":{"path":{"type":"string","description":"Source file path relative to the workspace root: no leading ./ or /, no .. or .git segment."}},"required":["path"],"additionalProperties":false}`,
+		parameters:  `{"type":"object","properties":{"path":{"type":"string","description":"Source file path relative to the workspace root: ` + reviewPathRules + `, no glob characters."}},"required":["path"],"additionalProperties":false}`,
 	},
 }
+
+// reviewPathRules states reviewPath's rules in the tool definitions, as JSON
+// string content: \\ is one backslash. Glob characters are named per tool.
+const reviewPathRules = `no leading ./, / or -, no .. or .git segment, no empty segment (so no trailing slash), none of the characters \\ ~ : ! { } ( ), no control characters, at most 512 bytes`
+
+// reviewIntegerRule states that a line number is a JSON integer without a
+// decimal point: reviewArguments refuses 1.0 although JSON Schema accepts it.
+const reviewIntegerRule = `Write it as a whole number without a decimal point, such as 10, never 10.0.`
 
 // reviewToolSchemasPayload returns the request with the description and
 // parameters of every read tool it defines replaced by reviewToolSchemas.

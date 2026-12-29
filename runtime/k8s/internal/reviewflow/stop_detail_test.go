@@ -74,3 +74,29 @@ func TestResponsePolicyStopDetailNamesTheArgumentCheck(t *testing.T) {
 		}
 	}
 }
+
+// A tool-arguments re-ask too large to send stops as model-request-too-large
+// and keeps the refusal it was to repair (CodeRabbit on #1863): the model
+// stage keeps the rule and check for that stage too, and StopDetail prints
+// them, closed set only. Another request-too-large stop carries none.
+func TestRequestTooLargeStopDetailKeepsTheArgumentRefusal(t *testing.T) {
+	refused := modelbroker.ReviewDelivery{FailureStage: "request-too-large", Refusal: "tool-arguments", ArgumentCheck: "search_text:path-and-glob"}
+	stop := modelStopError("model-request-too-large", refused)
+	if stop != (ControllerError{Stage: "model-request-too-large", Refusal: "tool-arguments", ArgumentCheck: "search_text:path-and-glob"}) {
+		t.Fatalf("%+v", stop)
+	}
+	for _, tc := range []struct {
+		err  error
+		want string
+	}{
+		{stop, "refusal=tool-arguments argument=search_text:path-and-glob"},
+		{cleanupPendingError("model-request-too-large", stop), "refusal=tool-arguments argument=search_text:path-and-glob"},
+		{modelStopError("model-request-too-large", modelbroker.ReviewDelivery{FailureStage: "request-too-large"}), ""},
+		{ControllerError{Stage: "model-request-too-large", Refusal: "x y", ArgumentCheck: "search_text:path-and-glob"}, ""},
+		{ControllerError{Stage: "model-reservation-request-too-large", Refusal: "tool-arguments", ArgumentCheck: "search_text:path-and-glob"}, ""},
+	} {
+		if got := StopDetail(tc.err); got != tc.want {
+			t.Fatalf("%+v: %q, want %q", tc.err, got, tc.want)
+		}
+	}
+}

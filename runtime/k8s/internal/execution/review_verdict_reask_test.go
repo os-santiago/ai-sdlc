@@ -42,6 +42,8 @@ type reaskHarness struct {
 	responses [][]byte
 	replies   []modelmailbox.Envelope
 	deny      atomic.Bool // refuse every later authority check
+	// onServe, when set, runs before provider answer n (1-based) is served.
+	onServe func(n int)
 }
 
 // newReaskHarness serves a read_file tool turn first, then answers in order.
@@ -66,7 +68,11 @@ func newReaskHarness(t *testing.T, reask bool, steps int, answers []reaskAnswer,
 		h.mu.Lock()
 		h.bodies = append(h.bodies, raw)
 		n := len(h.bodies)
+		onServe := h.onServe
 		h.mu.Unlock()
+		if onServe != nil {
+			onServe(n)
+		}
 		a := reaskAnswer{tool: "read_file"}
 		if n > 1 && n-2 < len(answers) {
 			a = answers[n-2]

@@ -24,8 +24,10 @@ type ControllerError struct {
 	CleanupPending bool
 	// Refusal and FirstRefusal name, for a model-response-policy stop, the
 	// response policy rules that refused the reviewer's answer and, when a
-	// re-ask was sent, its first answer (modelbroker.ReviewDelivery). Closed
-	// set values only, never model text; "" for every other stop.
+	// re-ask was sent, its first answer (modelbroker.ReviewDelivery). A
+	// model-request-too-large stop names the refused answer whose re-ask
+	// could not be sent (issue #1860). Closed set values only, never model
+	// text; "" for every other stop.
 	Refusal, FirstRefusal string
 	// ArgumentCheck and FirstArgumentCheck name the read tool argument checks
 	// of a tool-arguments Refusal and FirstRefusal
@@ -38,10 +40,11 @@ func (e ControllerError) Error() string { return "independent review stopped at 
 // modelStopError is the stop of the model stage: a model-response-policy
 // stop keeps the rules that refused the answer (refused, the failed
 // delivery), for the stop line only (StopDetail); the broker already
-// recorded the rule as the review's stop reason. Every other stage keeps
-// none.
+// recorded the rule as the review's stop reason. A model-request-too-large
+// stop keeps them too: a tool-arguments re-ask too large to send leaves the
+// refusal it was to repair (issue #1860). Every other stage keeps none.
 func modelStopError(stage string, refused modelbroker.ReviewDelivery) ControllerError {
-	if stage == "model-response-policy" {
+	if stage == "model-response-policy" || stage == "model-request-too-large" {
 		return ControllerError{Stage: stage, Refusal: refused.Refusal, FirstRefusal: refused.FirstRefusal, ArgumentCheck: refused.ArgumentCheck, FirstArgumentCheck: refused.FirstArgumentCheck}
 	}
 	return ControllerError{Stage: stage}

@@ -381,3 +381,70 @@ func TestReviewArgumentsReaskNote(t *testing.T) {
 		t.Fatal(string(retry), err)
 	}
 }
+
+// Every rule a tool definition states is one reviewArguments enforces
+// (CodeRabbit on #1863): the forbidden path characters, each refused; the
+// pattern's minLength 1, 512-byte UTF-8 bound and control-character ban;
+// and line numbers written without a decimal point. The validator stays the
+// authority.
+func TestReviewToolSchemaClaimsMatchTheValidator(t *testing.T) {
+	type property struct {
+		Type        string `json:"type"`
+		Description string `json:"description"`
+		MinLength   *int   `json:"minLength"`
+		MaxLength   *int   `json:"maxLength"`
+	}
+	properties := func(name string) map[string]property {
+		var parameters struct {
+			Properties map[string]property `json:"properties"`
+		}
+		if json.Unmarshal([]byte(reviewToolSchemas[name].parameters), &parameters) != nil {
+			t.Fatal(name, reviewToolSchemas[name].parameters)
+		}
+		return parameters.Properties
+	}
+	paths := map[string][]string{"read_file": {"path"}, "list_dir": {"path"}, "code_query": {"path"}, "search_text": {"path", "glob"}}
+	for name, keys := range paths {
+		for _, key := range keys {
+			description := properties(name)[key].Description
+			for _, c := range []string{`\`, "~", ":", "!", "{", "}", "(", ")"} {
+				if !strings.Contains(description, " "+c+" ") && !strings.Contains(description, " "+c+",") {
+					t.Fatalf("%s.%s does not name %q: %s", name, key, c, description)
+				}
+				args := `{"path":"src/a` + strings.ReplaceAll(c, `\`, `\\`) + `b.py"}`
+				if name == "search_text" {
+					args = `{"pattern":"x","` + key + `":"src/a` + strings.ReplaceAll(c, `\`, `\\`) + `b.py"}`
+				}
+				if reviewArguments(name, args) == "" {
+					t.Fatalf("%s accepts %s", name, args)
+				}
+			}
+			for _, want := range []string{"no leading ./, / or -", "no control characters", "at most 512 bytes", "no trailing slash"} {
+				if !strings.Contains(description, want) {
+					t.Fatalf("%s.%s misses %q", name, key, want)
+				}
+			}
+		}
+	}
+	pattern := properties("search_text")["pattern"]
+	if pattern.MinLength == nil || *pattern.MinLength != 1 || pattern.MaxLength != nil || !strings.Contains(pattern.Description, "1 to 512 bytes of UTF-8") || !strings.Contains(pattern.Description, "no control characters") {
+		t.Fatalf("pattern %+v", pattern)
+	}
+	for args, ok := range map[string]bool{
+		`{"pattern":"","path":"a"}`: false, `{"pattern":"a\tb","path":"a"}`: false, `{"pattern":"a\nb","path":"a"}`: false,
+		`{"pattern":"` + strings.Repeat("a", 512) + `","path":"a"}`: true, `{"pattern":"` + strings.Repeat("a", 513) + `","path":"a"}`: false,
+		`{"pattern":"` + strings.Repeat("é", 256) + `","path":"a"}`: true, `{"pattern":"` + strings.Repeat("é", 257) + `","path":"a"}`: false,
+	} {
+		if (reviewArguments("search_text", args) == "") != ok {
+			t.Fatalf("search_text %.40s: accepted %v", args, !ok)
+		}
+	}
+	for _, key := range []string{"offset", "limit"} {
+		if p := properties("read_file")[key]; p.Type != "integer" || !strings.Contains(p.Description, "without a decimal point") {
+			t.Fatalf("%s %+v", key, p)
+		}
+		if reviewArguments("read_file", `{"path":"a","`+key+`":10.0}`) == "" || reviewArguments("read_file", `{"path":"a","`+key+`":10}`) != "" {
+			t.Fatal(key, "integer rule")
+		}
+	}
+}

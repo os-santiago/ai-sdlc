@@ -61,11 +61,14 @@ func DiagnosticStage(err error) string {
 // stop line, after its stage: "refusal=<rule>", and " first=<rule>" when a
 // re-ask was sent, with each rule from modelbroker.ResponseRefusals (issue
 // #1856); a tool-arguments rule adds " argument=<tool>:<check>" (or
-// " first-argument=") from modelbroker.ReviewArgumentChecks (issue #1860). It is "" for every other stop and for a value outside that closed
-// set, so it never carries model or repository text.
+// " first-argument=") from modelbroker.ReviewArgumentChecks (issue #1860).
+// A model-request-too-large stop carries the same detail when a
+// tool-arguments re-ask was too large to send. It is "" for every other
+// stop and for a value outside that closed set, so it never carries model or
+// repository text.
 func StopDetail(err error) string {
 	var stopped ControllerError
-	if !errors.As(err, &stopped) || DiagnosticStage(err) != "model-response-policy" || !slices.Contains(modelbroker.ResponseRefusals, stopped.Refusal) {
+	if stage := DiagnosticStage(err); !errors.As(err, &stopped) || (stage != "model-response-policy" && stage != "model-request-too-large") || !slices.Contains(modelbroker.ResponseRefusals, stopped.Refusal) {
 		return ""
 	}
 	detail := "refusal=" + stopped.Refusal + argumentDetail(" argument=", stopped.Refusal, stopped.ArgumentCheck)

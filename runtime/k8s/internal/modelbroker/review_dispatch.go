@@ -97,10 +97,14 @@ func (d ReviewDispatcher) DeliverReview(ctx context.Context, c store.ReviewClaim
 	// argument and firstArgument are the argument checks of a tool-arguments
 	// refusal and firstRefusal (ReviewArgumentChecks), "" otherwise.
 	argument, firstArgument := "", ""
+	// unsentArguments marks a tool-arguments re-ask that was never sent
+	// (too large, or refused by the input budget before any reservation):
+	// the stop keeps the refusal it was to repair.
+	unsentArguments := false
 	defer func() {
 		if err != nil {
 			result.FailureStage = stage
-			if stage == "response-policy" {
+			if stage == "response-policy" || unsentArguments {
 				result.Refusal, result.FirstRefusal = refusal, firstRefusal
 				result.ArgumentCheck, result.FirstArgumentCheck = argument, firstArgument
 			}
@@ -327,8 +331,14 @@ func (d ReviewDispatcher) DeliverReview(ctx context.Context, c store.ReviewClaim
 	// authority check, with its bytes reserved in the review's 1 MiB input
 	// budget, inside the same claim, expiry and profile deadline. A forced
 	// verdict the budget cannot hold stops as review-budget-exhausted.
+	// unsent is set when resend refuses a retry deterministically before
+	// any reservation: it is over the request cap, or the review's input
+	// budget refused it (store.RefusalBudgetExhausted, rolled back). Any
+	// other reservation error may have reserved bytes and stays uncertain.
+	unsent := false
 	resend := func(retry []byte, forced bool) ([]byte, error) {
 		if len(retry) > modelmailbox.MaxRequestBytes {
+			unsent = true
 			stage = "request-too-large"
 			if forced {
 				stage = ReviewBudgetExhausted
@@ -349,7 +359,9 @@ func (d ReviewDispatcher) DeliverReview(ctx context.Context, c store.ReviewClaim
 		}
 		stage = "reask-reservation"
 		if err = d.DB.ReserveReviewReask(ctx, call, retry); err != nil {
-			if forced && store.ModelRefusalReason(err) == store.RefusalBudgetExhausted {
+			budget := store.ModelRefusalReason(err) == store.RefusalBudgetExhausted
+			unsent = budget
+			if forced && budget {
 				stage = ReviewBudgetExhausted
 				return nil, ErrRejected
 			}
@@ -430,6 +442,19 @@ func (d ReviewDispatcher) DeliverReview(ctx context.Context, c store.ReviewClaim
 		// proposal never qualifies, whatever text accompanies it.
 		mayApprove := formatOnly && firstAnswerApproves(response)
 		if response, err = resend(retry, false); err != nil {
+			// A tool-arguments re-ask that was never sent leaves the refusal
+			// it was to repair, with its check: over the cap the stop stays
+			// request-too-large, refused by the input budget it is the
+			// response-policy stop the re-ask would have avoided. No re-ask
+			// was sent, so there is no first refusal.
+			if argumentsOnly && unsent {
+				unsentArguments = true
+				firstRefusal, firstArgument = "", ""
+				if stage != "request-too-large" {
+					stage = "response-policy"
+				}
+				return result, ErrRejected
+			}
 			return result, err
 		}
 		observation, _, err = observe(response)

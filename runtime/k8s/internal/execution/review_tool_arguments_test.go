@@ -243,3 +243,86 @@ func TestReviewRequestOutgrownByTheToolSchemas(t *testing.T) {
 		})
 	}
 }
+
+// A tool-arguments re-ask that is never sent keeps the refusal it was to
+// repair, with its check and without a first refusal (CodeRabbit on #1863):
+// over the request cap it stays request-too-large; refused by the review's
+// input budget (a deterministic refusal that reserved nothing) it is the
+// response-policy stop. Any other reservation failure may have reserved
+// bytes and stays uncertain at reask-reservation, naming no refusal.
+func TestReviewToolArgumentsReaskNotSent(t *testing.T) {
+	const tools = `[{"type":"function","function":{"name":"read_file","parameters":{"type":"object"}}}]`
+	for _, tc := range []struct {
+		name, stage, rule, check, reason string
+		pad                              bool
+		serve                            func(h *reaskHarness) func(n int)
+	}{
+		{name: "too-large", stage: "request-too-large", rule: "tool-arguments", check: "search_text:path-and-glob", reason: "uncertain", pad: true},
+		// The budget is spent on the journal, balanced: the check holds the
+		// per-call bound, so the test lifts it to reach a refusal that the
+		// profile's turn bound otherwise keeps out of reach.
+		{name: "budget-refused", stage: "response-policy", rule: "tool-arguments", check: "search_text:path-and-glob", reason: "response-policy-tool-arguments", serve: func(h *reaskHarness) func(int) {
+			return func(n int) {
+				if n != 2 {
+					return
+				}
+				if _, err := h.f.Admin.Pool.Exec(`ALTER TABLE review_model_calls DROP CONSTRAINT review_model_calls_input_bytes_check`); err != nil {
+					t.Error(err)
+				}
+				if _, err := h.f.Admin.Pool.Exec(`WITH room AS (SELECT 1048576-reserved_input_bytes-16 AS n FROM review_runs WHERE id=$1)
+UPDATE review_model_calls SET input_bytes=input_bytes+(SELECT n FROM room) WHERE run_id=$1 AND sequence=1`, h.run.ID); err != nil {
+					t.Error(err)
+				}
+				if _, err := h.f.Admin.Pool.Exec(`UPDATE review_runs SET reserved_input_bytes=1048560 WHERE id=$1`, h.run.ID); err != nil {
+					t.Error(err)
+				}
+			}
+		}},
+		// An unbalanced journal is a reservation error, not a refusal.
+		{name: "reservation-error", stage: "reask-reservation", reason: "uncertain", serve: func(h *reaskHarness) func(int) {
+			return func(n int) {
+				if n != 2 {
+					return
+				}
+				if _, err := h.f.Admin.Pool.Exec(`UPDATE review_runs SET reserved_input_bytes=reserved_input_bytes+1 WHERE id=$1`, h.run.ID); err != nil {
+					t.Error(err)
+				}
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newReaskHarness(t, true, 4, []reaskAnswer{{tool: "search_text", args: pathAndGlob}}, 0)
+			if tc.serve != nil {
+				h.mu.Lock()
+				h.onServe = tc.serve(h)
+				h.mu.Unlock()
+			}
+			if result, err := h.d.DeliverReview(context.Background(), h.c, h.profile, h.request(1)); err != nil || !result.HandoffConfirmed {
+				t.Fatal("first turn", result, err)
+			}
+			second := h.request(2)
+			if tc.pad {
+				// The sent request fits the cap; the request plus the note does not.
+				base, err := modelbroker.ReviewRequestTools(h.requestTools(2, tools, 0).Payload)
+				if err != nil {
+					t.Fatal(err)
+				}
+				second = h.requestTools(2, tools, modelmailbox.MaxRequestBytes-64-len(base))
+				if sent, err := modelbroker.ReviewRequestTools(second.Payload); err != nil || len(sent) != modelmailbox.MaxRequestBytes-64 {
+					t.Fatal("edge not built", len(sent), err)
+				}
+			}
+			result, err := h.d.DeliverReview(context.Background(), h.c, h.profile, second)
+			bodies, _, replies := h.captured()
+			if err == nil || result.HandoffConfirmed || len(bodies) != 2 || len(replies) != 1 {
+				t.Fatal("re-ask sent or answer delivered", result, err, len(bodies))
+			}
+			if result.FailureStage != tc.stage || result.Refusal != tc.rule || result.ArgumentCheck != tc.check || result.FirstRefusal != "" || result.FirstArgumentCheck != "" {
+				t.Fatalf("%+v", result)
+			}
+			if reason := h.reason(t); reason != tc.reason {
+				t.Fatal("stop reason", reason)
+			}
+		})
+	}
+}

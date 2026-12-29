@@ -459,9 +459,12 @@ aliases of each other and offers `regex`, line ranges are any `number`, and
 no tool refuses extra keys. So since issue #1860 the broker sends every
 review turn with its own definitions of these four tools instead of SCC's
 (their `description` and `parameters`). Those definitions state the rules
-above: `additionalProperties: false`, integer line ranges within bounds,
-`regex` limited to `false`, and the path rules and the path-or-glob choice in
-the descriptions, without a top-level `oneOf`, which the Messages API refuses.
+above: `additionalProperties: false`, integer line ranges within bounds
+(described as written without a decimal point, since `1.0` is refused),
+`regex` limited to `false`, a `pattern` with `minLength: 1` described as at
+most 512 bytes of UTF-8 without control characters (`maxLength` counts
+characters, not bytes), and the path rules (including the forbidden
+characters) and the path-or-glob choice in the descriptions, without a top-level `oneOf`, which the Messages API refuses.
 They are guidance only. The policy still checks every answer, and SCC runs
 the calls with its own parser, which accepts every shape the definitions
 allow. The `search_text` pattern is described as case-insensitive, as SCC
@@ -505,6 +508,15 @@ that is refused again stops the review with its own rule (and check), and a
 re-asked read that the tool budget cannot hold stops as
 `review-budget-exhausted`. On a turn that may not read, a `tool-arguments`
 refusal stops the review as `response-policy-tool-arguments`, as before.
+
+A re-ask that is never sent keeps the refusal it was meant to repair, with
+its check, and has no `first=`. That happens in two cases. If the request
+plus the note exceeds 128 KiB, the stop stays `request-too-large`, and its
+stop line still shows `refusal=tool-arguments argument=<tool>:<check>`. If
+the review's input budget refuses the reservation (a deterministic refusal
+that reserved nothing), the stop is `response-policy-tool-arguments`. Any
+other reservation failure may have reserved bytes, so it stays uncertain at
+`reask-reservation`.
 
 The check is recorded on the verifier's stop line only
 (`refusal=tool-arguments argument=<tool>:<check>`): the review's stop reason
