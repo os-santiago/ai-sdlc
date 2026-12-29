@@ -2959,6 +2959,49 @@ class StallCapAdapterTests(StallCase):
             self.fail("the socket tracked after the stall stayed open")
         self.assertEqual(data, b"")
 
+    def test_a_buffered_answer_with_a_broken_body_still_turns_the_evidence_off(self):
+        """CodeRabbit on #1859: the shape is known from the headers, so a
+        malformed buffered body counts as a buffered answer."""
+        adapter = self.adapter()
+        StallUpstream.script = [("stream", 0, answer_stream(), 0)]
+        for _ in range(3):
+            adapter.complete(REQUEST, 20)
+        self.assertTrue(adapter.streams_reliably)
+        upstream = HTTPServer(("127.0.0.1", 0), FakeUpstream)
+        threading.Thread(target=upstream.serve_forever, daemon=True).start()
+        self.addCleanup(upstream.server_close)
+        self.addCleanup(upstream.shutdown)
+        FakeUpstream.seen, FakeUpstream.reply = [], (200, b"{broken", {})
+        adapter.url = "http://127.0.0.1:%d/v1/chat/completions" % upstream.server_address[1]
+        with self.assertRaises(ValueError):
+            adapter.complete(REQUEST, 20)
+        self.assertFalse(adapter.streams_reliably)
+
+    def test_the_deadline_beats_a_stall_when_both_fired_before_the_headers_were_read(self):
+        """CodeRabbit on #1859: both timers fired before the adapter read
+        the headers of a 200; the failure is the deadline."""
+        made = []
+
+        class Recorded(adapters._Deadline):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                made.append(self)
+        begin = http.client.HTTPResponse.begin
+
+        def racing(response):
+            begin(response)
+            made[-1].fire_stall()
+            made[-1].fire()
+        for patcher in (unittest.mock.patch.object(adapters, "_Deadline", Recorded),
+                        unittest.mock.patch.object(http.client.HTTPResponse, "begin", racing)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        StallUpstream.script = [("stream", 0, answer_stream(), 0)]
+        with self.assertRaises(RuntimeError) as failed:
+            self.adapter().complete(REQUEST, 20, stall=lambda now: 5)
+        self.assertTrue(made[-1].stalled.is_set() and made[-1].expired.is_set())
+        self.assertEqual(model_gateway.failure_class(failed.exception), "deadline")
+
     def test_the_headers_and_the_stall_timer_decide_once(self):
         deadline = adapters._Deadline(10, 5)
         self.assertTrue(deadline.headers())

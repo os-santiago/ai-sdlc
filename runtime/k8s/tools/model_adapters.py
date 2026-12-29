@@ -776,6 +776,9 @@ class _Call:
         # an earlier attempt's answer.
         self.upstream_status = None
         self.upstream_streamed = False
+        # Whether that answer's headers named a buffered (non-SSE) body,
+        # known before the body is read (``_read_completion``).
+        self.upstream_buffered = False
         # The completion events that answer's stream delivered (``_Stream``).
         self.upstream_events = 0
         # The caller's stall admission (issue #1857,
@@ -1523,6 +1526,7 @@ def _exchange(url, payload, headers, seconds, read, context=None, seen=None, sta
     reported as that status, and the total deadline keeps precedence."""
     if seen is not None:
         seen.upstream_status, seen.upstream_streamed, seen.upstream_events = None, False, 0
+        seen.upstream_buffered = False
     raw = payload if isinstance(payload, bytes) else encode_payload(payload)
     if len(raw) > MAX_UPSTREAM_REQUEST_BYTES:
         raise UpstreamRequestTooLarge()
@@ -1541,6 +1545,10 @@ def _exchange(url, payload, headers, seconds, read, context=None, seen=None, sta
                 refused.upstream_status = response.status if type(response.status) is int else 0
                 raise refused
             if not answered:
+                # Both timers may have fired before the headers were read:
+                # the deadline keeps precedence (CodeRabbit on #1859).
+                if deadline.expired.is_set():
+                    raise RuntimeError("completion deadline exceeded")
                 # The cap fired as the headers arrived. A 202 may be an
                 # asynchronous job: never posted again (#1830), so it is
                 # refused like an accepted 202 without events.
@@ -1802,6 +1810,10 @@ def _read_completion(response, deadline, rewrite=None, seen=None):
     server that ignored ``stream``) is read as the bounded JSON body."""
     media = (response.headers.get("Content-Type") or "").split(";")[0].strip().lower()
     if media != "text/event-stream":
+        if seen is not None:
+            # Known from the headers: a body that then fails still counts
+            # as a buffered answer (CodeRabbit on #1859).
+            seen.upstream_buffered = True
         body = _read_body(response, deadline)
         try:
             return json.loads(body)
@@ -2099,6 +2111,12 @@ class OpenAIAdapter(Adapter):
                 if call.degenerate_retries < DEGENERATE_RETRIES and deadline - time.monotonic() >= DEGENERATE_RETRY_MIN_SECONDS:
                     call.degenerate_retries += 1
                     continue
+                raise
+            except Exception:
+                # A buffered answer whose body failed (malformed, cut) still
+                # shows the upstream does not always stream.
+                if call.upstream_buffered:
+                    self.record_shape(False)
                 raise
             self.record_shape(call.upstream_streamed)
             completion = self.parse(answer, messages, names)
