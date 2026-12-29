@@ -167,20 +167,25 @@ Open the workflow of the required check and compare it with
    ```
 
 4. **Same toolchain version**, through `verification.image`.
-5. **One JUnit report within the parser's bounds**: at most 512 test cases
-   (`MaxTests`), 64 MiB, names up to 1 KiB. The runner refuses a larger
-   report, so no verification can decide; a larger suite needs a narrower
-   command, for example per module in separate installations. The proposal
+5. **One JUnit report within the parser's bounds**: at most 8192 test cases
+   (`MaxTests`, duplicates counted; 512 before issue #1868), 64 MiB, names up
+   to 1 KiB. The runner refuses a larger report (`report-too-many-tests`), so
+   no verification can decide; a larger suite needs a narrower command, for
+   example per module in separate installations. For Maven, the proposal
    counts the verified modules' test annotations (`@Test`,
    `@ParameterizedTest`, `@RepeatedTest`, `@TestFactory`, `@TestTemplate`,
    plus the tests a class inherits from a test class of its module, without
    the integration tests its Docker handling skips or excludes) and
-   notes a count above 384; above 512 the note is a `WARNING`. The count is
+   notes a count above 6144; above 8192 the note is a `WARNING`. For Python,
+   it always notes a static count of `def test` functions in `test_*.py` and
+   `*_test.py` files (pytest's default discovery), with a `WARNING` above
+   8192; compare it with `pytest --collect-only -q`. The Maven count is
    a lower bound, because a parameterized or dynamic test reports one case
    per invocation: for quarkus-super-heroes it gives 303 for rest-villains
    and rest-heroes, which report 319 cases, and 518 for all eight of the
-   repository's test-bearing modules, so the full proposal is flagged. Count
-   the cases of the first local run (step 4).
+   repository's test-bearing modules, which the former 512-case bound
+   flagged and the 8192-case bound admits. Count the cases of the first
+   local run (step 4).
 
 ### Docker-dependent tests
 
@@ -524,7 +529,7 @@ JUnit report, and its install failed offline (`ENOTCACHED`).
   flagged. An unresolved matrix requires an explicit `--check`. The test job is
   recognized by its `run:` steps; a job that tests only through an action
   (`uses:` steps) is chosen by its name.
-- At most 512 test cases per report, a 600-second command timeout, a 1 GiB
+- At most 8192 test cases per report, a 600-second command timeout, a 1 GiB
   workspace for the tree and build output, and the publication limits above.
 - Production delivery (`--delivery`) builds Quarkus JVM fast-jars only, on
   the reviewed JDK 25 runtime base, and the production role provisions no

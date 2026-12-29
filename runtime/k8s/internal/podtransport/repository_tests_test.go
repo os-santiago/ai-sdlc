@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -1034,5 +1035,67 @@ func TestTestsPodComparisonKeepsLoopbackNameResolution(t *testing.T) {
 		if exactPodTemplate(changed, template, testsPodUID, RuntimeClassAdmission{}) {
 			t.Fatal("accepted a pod with", label)
 		}
+	}
+}
+
+// Issue #1868: a pod's result log of project.MaxVerificationRepeat lines at
+// repositorytests.MaxResultBytes stays within the explicit log bound, and
+// that bound below the kubelet's default log rotation size.
+func TestTheResultLogBoundFitsTheKubeletsLogRotation(t *testing.T) {
+	if need := project.MaxVerificationRepeat * (repositorytests.MaxResultBytes + 1); need > maxResultLogBytes {
+		t.Fatalf("a result set needs %d bytes, the log bound is %d", need, maxResultLogBytes)
+	}
+	if maxResultLogBytes >= kubeletDefaultContainerLogMaxBytes {
+		t.Fatal("the log bound reaches the kubelet's default log rotation size")
+	}
+}
+
+// caseBoundLine is a result line with repositorytests.MaxTests tests, each
+// with a class, padded with JSON whitespace to exactly size bytes.
+func caseBoundLine(t *testing.T, size int) string {
+	t.Helper()
+	r := repositorytests.Run{ExitCode: 1, Tests: map[string]string{}, Classes: map[string]string{}}
+	for i := 0; i < repositorytests.MaxTests; i++ {
+		test := fmt.Sprintf("%064x", i)
+		r.Tests[test], r.Classes[test] = repositorytests.Fail, fmt.Sprintf("%016x", i)
+	}
+	line := string(r.Encode())
+	if len(line) > size {
+		t.Fatal("cannot pad", len(line), "to", size)
+	}
+	return "{" + strings.Repeat(" ", size-len(line)) + line[1:]
+}
+
+// Collect reads a result set at the case bound, every line at its largest
+// size that ParseRun accepts, and refuses it when one line is a byte longer.
+func TestTestsRunCollectsResultLinesAtTheCaseBound(t *testing.T) {
+	p, _ := testsFixturePod()
+	want := repositorytests.Repetitions(p.Run, p.Verification)
+	for name, c := range map[string]struct {
+		last   int
+		accept bool
+	}{
+		"at the bound":   {repositorytests.MaxResultBytes, true},
+		"a byte over it": {repositorytests.MaxResultBytes + 1, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			log := strings.Repeat(caseBoundLine(t, repositorytests.MaxResultBytes)+"\n", want-1) + caseBoundLine(t, c.last) + "\n"
+			_, source := testsFixturePod()
+			cluster := &testsCluster{state: "running", reply: honestReply(p, source), log: log}
+			run := testsServer(t, cluster)
+			if err := run.Prepare(context.Background(), testsPodUID); err != nil {
+				t.Fatal(err)
+			}
+			cluster.mu.Lock()
+			cluster.state = "succeeded"
+			cluster.mu.Unlock()
+			runs, raw, err := run.ReadResult(context.Background(), testsPodUID)
+			if c.accept != (err == nil) {
+				t.Fatal("accepted:", err == nil)
+			}
+			if c.accept && (len(runs) != want || len(runs[want-1].Tests) != repositorytests.MaxTests || string(raw) != log) {
+				t.Fatal(len(runs), len(raw))
+			}
+		})
 	}
 }

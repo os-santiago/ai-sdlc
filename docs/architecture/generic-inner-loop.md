@@ -127,7 +127,13 @@ from any module or source root. This fits languages with one class per file
 named after it (Java, Kotlin, Scala, Groovy). Go, TypeScript and a Kotlin
 class in a file named otherwise never map, and are refused as before. The
 keys are digests, so class names never leave the runner. The result line
-bound is now 96 KiB, which fits 512 tests with their keys.
+bound is derived from the case bound (issue #1868): `MaxTests` (8192) times
+160 bytes (a test's 64-hex identity and status, and its class key) plus a
+16 KiB reserve for every other field, about 1.27 MiB. A tests pod's log of at
+most three such lines (about 3.8 MiB) stays below the kubelet's default
+10 MiB log rotation size, so rotation cannot cut a result set. The identity
+and the encoding did not change: no digest was shortened, and a controller
+built before the change refuses a longer line instead of misreading it.
 
 *When the list is incomplete.* The runner names files from three compiler
 forms: Maven's `[ERROR] path:[line,column]` (javac, kotlinc, scalac), Go's
@@ -1292,7 +1298,7 @@ succeeded pod, from the same container instance, as exactly one line.
   dependency cache that every run mounts read-only (no network; see
   [the dependency cache](../operations/dependency-cache.md)).
 - The workspace volume holds the tree and any build output (1 GiB, on disk).
-- At most 512 test cases, a 64 MiB report (decoded as a stream, see
+- At most 8192 test cases, a 64 MiB report (decoded as a stream, see
   [report reasons](../operations/executor-failure-diagnostics.md)) and 16
   levels of suite nesting.
 - The verifier namespace's resource quota bounds what a run can request; the

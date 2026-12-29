@@ -45,7 +45,8 @@ its toolchain version, to compare with `verification.command` and the image,
 and warn when the checkout's branch is not `main`. Maven tests that need
 Docker, which the verifier lacks, are excluded by name, skipped with
 `-DskipITs` or replaced by a failing placeholder, each with a `WARNING`; a
-static test count near or over the 512-case report bound is noted too. The
+static test count near or over the 8192-case report bound is noted too (for
+Python, a count of `def test` functions is always noted). The
 [bring your own repository](../bring-your-own-repository.md) guide walks
 through the review and making verification match CI. The proposal
 keeps every default (no network, required exit code, strict checks, resolved
@@ -492,7 +493,7 @@ mvn -B -o -C -Dmaven.repo.local=/tmp/m2 -Dmaven.repo.local.tail=/deps -f rest-he
   Surefire. A case's identity includes its suite and class, so
   `UIResourceIT.tableFilters` and the `UIResourceTests.tableFilters` it
   inherits are separate tests. The merged report holds 319 cases on
-  `main`, within the 512-case bound (`MaxTests`).
+  `main`, within the 8192-case bound (`MaxTests`).
 - **Deterministic.** Plain Maven lifecycle phases, no generative step.
 
 How the decision rules read integration tests (no rule changed; pinned by

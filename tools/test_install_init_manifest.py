@@ -2174,7 +2174,7 @@ class AnonymousDockerHubPullTests(unittest.TestCase):
 
 
 class ReportCaseBoundTests(unittest.TestCase):
-    """#1303 item 6: a proposal's tests against the runner's 512-case bound."""
+    """#1303 item 6, #1868: a proposal's tests against the runner's case bound."""
 
     def test_static_case_count_counts_inherited_tests_and_skips_abstract_classes(self):
         sources = {'a/UIResourceTests.java': 'class UIResourceTests {\n@Test void a() {}\n@ParameterizedTest void b() {}\n}',
@@ -2189,10 +2189,47 @@ class ReportCaseBoundTests(unittest.TestCase):
             files = {'pom.xml': pom('big'), 'src/test/java/BigTest.java': 'class BigTest {\n%s}\n' % body}
             with tempfile.TemporaryDirectory() as directory:
                 return init.propose_manifest('example/big', materialize(files, directory))[1]
+        near, over = init.NEAR_REPORT_CASES + 1, init.MAX_REPORT_CASES + 1
         self.assertFalse(any('test cases' in n for n in notes_for(init.NEAR_REPORT_CASES)))
-        self.assertTrue(any('at least 385 test cases' in n and not n.startswith('WARNING') for n in notes_for(385)))
-        self.assertTrue(any(n.startswith('WARNING: the verified modules have at least 513 test cases')
-                            for n in notes_for(513)))
+        self.assertTrue(any('at least %d test cases' % near in n and not n.startswith('WARNING') for n in notes_for(near)))
+        self.assertFalse(any(n.startswith('WARNING') and 'test cases' in n for n in notes_for(init.MAX_REPORT_CASES)))
+        self.assertTrue(any(n.startswith('WARNING: the verified modules have at least %d test cases' % over)
+                            for n in notes_for(over)))
+
+    def test_python_static_case_count_follows_pytest_discovery(self):
+        files = {'tests/test_a.py': 'def test_one():\n    pass\nasync def test_two():\n    pass\n'
+                                    'class TestX:\n    def test_three(self):\n        pass\n    def helper(self):\n        pass\n',
+                 'pkg/b_test.py': '  def   test_four (self): pass\n',
+                 'pkg/helpers.py': 'def test_not_collected(): pass\n',
+                 'tests/conftest.py': 'def test_fixture(): pass\n',
+                 'tests/test_c.py': 'x = "def test_in_string(): no"  # def test_comment():\n'}
+        with tempfile.TemporaryDirectory() as directory:
+            root = materialize(files, directory)
+            self.assertEqual(init._python_test_cases(Path(root), sorted(files)), 4)
+
+    def test_python_proposals_report_the_case_count_against_the_bound(self):
+        def notes_for(count):
+            body = ''.join('def test_%d():\n    pass\n' % i for i in range(count))
+            files = {'pyproject.toml': '[project]\nname = "big"\n', 'tests/__init__.py': '', 'tests/test_big.py': body}
+            with tempfile.TemporaryDirectory() as directory:
+                return [n for n in init.propose_manifest('example/big', materialize(files, directory))[1]
+                        if 'test functions' in n]
+        self.assertEqual(notes_for(0), [])
+        few = notes_for(878)
+        self.assertEqual(len(few), 1)
+        self.assertIn('about 878 test functions', few[0])
+        self.assertIn('at most %d cases' % init.MAX_REPORT_CASES, few[0])
+        self.assertNotIn('close to the bound', few[0])
+        self.assertFalse(few[0].startswith('WARNING'))
+        near = notes_for(init.NEAR_REPORT_CASES + 1)
+        self.assertEqual(len(near), 1)
+        self.assertIn('close to the bound', near[0])
+        self.assertFalse(notes_for(init.MAX_REPORT_CASES)[0].startswith('WARNING'))
+        over = notes_for(init.MAX_REPORT_CASES + 1)
+        self.assertEqual(len(over), 1)
+        self.assertTrue(over[0].startswith('WARNING: the test files define about %d test functions'
+                                           % (init.MAX_REPORT_CASES + 1)))
+        self.assertIn('pytest --collect-only -q', over[0])
 
     def test_bound_matches_the_runner(self):
         decide = GOLDEN.parent.parent.parent / 'repositorytests' / 'decide.go'
