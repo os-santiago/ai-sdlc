@@ -547,8 +547,10 @@ class GatewayHandler(Handler):
         and upstream status, and an attempt the stall cap abandoned (issue
         #1857) with its cap, among ``failures`` or as the call's ``last``
         error (a stall whose retry was refused)."""
-        stalls = [failure for failure in list(failures) + ([last] if last is not None else [])
-                  if failure_class(failure) == "stall"]
+        # The call's last error may be one of ``failures`` itself (the
+        # #1650 last-chance rule raises the failure before it): counted once.
+        extra = [last] if last is not None and not any(last is failure for failure in failures) else []
+        stalls = [failure for failure in list(failures) + extra if failure_class(failure) == "stall"]
         if not failures:
             fields = {"retry_wait": waited} if waited > 0 else {}
         else:

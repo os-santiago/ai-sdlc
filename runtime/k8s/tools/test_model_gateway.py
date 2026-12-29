@@ -3035,6 +3035,43 @@ class StallCapConfigurationTests(unittest.TestCase):
                 model_gateway.stall_cap_enabled({model_gateway.STALL_CAP_ENV: bad})
             self.assertEqual(str(refused.exception), "model stall cap invalid")
 
+    def test_a_stall_raised_again_by_the_last_chance_rule_is_counted_once(self):
+        """Delta re-audit P2: a stall's retry becomes the #1650 last-chance
+        retry (the wake slipped 2 s) and runs into its deadline, so
+        ``call_with_retries`` raises the stall itself, which is also in the
+        failures. The event names it once, with its cap."""
+        now = [100.0]
+        for patcher in (unittest.mock.patch.object(upstream_policy.time, "monotonic", lambda: now[0]),
+                        unittest.mock.patch.object(upstream_policy.random, "uniform", return_value=1.0)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        stall = RuntimeError(upstream_policy.STALL_FAILURE)
+
+        def call(budget, admitted):
+            cap = admitted(now[0])
+            if cap is not None:
+                stall.stall_seconds = cap
+                now[0] += cap
+                raise stall
+            now[0] += budget
+            raise RuntimeError("completion deadline exceeded")
+
+        def sleep(seconds):
+            now[0] += seconds + 2.0
+        with self.assertRaises(RuntimeError) as failed:
+            upstream_policy.call_with_retries(call, 78.5, paced=True, window=60, sleep=sleep, stall_cap=45,
+                                              last_chance=upstream_policy.TRANSIENT_RETRY_LAST_CHANCE_SECONDS)
+        error = failed.exception
+        self.assertIs(error, stall)
+        self.assertTrue(error.attempts.last_chance)
+        fields = model_gateway.GatewayHandler._retried(error.attempts.failures, error.attempts.waited, error)
+        self.assertEqual((fields["retries"], fields["stalled"], fields["stall_cap_seconds"]), (1, 1, 45))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            model_gateway.log_call("failed", now[0], 78, reason="stall", **fields)
+        event = json.loads(out.getvalue())
+        self.assertEqual((event.get("stalled"), event.get("stallCapSeconds")), (1, 45))
+
     def test_the_event_names_a_stall_only_with_its_bounded_cap(self):
         stall = RuntimeError(upstream_policy.STALL_FAILURE)
         stall.stall_seconds = 45
@@ -3044,6 +3081,10 @@ class StallCapConfigurationTests(unittest.TestCase):
         # Not the first failure (audit N14), or the call's last error (LOW-2).
         fields = model_gateway.GatewayHandler._retried([backend_failure(429), stall], 2.0)
         self.assertEqual((fields["retried_reason"], fields["stalled"], fields["stall_cap_seconds"]), ("backend", 1, 45))
+        # The last error that is one of the failures (the #1650 rule) is
+        # counted once (delta re-audit P2).
+        fields = model_gateway.GatewayHandler._retried([stall], 2.0, stall)
+        self.assertEqual((fields["retries"], fields["stalled"], fields["stall_cap_seconds"]), (1, 1, 45))
         fields = model_gateway.GatewayHandler._retried([], 0.0, stall)
         self.assertEqual((fields.get("retries"), fields["stalled"], fields["stall_cap_seconds"]), (None, 1, 45))
         for stalled, cap, shown in ((1, 45, True), (1, 1, True), (1, 3600, True), (0, 45, False), (2, 45, False), (1, None, False), (1, 0, False),
