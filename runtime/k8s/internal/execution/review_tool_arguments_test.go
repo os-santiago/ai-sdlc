@@ -1,11 +1,15 @@
 package execution
 
 import (
+	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/modelbroker"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/modelmailbox"
 )
 
 // Arguments the response policy refuses, shaped like the proposals SCC's own
@@ -50,6 +54,7 @@ func TestReviewToolArgumentsReask(t *testing.T) {
 		name          string
 		reask         bool
 		steps         int
+		turns         int // worker turns (default 2)
 		answers       []reaskAnswer
 		bodies        int
 		delivered     bool
@@ -68,18 +73,24 @@ func TestReviewToolArgumentsReask(t *testing.T) {
 		{name: "reask-disabled", reask: false, steps: 4, answers: []reaskAnswer{bad}, bodies: 2, rule: "tool-arguments", check: "search_text:path-and-glob", reason: "response-policy-tool-arguments"},
 		// The last turn may not read, so its arguments are never re-asked.
 		{name: "last-turn", reask: true, steps: 2, answers: []reaskAnswer{bad}, bodies: 2, rule: "tool-arguments", check: "search_text:path-and-glob", reason: "response-policy-tool-arguments"},
+		// SCC's own verdict turn (toolFinal): turn 2 dispatches the rest of the
+		// tool budget (1+4 of 5), so turn 3 may not read although the profile
+		// permits 5 turns. Its arguments are never re-asked either.
+		{name: "tool-final-turn", reask: true, steps: 5, turns: 3, answers: []reaskAnswer{{tool: "read_file", calls: 4}, bad}, bodies: 3,
+			rule: "tool-arguments", check: "search_text:path-and-glob", reason: "response-policy-tool-arguments"},
 		// A re-asked read the remaining tool budget cannot hold ends at the budget.
 		{name: "reasked-overflow", reask: true, steps: 3, answers: []reaskAnswer{bad, {tool: "read_file", calls: 3}}, bodies: 3, reason: "review-budget-exhausted"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			turns := max(tc.turns, 2)
 			h := newReaskHarness(t, tc.reask, tc.steps, tc.answers, 0)
-			result, err := h.deliver(t, 2)
+			result, err := h.deliver(t, turns)
 			bodies, responses, replies := h.captured()
 			if len(bodies) != tc.bodies {
 				t.Fatalf("provider calls %d, want %d", len(bodies), tc.bodies)
 			}
-			if tc.bodies == 3 && lastNote(t, bodies[2]) != modelbroker.ReviewArgumentsReaskNote {
-				t.Fatal("re-ask note", lastNote(t, bodies[2]))
+			if tc.bodies == turns+1 && lastNote(t, bodies[turns]) != modelbroker.ReviewArgumentsReaskNote {
+				t.Fatal("re-ask note", lastNote(t, bodies[turns]))
 			}
 			if tc.delivered {
 				if err != nil || !result.HandoffConfirmed || len(replies) != 2 || string(replies[1].Payload) != string(responses[2]) {
@@ -87,7 +98,7 @@ func TestReviewToolArgumentsReask(t *testing.T) {
 				}
 				return
 			}
-			if err == nil || result.HandoffConfirmed || len(replies) != 1 {
+			if err == nil || result.HandoffConfirmed || len(replies) != turns-1 {
 				t.Fatal("refused answer delivered", result, err, len(replies))
 			}
 			if result.Refusal != tc.rule || result.ArgumentCheck != tc.check || result.FirstRefusal != tc.first || result.FirstArgumentCheck != tc.fcheck {
@@ -161,5 +172,74 @@ func TestReviewRequestsCarryTheBrokerToolSchemas(t *testing.T) {
 			request.Tools[0].Function.Parameters.Additional == nil || *request.Tools[0].Function.Parameters.Additional || !strings.Contains(string(body), `"maximum":100000`) {
 			t.Fatal("request", i, string(body))
 		}
+	}
+}
+
+// requestTools is a worker request for turn sequence with the given tools
+// value and a user message padded by pad bytes.
+func (h *reaskHarness) requestTools(sequence uint64, tools string, pad int) modelmailbox.Envelope {
+	raw := []byte(fmt.Sprintf(`{"model":"review-model","max_tokens":2048,"tools":%s,"tool_choice":"auto","messages":[{"role":"system","content":"Review"},{"role":"user","content":"Inspect source %s"}]}`, tools, strings.Repeat("a", pad)))
+	return modelmailbox.Envelope{Version: modelmailbox.Version, Kind: "request", Attempt: fmt.Sprintf("%s-1", h.run.WorkItem), PodUID: h.pod, Sequence: sequence, RequestSHA256: modelmailbox.Digest(raw), ExpiresAt: time.Now().Add(time.Minute).UnixMilli(), Payload: raw}
+}
+
+// A worker request whose tools the broker cannot decode is refused at
+// request-binding before any reservation or provider call; the worker's own
+// bytes are never sent instead (issue #1860).
+func TestReviewRequestWithUndecodableToolsIsRefused(t *testing.T) {
+	for name, tools := range map[string]string{"object": `{"type":"function"}`, "number": `[1]`, "function-string": `[{"type":"function","function":"read_file"}]`} {
+		t.Run(name, func(t *testing.T) {
+			h := newReaskHarness(t, true, 4, nil, 0)
+			request := h.requestTools(1, tools, 0)
+			if modelmailbox.ValidateRequest(request.Payload) != nil {
+				t.Fatal("the mailbox must accept the request for the broker to refuse it")
+			}
+			result, err := h.d.DeliverReview(context.Background(), h.c, h.profile, request)
+			bodies, _, replies := h.captured()
+			if err == nil || result.FailureStage != "request-binding" || result.DispatchAttempted || result.HandoffConfirmed || len(bodies) != 0 || len(replies) != 0 {
+				t.Fatal("undecodable tools not refused at request-binding", result, err, len(bodies))
+			}
+			if calls, _ := h.reserved(t); calls != 0 {
+				t.Fatal("reserved", calls)
+			}
+			h.stopped(t)
+		})
+	}
+}
+
+// The broker's tool definitions are larger than SCC's, so a worker request
+// within the cap can outgrow it once rewritten. One byte over is refused as
+// request-too-large, the final turn's name, before any reservation or
+// provider call; exactly the cap is sent (issue #1860).
+func TestReviewRequestOutgrownByTheToolSchemas(t *testing.T) {
+	scc := `[{"type":"function","function":{"name":"search_text","description":"Search for text patterns in files (supports glob patterns)","parameters":{"type":"object","properties":{"pattern":{"type":"string"},"glob":{"type":"string"},"path":{"type":"string"},"regex":{"type":"boolean"}},"required":["pattern"]}}}]`
+	for name, over := range map[string]int{"one-byte-over": 1, "exactly-the-cap": 0} {
+		t.Run(name, func(t *testing.T) {
+			h := newReaskHarness(t, true, 4, nil, 0)
+			base := h.requestTools(1, scc, 0).Payload
+			rewritten, err := modelbroker.ReviewRequestTools(base)
+			if err != nil {
+				t.Fatal(err)
+			}
+			request := h.requestTools(1, scc, modelmailbox.MaxRequestBytes+over-len(rewritten))
+			sent, err := modelbroker.ReviewRequestTools(request.Payload)
+			if err != nil || len(sent) != modelmailbox.MaxRequestBytes+over || len(request.Payload) >= modelmailbox.MaxRequestBytes || modelmailbox.ValidateRequest(request.Payload) != nil {
+				t.Fatal("edge not built", len(request.Payload), len(sent), err)
+			}
+			result, err := h.d.DeliverReview(context.Background(), h.c, h.profile, request)
+			bodies, _, replies := h.captured()
+			if over == 0 {
+				if err != nil || !result.HandoffConfirmed || len(bodies) != 1 || string(bodies[0]) != string(sent) || len(replies) != 1 {
+					t.Fatal("request at the cap not sent", result, err, len(bodies))
+				}
+				return
+			}
+			if err == nil || result.FailureStage != "request-too-large" || result.DispatchAttempted || result.HandoffConfirmed || len(bodies) != 0 || len(replies) != 0 {
+				t.Fatal("outgrown request not named request-too-large", result, err, len(bodies))
+			}
+			if calls, _ := h.reserved(t); calls != 0 {
+				t.Fatal("reserved", calls)
+			}
+			h.stopped(t)
+		})
 	}
 }

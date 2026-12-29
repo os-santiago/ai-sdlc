@@ -14,7 +14,9 @@ import (
 // every review turn. Each schema states exactly what reviewArguments
 // accepts: additionalProperties false, integer line ranges 1-100000, regex
 // only false, and the path rules and the path-or-glob choice in the
-// descriptions (top-level oneOf is not portable across providers). They are
+// descriptions (top-level oneOf is not portable across providers). The
+// search_text pattern is described as SCC runs it: a case-insensitive literal
+// match (sc-agent-cli 1f2367ab, src/tools/search-text.ts). They are
 // guidance only: reviewArguments still decides every answer.
 var reviewToolSchemas = map[string]struct{ description, parameters string }{
 	"read_file": {
@@ -27,7 +29,7 @@ var reviewToolSchemas = map[string]struct{ description, parameters string }{
 	},
 	"search_text": {
 		description: "Search files of the workspace for a literal text. Give exactly one of path or glob.",
-		parameters:  `{"type":"object","properties":{"pattern":{"type":"string","description":"Literal text to find, case-sensitive; not a regular expression."},"path":{"type":"string","description":"One file to search, relative to the workspace root. Use either path or glob, never both."},"glob":{"type":"string","description":"Glob of the files to search, relative to the workspace root, such as src/**/*.py. No braces, no leading ./ or /. Use either path or glob, never both."},"regex":{"type":"boolean","enum":[false],"description":"Optional; only false is accepted."}},"required":["pattern"],"additionalProperties":false}`,
+		parameters:  `{"type":"object","properties":{"pattern":{"type":"string","description":"Literal text to find, case-insensitive; not a regular expression."},"path":{"type":"string","description":"One file to search, relative to the workspace root. Use either path or glob, never both."},"glob":{"type":"string","description":"Glob of the files to search, relative to the workspace root, such as src/**/*.py. No braces, no leading ./ or /. Use either path or glob, never both."},"regex":{"type":"boolean","enum":[false],"description":"Optional; only false is accepted."}},"required":["pattern"],"additionalProperties":false}`,
 	},
 	"code_query": {
 		description: "List the classes, functions and signatures of one source file (.ts, .js, .java, .py, .go, .rs).",

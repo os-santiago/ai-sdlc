@@ -176,8 +176,15 @@ func (d ReviewDispatcher) DeliverReview(ctx context.Context, c store.ReviewClaim
 	// Every turn's read tools are sent with the broker's own definitions
 	// (reviewToolSchemas, issue #1860), which state exactly the arguments
 	// the response policy accepts. They change what the model is told, not
-	// what the broker accepts.
-	if sent, err = reviewToolSchemasPayload(sent); err != nil || len(sent) > modelmailbox.MaxRequestBytes || limits.Validate(sent) != nil {
+	// what the broker accepts. They are larger than SCC's, so a worker
+	// request near the cap can outgrow it: that is named request-too-large,
+	// as on the final turn, apart from binding failures.
+	sent, err = reviewToolSchemasPayload(sent)
+	if err == nil && len(sent) > modelmailbox.MaxRequestBytes {
+		stage = "request-too-large"
+		return result, ErrRejected
+	}
+	if err != nil || limits.Validate(sent) != nil {
 		return result, ErrRejected
 	}
 	if finalReviewTurn(request.Sequence, profile.MaxSteps) {

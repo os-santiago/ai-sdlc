@@ -464,7 +464,14 @@ above: `additionalProperties: false`, integer line ranges within bounds,
 the descriptions, without a top-level `oneOf`, which the Messages API refuses.
 They are guidance only. The policy still checks every answer, and SCC runs
 the calls with its own parser, which accepts every shape the definitions
-allow. Every other tool, message and field of the request keeps its value.
+allow. The `search_text` pattern is described as case-insensitive, as SCC
+matches it (pin `1f2367ab`). Every other tool, message and field of the
+request keeps its value.
+The broker's definitions are a few hundred bytes larger than SCC's. A worker
+request that fits 128 KiB only with SCC's definitions is refused before any
+reservation as `request-too-large`, the same as on the final turn. A request
+whose `tools` cannot be decoded is refused as `request-binding`; its own bytes
+are never sent instead.
 
 An answer whose read tool call breaks these rules is refused as
 `tool-arguments`. The check that failed is named from a closed set

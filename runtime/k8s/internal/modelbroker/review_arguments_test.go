@@ -278,6 +278,18 @@ func TestReviewToolSchemasStateTheArgumentRules(t *testing.T) {
 	if json.Unmarshal([]byte(reviewToolSchemas["search_text"].parameters), &search) != nil || search.Properties.Regex.Type != "boolean" || !slices.Equal(search.Properties.Regex.Enum, []bool{false}) {
 		t.Fatal("regex", search)
 	}
+	// SCC matches the pattern case-insensitively (sc-agent-cli 1f2367ab,
+	// src/tools/search-text.ts: line.toLowerCase().includes(pattern.toLowerCase())).
+	var pattern struct {
+		Properties struct {
+			Pattern struct {
+				Description string `json:"description"`
+			} `json:"pattern"`
+		} `json:"properties"`
+	}
+	if json.Unmarshal([]byte(reviewToolSchemas["search_text"].parameters), &pattern) != nil || !strings.Contains(pattern.Properties.Pattern.Description, "case-insensitive") || strings.Contains(pattern.Properties.Pattern.Description, "case-sensitive") {
+		t.Fatal("pattern description", pattern.Properties.Pattern.Description)
+	}
 	for name, args := range map[string]string{"read_file": `{"path":"src/app.py"}`, "list_dir": `{"path":"src/lib"}`, "search_text": `{"pattern":"x","glob":"src/**/*.py"}`} {
 		if reviewArguments(name, args) != "" {
 			t.Fatal("description example refused", name, args)
