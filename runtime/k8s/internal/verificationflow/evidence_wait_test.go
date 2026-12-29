@@ -173,7 +173,7 @@ func TestRunWithMailboxFenceWaitsForFreshEvidence(t *testing.T) {
 			waits := false
 			ast.Inspect(fn.Body, func(n ast.Node) bool {
 				if call, ok := n.(*ast.CallExpr); ok {
-					if id, ok := call.Fun.(*ast.Ident); ok && id.Name == "awaitFreshProof" {
+					if id, ok := call.Fun.(*ast.Ident); ok && id.Name == "awaitFreshProofPausing" {
 						waits = true
 					}
 				}
@@ -243,7 +243,8 @@ func TestNoEvidenceWaitWhileRunsAwaitTheirImport(t *testing.T) {
 			t.Fatalf("the runs loop has %d of %q, want %d", got, want, n)
 		}
 	}
-	if !strings.Contains(text, "var limited fenceLimitReached\n\t\tif errors.As(e, &limited) {\n\t\t\treturn limited\n\t\t}\n\t\tif e != nil || current != c") {
+	// fenceOutcome passes the limit's refusal on (TestRenewalAndFenceNameTheirCause).
+	if !strings.Contains(text, "return fenceOutcome(current, c, e, func() error { return db.CheckVerificationClaim(ctx, claim) })") {
 		t.Fatal("fenceBy drops the limit refusal")
 	}
 	if !strings.Contains(text, `createFence := func() error { return fenceBy(time.Now()) }`) {

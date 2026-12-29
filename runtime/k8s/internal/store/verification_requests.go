@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"slices"
 	"time"
@@ -135,10 +136,30 @@ func (db *DB) CheckVerificationClaim(ctx context.Context, c VerificationClaim) e
 		return ErrExecution
 	}
 	var valid bool
-	if db.Pool.QueryRowContext(ctx, `SELECT state='claimed' AND claim_token=$2 AND claim_until=$3 AND claim_until>clock_timestamp() AND expires_at>clock_timestamp() FROM verification_requests WHERE id=$1`, c.ID, c.Token, c.Until).Scan(&valid) != nil || !valid {
-		return ErrExecution
+	if err := db.Pool.QueryRowContext(ctx, `SELECT state='claimed' AND claim_token=$2 AND claim_until=$3 AND claim_until>clock_timestamp() AND expires_at>clock_timestamp() FROM verification_requests WHERE id=$1`, c.ID, c.Token, c.Until).Scan(&valid); err != nil {
+		return claimReadError(err)
+	}
+	if !valid {
+		return ErrVerificationClaimLost
 	}
 	return nil
+}
+
+// ErrVerificationClaimLost reports that a verification claim is no longer
+// held: the request is not claimed under this token and lease any more, its
+// lease or its command expired, or the request is gone. Any other failure
+// (identity, connection, timeout) stays plain ErrExecution. It wraps
+// ErrExecution, so every caller that refused before still refuses; it only
+// lets the verifier name the cause of a failed renewal (issue #1861).
+var ErrVerificationClaimLost = fmt.Errorf("%w: verification claim not held", ErrExecution)
+
+// claimReadError is ErrVerificationClaimLost when a claim's row did not
+// match (no row), else ErrExecution.
+func claimReadError(err error) error {
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrVerificationClaimLost
+	}
+	return ErrExecution
 }
 
 // RenewVerificationClaim extends a still-valid claim by the original lease,
@@ -151,8 +172,8 @@ func (db *DB) RenewVerificationClaim(ctx context.Context, c VerificationClaim) (
 		return VerificationClaim{}, ErrExecution
 	}
 	renewed := c
-	if db.Pool.QueryRowContext(ctx, `UPDATE verification_requests SET claim_until=LEAST(expires_at,clock_timestamp()+interval '180 seconds') WHERE id=$1 AND claim_token=$2 AND claim_until=$3 AND state='claimed' AND claim_until>clock_timestamp() AND expires_at>clock_timestamp() RETURNING claim_until`, c.ID, c.Token, c.Until).Scan(&renewed.Until) != nil {
-		return VerificationClaim{}, ErrExecution
+	if err := db.Pool.QueryRowContext(ctx, `UPDATE verification_requests SET claim_until=LEAST(expires_at,clock_timestamp()+interval '180 seconds') WHERE id=$1 AND claim_token=$2 AND claim_until=$3 AND state='claimed' AND claim_until>clock_timestamp() AND expires_at>clock_timestamp() RETURNING claim_until`, c.ID, c.Token, c.Until).Scan(&renewed.Until); err != nil {
+		return VerificationClaim{}, claimReadError(err)
 	}
 	return renewed, nil
 }
