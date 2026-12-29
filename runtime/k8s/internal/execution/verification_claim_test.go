@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"net/url"
 	"os"
 	"strings"
@@ -552,8 +553,50 @@ func TestVerificationClaimRenewalReplacesOnlyALiveClaim(t *testing.T) {
 	if db.CheckVerificationClaim(ctx, c) == nil || db.CheckVerificationClaim(ctx, renewed) != nil {
 		t.Fatal("the renewed claim must replace the old one")
 	}
-	if _, err = db.RenewVerificationClaim(ctx, c); err == nil {
-		t.Fatal("a replaced claim was renewed")
+	// A claim that is no longer held is named lost (issue #1861), and still
+	// refuses as before.
+	if err = db.CheckVerificationClaim(ctx, c); !errors.Is(err, store.ErrVerificationClaimLost) || !errors.Is(err, store.ErrExecution) {
+		t.Fatal("replaced claim check", err)
+	}
+	if _, err = db.RenewVerificationClaim(ctx, c); !errors.Is(err, store.ErrVerificationClaimLost) || !errors.Is(err, store.ErrExecution) {
+		t.Fatal("a replaced claim was renewed", err)
+	}
+	gone := renewed
+	gone.ID = "verification-" + strings.Repeat("0", 64)
+	if err = db.CheckVerificationClaim(ctx, gone); !errors.Is(err, store.ErrVerificationClaimLost) {
+		t.Fatal("missing request check", err)
+	}
+	// A renewal query that fails for another reason is no lost claim: the
+	// row is locked elsewhere, so the UPDATE itself (after the identity
+	// check) runs into the caller's deadline and returns a non-NoRows error.
+	lock, err := f.Admin.Pool.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = lock.Exec(`SELECT 1 FROM verification_requests WHERE id=$1 FOR UPDATE`, r.ID); err != nil {
+		_ = lock.Rollback()
+		t.Fatal(err)
+	}
+	short, stop := context.WithTimeout(ctx, 2*time.Second)
+	_, err = db.RenewVerificationClaim(short, renewed)
+	stop()
+	if rollback := lock.Rollback(); rollback != nil {
+		t.Fatal(rollback)
+	}
+	if err == nil || errors.Is(err, store.ErrVerificationClaimLost) || !errors.Is(err, store.ErrExecution) {
+		t.Fatal("a renewal query timeout was named lost", err)
+	}
+	// A cancelled context fails at the identity check, before any claim
+	// query; the whole call still names no lost claim. (The timed-out UPDATE
+	// above may still have run once the lock was released, so the claim it
+	// held is not checked again.)
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err = db.RenewVerificationClaim(cancelled, renewed); err == nil || errors.Is(err, store.ErrVerificationClaimLost) {
+		t.Fatal("cancelled renewal named lost", err)
+	}
+	if err = db.CheckVerificationClaim(cancelled, renewed); err == nil || errors.Is(err, store.ErrVerificationClaimLost) {
+		t.Fatal("cancelled check named lost", err)
 	}
 	if _, err = f.Admin.Pool.Exec(`UPDATE verification_requests SET claim_until=clock_timestamp()-interval '1 second' WHERE id=$1`, r.ID); err != nil {
 		t.Fatal(err)
@@ -561,8 +604,8 @@ func TestVerificationClaimRenewalReplacesOnlyALiveClaim(t *testing.T) {
 	if err = f.Admin.Pool.QueryRow(`SELECT claim_until FROM verification_requests WHERE id=$1`, r.ID).Scan(&renewed.Until); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = db.RenewVerificationClaim(ctx, renewed); err == nil {
-		t.Fatal("an expired claim was renewed")
+	if _, err = db.RenewVerificationClaim(ctx, renewed); !errors.Is(err, store.ErrVerificationClaimLost) {
+		t.Fatal("an expired claim was renewed", err)
 	}
 }
 

@@ -1482,6 +1482,33 @@ step, for example `candidate-import-transfer-timeout`:
 | `import-repeat` | A second import was refused |
 | `observe-uid` | The recorded pod UID is invalid |
 
+Since issue #1861, `runs-renew`, `import-renew` and `import-fence` also name
+why the renewal or fence failed, from a closed set: for example
+`runs-renew-evidence-stale` or, after a failed cleanup,
+`cleanup-after-runs-renew-evidence-stale`. The metric uses the same stage.
+The stop itself is unchanged. A failure that carries no cause keeps the bare
+stage.
+
+| Cause | Meaning |
+|---|---|
+| `claim-bound-stale` | The issue evidence stayed stale (intake scans failing) until the fence's wait reached the claim's 15-second reserve. The wait never renews the claim. With a fresh 180-second claim the reserve ends 165 s in, after the default wait bound (150 s at `pollSeconds` 30), so this needs `pollSeconds` 38 or more, or a claim capped by the command's expiry |
+| `evidence-stale` | The evidence stayed stale until the wait's own bound (`2 × pollSeconds + 90 s`, at most 5 minutes) or the verification's deadline ended it. With the defaults a stale wait after every run is imported stops here |
+| `no-wait-stale` | Stale evidence where no wait is allowed: before every run is imported |
+| `issue-observation-stale` | Intake scans complete, but none observed this issue within the evidence window (held behind a lane, deferred, deleted or transferred). It refuses at once and never waits |
+| `evidence-unavailable` | The current proof could not be read (an observation, the policy or the manifest), rather than refused |
+| `proof-refused` | The current proof was refused: a changed snapshot, policy, receipt or candidate |
+| `proof-changed` | The current proof passed but names another command |
+| `claim-lost` | The verification claim is no longer held: replaced, its lease or command expired, or the request is gone |
+| `claim-unavailable` | Renewing or checking the claim failed for another reason (identity, connection, timeout) |
+
+A fence that paused to wait for fresh evidence also logs one line when it
+ends, also when the verification's deadline ended it during its first
+pause: `verification evidence wait: checks=<n> waitedSeconds=<s>
+outcome=<fresh, verification-window or a cause above>`. Its timestamp less
+the waited seconds is when that fence began, to the second. The evidence was
+already stale then, possibly for longer: the line does not say when it went
+stale. The line carries counts and causes only.
+
 The stop and cleanup are unchanged. A failed cleanup after such a stop keeps
 the step, for example `cleanup-after-runs-renew`.
 

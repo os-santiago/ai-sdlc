@@ -496,6 +496,10 @@ func testsStage(stage string, err error) string {
 }
 
 func knownStage(stage string) bool {
+	// A renewal or fence stop names its cause (issue #1861).
+	if base, ok := renewalBase(stage); ok {
+		return renewalStageBase(base)
+	}
 	switch stage {
 	case "source-rate-limited", "source-credential-rejected", "source-credential-invalid", "sandbox-runtime-class", "runs-deadline", "runs-renew", "runs-context",
 		verificationWindowStage, string(stopDependencyKey), string(stopDependencyUnavailable), "already-satisfied-review-renew":
