@@ -26,6 +26,7 @@ type reaskAnswer struct {
 	content, tool, model, finish string
 	toolText                     string // text alongside a tool call
 	calls                        int    // tool calls in a tool answer (default 1)
+	args                         string // arguments of every tool call (default a read of src/a<i>.js)
 }
 
 type reaskHarness struct {
@@ -82,7 +83,11 @@ func newReaskHarness(t *testing.T, reask bool, steps int, answers []reaskAnswer,
 			}
 			var calls []any
 			for i := 0; i < max(1, a.calls); i++ {
-				calls = append(calls, map[string]any{"id": fmt.Sprintf("call-%d-%d", n, i), "type": "function", "function": map[string]string{"name": a.tool, "arguments": fmt.Sprintf(`{"path":"src/a%d.js"}`, i)}})
+				args := fmt.Sprintf(`{"path":"src/a%d.js"}`, i)
+				if a.args != "" {
+					args = a.args
+				}
+				calls = append(calls, map[string]any{"id": fmt.Sprintf("call-%d-%d", n, i), "type": "function", "function": map[string]string{"name": a.tool, "arguments": args}})
 			}
 			message["tool_calls"] = calls
 			finish = "tool_calls"

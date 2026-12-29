@@ -41,3 +41,36 @@ func TestResponsePolicyStopDetail(t *testing.T) {
 		}
 	}
 }
+
+// Issue #1860: a tool-arguments rule adds the argument check that failed,
+// for the stop and for the first answer of a re-asked turn, only from the
+// closed set and only next to a tool-arguments rule; the model stage and a
+// cleanup-pending stop keep the checks.
+func TestResponsePolicyStopDetailNamesTheArgumentCheck(t *testing.T) {
+	refused := modelbroker.ReviewDelivery{FailureStage: "response-policy", Refusal: "tool-arguments", FirstRefusal: "tool-arguments", ArgumentCheck: "list_dir:unknown-key", FirstArgumentCheck: "search_text:path-and-glob"}
+	stop := modelStopError("model-response-policy", refused)
+	pending := cleanupPendingError("model-response-policy", stop)
+	if stop.ArgumentCheck != "list_dir:unknown-key" || stop.FirstArgumentCheck != "search_text:path-and-glob" || pending.ArgumentCheck != stop.ArgumentCheck || pending.FirstArgumentCheck != stop.FirstArgumentCheck {
+		t.Fatalf("%+v %+v", stop, pending)
+	}
+	if other := modelStopError("model-evidence", refused); other != (ControllerError{Stage: "model-evidence"}) {
+		t.Fatalf("%+v", other)
+	}
+	for _, tc := range []struct {
+		err  error
+		want string
+	}{
+		{stop, "refusal=tool-arguments argument=list_dir:unknown-key first=tool-arguments first-argument=search_text:path-and-glob"},
+		{pending, "refusal=tool-arguments argument=list_dir:unknown-key first=tool-arguments first-argument=search_text:path-and-glob"},
+		{ControllerError{Stage: "model-response-policy", Refusal: "reask-approval", FirstRefusal: "tool-arguments", FirstArgumentCheck: "read_file:line-range"}, "refusal=reask-approval first=tool-arguments first-argument=read_file:line-range"},
+		{ControllerError{Stage: "model-response-policy", Refusal: "tool-arguments", ArgumentCheck: "read_file:../etc"}, "refusal=tool-arguments"},
+		{ControllerError{Stage: "model-response-policy", Refusal: "tool-arguments", ArgumentCheck: "-"}, "refusal=tool-arguments"},
+		{ControllerError{Stage: "model-response-policy", Refusal: "verdict-last-line", ArgumentCheck: "read_file:path"}, "refusal=verdict-last-line"},
+		{ControllerError{Stage: "model-response-policy", Refusal: "tool-arguments", FirstRefusal: "verdict-fence", FirstArgumentCheck: "read_file:path"}, "refusal=tool-arguments first=verdict-fence"},
+		{ControllerError{Stage: "model-evidence", Refusal: "tool-arguments", ArgumentCheck: "read_file:path"}, ""},
+	} {
+		if got := StopDetail(tc.err); got != tc.want {
+			t.Fatalf("%+v: %q, want %q", tc.err, got, tc.want)
+		}
+	}
+}

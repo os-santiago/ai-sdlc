@@ -60,18 +60,29 @@ func DiagnosticStage(err error) string {
 // StopDetail is the bounded detail of a model-response-policy stop for the
 // stop line, after its stage: "refusal=<rule>", and " first=<rule>" when a
 // re-ask was sent, with each rule from modelbroker.ResponseRefusals (issue
-// #1856). It is "" for every other stop and for a value outside that closed
+// #1856); a tool-arguments rule adds " argument=<tool>:<check>" (or
+// " first-argument=") from modelbroker.ReviewArgumentChecks (issue #1860). It is "" for every other stop and for a value outside that closed
 // set, so it never carries model or repository text.
 func StopDetail(err error) string {
 	var stopped ControllerError
 	if !errors.As(err, &stopped) || DiagnosticStage(err) != "model-response-policy" || !slices.Contains(modelbroker.ResponseRefusals, stopped.Refusal) {
 		return ""
 	}
-	detail := "refusal=" + stopped.Refusal
+	detail := "refusal=" + stopped.Refusal + argumentDetail(" argument=", stopped.Refusal, stopped.ArgumentCheck)
 	if slices.Contains(modelbroker.ResponseRefusals, stopped.FirstRefusal) {
-		detail += " first=" + stopped.FirstRefusal
+		detail += " first=" + stopped.FirstRefusal + argumentDetail(" first-argument=", stopped.FirstRefusal, stopped.FirstArgumentCheck)
 	}
 	return detail
+}
+
+// argumentDetail is label and the argument check of a tool-arguments rule
+// (issue #1860), or "" for another rule or a check outside
+// modelbroker.ReviewArgumentChecks.
+func argumentDetail(label, rule, check string) string {
+	if rule != modelbroker.RefusalToolArguments || !slices.Contains(modelbroker.ReviewArgumentChecks, check) {
+		return ""
+	}
+	return label + check
 }
 
 // The review controller's own model stages, beyond the shared dispatch ones.

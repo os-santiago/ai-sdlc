@@ -35,13 +35,59 @@ func reviewPath(value string, glob, root bool) bool {
 	}
 	return glob || !strings.ContainsAny(value, "*?[]")
 }
-func reviewArguments(name, arguments string) bool {
+
+// Argument checks of the review's read tools (ReviewArgumentChecks): each
+// names the tool and the first rule its arguments break, never a value.
+const (
+	// argumentEnvelope: empty, over 2,048 bytes, invalid UTF-8, or not one
+	// strict JSON object (duplicate keys included).
+	argumentEnvelope = "envelope"
+	// argumentPath: a path reviewPath refuses (absolute, ./, .., .git, a
+	// trailing slash, glob characters outside a glob, ...).
+	argumentPath = "path"
+	// argumentUnknownKey: a key the tool does not accept.
+	argumentUnknownKey = "unknown-key"
+	// argumentLineRange: read_file offset or limit not an integer 1-100000.
+	argumentLineRange = "line-range"
+	// argumentPattern: search_text pattern empty, over 512 bytes, or with
+	// control characters.
+	argumentPattern = "pattern"
+	// argumentRegex: search_text regex present and not false.
+	argumentRegex = "regex"
+	// argumentPathAndGlob: search_text with both path and glob.
+	argumentPathAndGlob = "path-and-glob"
+	// argumentNoScope: search_text with neither path nor glob.
+	argumentNoScope = "no-scope"
+	// argumentGlob: a search_text glob reviewPath refuses (braces, ..).
+	argumentGlob = "glob"
+)
+
+// ReviewArgumentChecks is the closed set of argument checks a tool-arguments
+// refusal names: "<tool>:<check>".
+var ReviewArgumentChecks = []string{
+	"read_file:" + argumentEnvelope, "read_file:" + argumentPath, "read_file:" + argumentUnknownKey, "read_file:" + argumentLineRange,
+	"list_dir:" + argumentEnvelope, "list_dir:" + argumentPath, "list_dir:" + argumentUnknownKey,
+	"code_query:" + argumentEnvelope, "code_query:" + argumentPath, "code_query:" + argumentUnknownKey,
+	"search_text:" + argumentEnvelope, "search_text:" + argumentPattern, "search_text:" + argumentRegex, "search_text:" + argumentPathAndGlob,
+	"search_text:" + argumentNoScope, "search_text:" + argumentPath, "search_text:" + argumentGlob, "search_text:" + argumentUnknownKey,
+}
+
+// reviewArguments returns "" when a read tool's arguments are accepted, or
+// the check that refuses them (one of ReviewArgumentChecks). The checks run
+// in a fixed order, so the first rule broken names the refusal. A name that
+// is not a read tool returns its own unnamed refusal ("-"): the response
+// guard refuses it before, as tool-outside-surface.
+func reviewArguments(name, arguments string) string {
+	if !slices.Contains(reviewReadTools, name) {
+		return "-"
+	}
+	refuse := func(check string) string { return name + ":" + check }
 	if len(arguments) == 0 || len(arguments) > 2048 || !utf8.ValidString(arguments) {
-		return false
+		return refuse(argumentEnvelope)
 	}
 	var fields map[string]json.RawMessage
 	if authority.DecodeStrict([]byte(arguments), &fields) != nil || fields == nil {
-		return false
+		return refuse(argumentEnvelope)
 	}
 	stringField := func(key string) string {
 		var v string
@@ -57,54 +103,57 @@ func reviewArguments(name, arguments string) bool {
 			p = "."
 		}
 		if !reviewPath(p, false, name == "list_dir") {
-			return false
+			return refuse(argumentPath)
+		}
+		for key := range fields {
+			if key != "path" && (name != "read_file" || (key != "offset" && key != "limit")) {
+				return refuse(argumentUnknownKey)
+			}
 		}
 		for key, v := range fields {
 			if key == "path" {
 				continue
 			}
-			if name != "read_file" || (key != "offset" && key != "limit") {
-				return false
-			}
 			var n int
 			if authority.DecodeStrict(v, &n) != nil || n < 1 || n > 100000 {
-				return false
+				return refuse(argumentLineRange)
 			}
 		}
 	case "search_text":
 		pattern := stringField("pattern")
 		if pattern == "" || len(pattern) > 512 || strings.IndexFunc(pattern, unicode.IsControl) >= 0 {
-			return false
+			return refuse(argumentPattern)
 		}
 		// Regex execution is unnecessary for this bounded recipe and can consume
 		// unbounded CPU in SCC's JS engine. Literal search only.
 		if raw, ok := fields["regex"]; ok {
 			var value bool
 			if authority.DecodeStrict(raw, &value) != nil || value || string(raw) == "null" {
-				return false
+				return refuse(argumentRegex)
 			}
 		}
 		_, hasPath := fields["path"]
 		_, hasGlob := fields["glob"]
-		if hasPath == hasGlob {
-			return false
+		if hasPath && hasGlob {
+			return refuse(argumentPathAndGlob)
 		}
-		key := "path"
+		if !hasPath && !hasGlob {
+			return refuse(argumentNoScope)
+		}
+		key, check := "path", argumentPath
 		if hasGlob {
-			key = "glob"
+			key, check = "glob", argumentGlob
 		}
 		if !reviewPath(stringField(key), true, false) {
-			return false
+			return refuse(check)
 		}
 		for key := range fields {
 			if key != "pattern" && key != "path" && key != "glob" && key != "regex" {
-				return false
+				return refuse(argumentUnknownKey)
 			}
 		}
-	default:
-		return false
 	}
-	return true
+	return ""
 }
 
 // ObserveReviewResponse accepts one complete assistant choice, either bounded
@@ -122,11 +171,35 @@ func ObserveReviewResponse(raw []byte, model string) (ReviewObservation, error) 
 // (envelope, model, truncation, tools) is not. A refusal's error is a
 // ResponseRefusal naming its rule; it matches ErrRejected.
 func observeReviewResponse(raw []byte, model string) (ReviewObservation, bool, error) {
-	o, rule := observeReviewChoice(raw, model)
+	o, rule, argument := observeReviewAnswer(raw, model)
+	if rule == RefusalToolArguments {
+		return ReviewObservation{}, false, ArgumentRefusal(argument)
+	}
 	if rule != "" {
 		return ReviewObservation{}, slices.Contains(reviewresult.VerdictRefusals, rule), ResponseRefusal(rule)
 	}
 	return o, false, nil
+}
+
+// ArgumentRefusal is the error of a review answer refused because a read
+// tool's arguments break reviewArguments: the check that failed (one of
+// ReviewArgumentChecks, issue #1860). It is a ResponseRefusal naming
+// tool-arguments (errors.As) and matches ErrRejected; it names the tool and
+// check only, never an argument value.
+type ArgumentRefusal string
+
+func (a ArgumentRefusal) Error() string { return ResponseRefusal(RefusalToolArguments).Error() }
+
+// Is makes an argument refusal an ErrRejected.
+func (a ArgumentRefusal) Is(target error) bool { return target == ErrRejected }
+
+// As makes an argument refusal the ResponseRefusal tool-arguments.
+func (a ArgumentRefusal) As(target any) bool {
+	if rule, ok := target.(*ResponseRefusal); ok {
+		*rule = RefusalToolArguments
+		return true
+	}
+	return false
 }
 
 // ResponseRefusal is the error of a review answer the response policy
@@ -196,7 +269,16 @@ var reviewReadTools = []string{"read_file", "list_dir", "search_text", "code_que
 // or the rule (one of ResponseRefusals) that refuses it. The rules are tried
 // in a fixed order, so the first one that fails names the refusal.
 func observeReviewChoice(raw []byte, model string) (ReviewObservation, string) {
-	refuse := func(rule string) (ReviewObservation, string) { return ReviewObservation{}, rule }
+	o, rule, _ := observeReviewAnswer(raw, model)
+	return o, rule
+}
+
+// observeReviewAnswer is observeReviewChoice that also returns, for a
+// tool-arguments refusal, the argument check that refused the first such
+// call (one of ReviewArgumentChecks), and "" otherwise.
+func observeReviewAnswer(raw []byte, model string) (ReviewObservation, string, string) {
+	argument := ""
+	refuse := func(rule string) (ReviewObservation, string, string) { return ReviewObservation{}, rule, argument }
 	if len(raw) < 1 || len(raw) > 32768 || !utf8.Valid(raw) || model == "" {
 		return refuse(RefusalEnvelope)
 	}
@@ -252,7 +334,8 @@ func observeReviewChoice(raw []byte, model string) (ReviewObservation, string) {
 			if !slices.Contains(reviewReadTools, tool.Function.Name) {
 				return refuse(RefusalToolOutsideSurface)
 			}
-			if !reviewArguments(tool.Function.Name, tool.Function.Arguments) {
+			if check := reviewArguments(tool.Function.Name, tool.Function.Arguments); check != "" {
+				argument = check
 				return refuse(RefusalToolArguments)
 			}
 			seen[tool.ID] = true
@@ -272,7 +355,7 @@ func observeReviewChoice(raw []byte, model string) (ReviewObservation, string) {
 		o.Verdict = verdict
 		o.FinalSHA256 = authority.Digest([]byte(*c.Message.Content))
 	}
-	return o, ""
+	return o, "", ""
 }
 
 // MatchReviewSummary compares untrusted SCC output to independently committed

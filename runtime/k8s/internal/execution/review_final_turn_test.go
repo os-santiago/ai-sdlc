@@ -98,7 +98,7 @@ func TestReviewFinalTurnRefusesToolsAndNamesTheBudget(t *testing.T) {
 				t.Fatal("first review turn", result, err)
 			}
 			result, err := d.DeliverReview(context.Background(), c, profile, final)
-			if len(bodies) != 2 || string(bodies[0]) != string(first.Payload) {
+			if len(bodies) != 2 || string(bodies[0]) != sentRequest(t, first.Payload) {
 				t.Fatal("an earlier turn was changed")
 			}
 			var sent struct {
@@ -115,7 +115,14 @@ func TestReviewFinalTurnRefusesToolsAndNamesTheBudget(t *testing.T) {
 				Role    string `json:"role"`
 				Content string `json:"content"`
 			}{"user", modelbroker.ReviewFinalTurnNote})
-			if string(sent.Tools) != `[{"type":"function","function":{"name":"read_file","parameters":{"type":"object"}}}]` || string(sent.Choice) != `"none"` || sent.Model != "review-model" || sent.MaxTokens != 2048 || len(sent.Messages) != 3 || string(sent.Messages[2]) != string(note) {
+			// The tool definitions stay, as the broker's own (issue #1860).
+			var broker struct {
+				Tools json.RawMessage `json:"tools"`
+			}
+			if json.Unmarshal([]byte(sentRequest(t, final.Payload)), &broker) != nil || !strings.Contains(string(broker.Tools), `"additionalProperties":false`) {
+				t.Fatal("broker tool definitions", string(broker.Tools))
+			}
+			if string(sent.Tools) != string(broker.Tools) || string(sent.Choice) != `"none"` || sent.Model != "review-model" || sent.MaxTokens != 2048 || len(sent.Messages) != 3 || string(sent.Messages[2]) != string(note) {
 				t.Fatalf("final turn allowed tools or lost its note: %s", bodies[1])
 			}
 			if string(sent.Messages[0]) != `{"role":"system","content":"Review <candidate> & report"}` {
@@ -141,7 +148,7 @@ func TestReviewFinalTurnRefusesToolsAndNamesTheBudget(t *testing.T) {
 			// The journal records what the provider received; the worker's reply
 			// still names the request the worker sent.
 			evidence, err := db.ReadReviewModelEvidence(context.Background(), c)
-			if err != nil || len(evidence) != 2 || evidence[0].RequestDigest != modelmailbox.Digest(first.Payload) || evidence[1].RequestDigest != modelmailbox.Digest(bodies[1]) || evidence[1].InputBytes != len(bodies[1]) {
+			if err != nil || len(evidence) != 2 || evidence[0].RequestDigest != modelmailbox.Digest([]byte(sentRequest(t, first.Payload))) || evidence[1].RequestDigest != modelmailbox.Digest(bodies[1]) || evidence[1].InputBytes != len(bodies[1]) {
 				t.Fatal("journal does not record the sent final turn", evidence, err)
 			}
 			if len(replies) != 2 || replies[1].RequestSHA256 != final.RequestSHA256 || replies[1].Sequence != 2 {

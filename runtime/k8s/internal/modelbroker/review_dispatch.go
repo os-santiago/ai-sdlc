@@ -45,6 +45,12 @@ type ReviewDelivery struct {
 	// sent it refused the re-asked answer, and FirstRefusal names the rule
 	// that refused the first one. Neither carries model text.
 	Refusal, FirstRefusal string
+	// ArgumentCheck is the read tool argument check (one of
+	// ReviewArgumentChecks) that refused the answer when Refusal is
+	// tool-arguments, and FirstArgumentCheck the one that refused the first
+	// answer of a re-asked turn when FirstRefusal is (issue #1860). Neither
+	// carries an argument value.
+	ArgumentCheck, FirstArgumentCheck string
 }
 
 func (d ReviewDispatcher) authorizeReview(ctx context.Context, r store.ReviewRun, c store.ReviewClaim) (until time.Time, err error) {
@@ -88,11 +94,15 @@ func (d ReviewDispatcher) DeliverReview(ctx context.Context, c store.ReviewClaim
 	// response-policy stop (ResponseRefusals); firstRefusal the rule that
 	// refused the first answer of a re-asked turn.
 	refusal, firstRefusal := "", ""
+	// argument and firstArgument are the argument checks of a tool-arguments
+	// refusal and firstRefusal (ReviewArgumentChecks), "" otherwise.
+	argument, firstArgument := "", ""
 	defer func() {
 		if err != nil {
 			result.FailureStage = stage
 			if stage == "response-policy" {
 				result.Refusal, result.FirstRefusal = refusal, firstRefusal
+				result.ArgumentCheck, result.FirstArgumentCheck = argument, firstArgument
 			}
 			if d.DB != nil {
 				cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
@@ -162,6 +172,13 @@ func (d ReviewDispatcher) DeliverReview(ctx context.Context, c store.ReviewClaim
 	sent := request.Payload
 	if rewritten, n := d.Changes.Rewrite(request.Payload); n > 0 && limits.Validate(rewritten) == nil {
 		sent = rewritten
+	}
+	// Every turn's read tools are sent with the broker's own definitions
+	// (reviewToolSchemas, issue #1860), which state exactly the arguments
+	// the response policy accepts. They change what the model is told, not
+	// what the broker accepts.
+	if sent, err = reviewToolSchemasPayload(sent); err != nil || len(sent) > modelmailbox.MaxRequestBytes || limits.Validate(sent) != nil {
+		return result, ErrRejected
 	}
 	if finalReviewTurn(request.Sequence, profile.MaxSteps) {
 		sent, err = finalReviewTurnPayload(sent)
@@ -283,6 +300,15 @@ func (d ReviewDispatcher) DeliverReview(ctx context.Context, c store.ReviewClaim
 		}
 		return ""
 	}
+	// argumentBy is the argument check of a tool-arguments refusal, "" for
+	// any other outcome.
+	argumentBy := func(err error) string {
+		var check ArgumentRefusal
+		if errors.As(err, &check) {
+			return string(check)
+		}
+		return ""
+	}
 	// overflowing is a well-formed read request that the worker's remaining
 	// tool budget cannot hold: SCC refuses the whole batch before running any
 	// of it and ends with exit 22, so it would never reach a verdict.
@@ -303,7 +329,7 @@ func (d ReviewDispatcher) DeliverReview(ctx context.Context, c store.ReviewClaim
 			return nil, ErrRejected
 		}
 		if limits.Validate(retry) != nil {
-			refusal = RefusalReaskRequest
+			refusal, argument = RefusalReaskRequest, ""
 			if forced {
 				refusal = RefusalForcedRequest
 			}
@@ -368,17 +394,26 @@ func (d ReviewDispatcher) DeliverReview(ctx context.Context, c store.ReviewClaim
 		// worker; the re-ask is the same request plus a fixed note. A last
 		// turn that ends without a verdict stops as review-budget-exhausted.
 		atLimit := err == nil && final && observation.Verdict == ""
-		refusal = refusedBy(observation, err)
-		if !profile.VerdictReask || reasked || !(formatOnly || atLimit) {
+		refusal, argument = refusedBy(observation, err), argumentBy(err)
+		// A read tool call whose arguments the policy refuses, on a turn that
+		// may still read, is re-asked once with the accepted argument shapes
+		// (issue #1860). It shares the review's one re-ask; a tool proposal
+		// is never an approval (mayApprove).
+		argumentsOnly := argument != "" && !final
+		if !profile.VerdictReask || reasked || !(formatOnly || atLimit || argumentsOnly) {
 			if atLimit {
 				stage = ReviewBudgetExhausted
 			}
 			return result, ErrRejected
 		}
-		firstRefusal = refusal
-		retry, e := reviewReaskPayload(sent)
+		firstRefusal, firstArgument = refusal, argument
+		note := ReviewReaskNote
+		if argumentsOnly {
+			note = ReviewArgumentsReaskNote
+		}
+		retry, e := reviewReaskPayload(sent, note)
 		if e != nil {
-			refusal = RefusalReaskRequest
+			refusal, argument = RefusalReaskRequest, ""
 			return result, ErrRejected
 		}
 		first := authority.Digest(response)
@@ -395,18 +430,18 @@ func (d ReviewDispatcher) DeliverReview(ctx context.Context, c store.ReviewClaim
 			if atLimit || (err == nil && observation.Verdict == "") {
 				stage = ReviewBudgetExhausted
 			}
-			refusal = refusedBy(observation, err)
+			refusal, argument = refusedBy(observation, err), argumentBy(err)
 			return result, ErrRejected
 		}
 		if !mayApprove && observation.Verdict == "approve" {
-			refusal = RefusalReaskApproval
+			refusal, argument = RefusalReaskApproval, ""
 			return result, ErrRejected
 		}
 		observation.Reask = &reviewresult.Reask{RequestSHA256: authority.Digest(retry), FirstResponseSHA256: first}
 	}
 	observationRaw, err := json.Marshal(observation)
 	if err != nil {
-		refusal = RefusalObservationEncoding
+		refusal, argument = RefusalObservationEncoding, ""
 		return result, ErrRejected
 	}
 	stage = "authorization-completion"
@@ -528,10 +563,18 @@ const ReviewFinalTurnNote = "This is your last turn: give the final verdict now 
 // verdict parser applies.
 const ReviewReaskNote = "Your previous answer was refused because it did not follow the answer format, and it was discarded. Answer this turn again. If you still need to read files and this is not your last turn, request read-only tools and write no verdict. Otherwise write the final answer as plain text: no code fences, no line that starts with \"<\", and the word \"verdict\" followed by a colon only once, in the last line, which is exactly VERDICT: approve or VERDICT: request_changes."
 
-// reviewReaskPayload appends ReviewReaskNote as a last user message to the
-// request already sent for this turn. Every other field and message keeps its
+// ReviewArgumentsReaskNote is the broker's fixed instruction for the one
+// permitted re-ask of a review turn whose read tool call arguments the
+// response policy refused (issue #1860). It carries no source, model,
+// argument or repository content, and restates the shapes reviewArguments
+// accepts.
+const ReviewArgumentsReaskNote = "Your previous answer was refused because the arguments of a read tool call were outside the accepted shapes, and it was discarded. Request the read-only tool calls again using only these shapes, with no other keys: read_file {\"path\": a file, and optionally \"offset\" and \"limit\", integers from 1 to 100000}; list_dir {\"path\": a directory}, or {} for the root; code_query {\"path\": a file}; search_text {\"pattern\": literal text, and exactly one of \"path\": a file or \"glob\": a file glob such as src/**/*.py}, where \"regex\" may only be false. Every path and glob is relative to the workspace root, with no leading ./ or /, no .. or .git segment, no trailing slash and no braces, and only a glob may hold * ? [ or ]."
+
+// reviewReaskPayload appends text (ReviewReaskNote or
+// ReviewArgumentsReaskNote) as a last user message to the request already
+// sent for this turn. Every other field and message keeps its
 // JSON value, including a final turn's tool_choice "none".
-func reviewReaskPayload(sent []byte) ([]byte, error) {
+func reviewReaskPayload(sent []byte, text string) ([]byte, error) {
 	var fields map[string]json.RawMessage
 	if authority.DecodeStrict(sent, &fields) != nil || fields == nil {
 		return nil, ErrRejected
@@ -543,7 +586,7 @@ func reviewReaskPayload(sent []byte) ([]byte, error) {
 	note, err := encodeVerbatim(struct {
 		Role    string `json:"role"`
 		Content string `json:"content"`
-	}{"user", ReviewReaskNote})
+	}{"user", text})
 	if err != nil {
 		return nil, ErrRejected
 	}

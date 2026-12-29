@@ -1040,7 +1040,10 @@ with [`tool_choice: "none"`](review-model-guard.md#final-turn-no-tool-calls)
 and refuses a tool call there as `model-review-budget-exhausted`, and an
 answer without a valid verdict line as `model-response-policy`. A
 `model-response-policy` stop line also names the rule that refused the
-answer (`refusal=<rule>`, and `first=<rule>` after a re-ask), and the review
+answer (`refusal=<rule>`, and `first=<rule>` after a re-ask; a
+`tool-arguments` rule adds `argument=<tool>:<check>`, see
+[read tool arguments](review-model-guard.md#read-tool-arguments), issue
+#1860), and the review
 stops with the reason `response-policy-<rule>`
 ([response-policy stops](review-model-guard.md#response-policy-stops), issue
 #1856). Unlike the

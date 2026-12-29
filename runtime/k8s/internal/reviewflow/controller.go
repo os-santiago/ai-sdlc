@@ -27,6 +27,10 @@ type ControllerError struct {
 	// re-ask was sent, its first answer (modelbroker.ReviewDelivery). Closed
 	// set values only, never model text; "" for every other stop.
 	Refusal, FirstRefusal string
+	// ArgumentCheck and FirstArgumentCheck name the read tool argument checks
+	// of a tool-arguments Refusal and FirstRefusal
+	// (modelbroker.ReviewArgumentChecks, issue #1860); "" otherwise.
+	ArgumentCheck, FirstArgumentCheck string
 }
 
 func (e ControllerError) Error() string { return "independent review stopped at " + e.Stage }
@@ -38,7 +42,7 @@ func (e ControllerError) Error() string { return "independent review stopped at 
 // none.
 func modelStopError(stage string, refused modelbroker.ReviewDelivery) ControllerError {
 	if stage == "model-response-policy" {
-		return ControllerError{Stage: stage, Refusal: refused.Refusal, FirstRefusal: refused.FirstRefusal}
+		return ControllerError{Stage: stage, Refusal: refused.Refusal, FirstRefusal: refused.FirstRefusal, ArgumentCheck: refused.ArgumentCheck, FirstArgumentCheck: refused.FirstArgumentCheck}
 	}
 	return ControllerError{Stage: stage}
 }
@@ -46,7 +50,7 @@ func modelStopError(stage string, refused modelbroker.ReviewDelivery) Controller
 // cleanupPendingError is the stop of a run whose cleanup did not complete:
 // the primary stage, with the refusal rules of the stop it replaces.
 func cleanupPendingError(primary string, stopped ControllerError) ControllerError {
-	return ControllerError{Stage: primary, CleanupPending: true, Refusal: stopped.Refusal, FirstRefusal: stopped.FirstRefusal}
+	return ControllerError{Stage: primary, CleanupPending: true, Refusal: stopped.Refusal, FirstRefusal: stopped.FirstRefusal, ArgumentCheck: stopped.ArgumentCheck, FirstArgumentCheck: stopped.FirstArgumentCheck}
 }
 
 type Proof struct {
