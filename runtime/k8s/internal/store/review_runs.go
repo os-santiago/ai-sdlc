@@ -262,11 +262,23 @@ func ReviewResponsePolicyRefusal(reason string) string {
 	return rule
 }
 
+// reviewStopReason reports whether StopReview may write reason: the fixed
+// stop reasons, a model call stop (ReviewModelStopReasons) or a response
+// policy stop (ReviewResponsePolicyReasons, exactly the closed set). The
+// review_runs reason check enforces the same list in the schema.
+func reviewStopReason(reason string) bool {
+	switch reason {
+	case "expired", "revoked", "uncertain", "rejected", "request-changes", ReviewBudgetExhausted:
+		return true
+	}
+	return slices.Contains(ReviewModelStopReasons, reason) || slices.Contains(ReviewResponsePolicyReasons, reason)
+}
+
 func (db *DB) StopReview(ctx context.Context, c ReviewClaim, reason string) error {
 	c.revoke()
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	if AssertComponent(ctx, db.Pool, "verifier") != nil || (reason != "expired" && reason != "revoked" && reason != "uncertain" && reason != "rejected" && reason != "request-changes" && reason != ReviewBudgetExhausted && !slices.Contains(ReviewModelStopReasons, reason) && !slices.Contains(ReviewResponsePolicyReasons, reason)) {
+	if AssertComponent(ctx, db.Pool, "verifier") != nil || !reviewStopReason(reason) {
 		return ErrExecution
 	}
 	// A lost claim commit may leave Until unknown; the fresh token still scopes

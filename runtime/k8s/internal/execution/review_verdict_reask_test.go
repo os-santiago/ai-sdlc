@@ -308,7 +308,11 @@ func TestReviewVerdictReaskRechecksAuthority(t *testing.T) {
 	if err == nil || result.FailureStage != "reask-authorization" || len(bodies) != 2 || bytes != len(bodies[0])+len(bodies[1]) || len(replies) != 1 {
 		t.Fatal("re-ask without authority", result, err, len(bodies), bytes)
 	}
-	h.stopped(t)
+	// Stopped at the re-ask's authority, not at the response policy: the
+	// refused first answer's rule is not the reason (issue #1856).
+	if reason := h.reason(t); reason != "uncertain" {
+		t.Fatal("stop reason", reason)
+	}
 }
 
 // ReserveReviewReask itself: only the started call with its own token and

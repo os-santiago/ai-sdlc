@@ -83,7 +83,8 @@ func TestReviewFirstTurnVerdictNamesItsRule(t *testing.T) {
 }
 
 // Other outcomes name no refusal: a delivered turn, a step-budget stop (its
-// own reason) and a stop before the response policy.
+// own reason) and a stop at another stage after a refused answer (the
+// re-ask's authority), which stays uncertain.
 func TestReviewRefusalIsOnlyForResponsePolicyStops(t *testing.T) {
 	t.Run("delivered", func(t *testing.T) {
 		h := newReaskHarness(t, true, 3, []reaskAnswer{{content: "Checked.\nVERDICT: request_changes"}}, 0)
@@ -108,6 +109,11 @@ func TestReviewRefusalIsOnlyForResponsePolicyStops(t *testing.T) {
 		if err == nil || result.FailureStage == "response-policy" || result.Refusal != "" || result.FirstRefusal != "" {
 			t.Fatal("authority", result, err)
 		}
+		// The first answer was refused (verdict-last-line), but the review
+		// stopped at the re-ask's authority, so its reason is uncertain.
+		if reason := h.reason(t); reason != "uncertain" {
+			t.Fatal("stop reason", reason)
+		}
 	})
 }
 
@@ -116,6 +122,17 @@ func TestReviewRefusalIsOnlyForResponsePolicyStops(t *testing.T) {
 // rule for the stop line.
 func TestReviewResponsePolicyStopWithoutMigrationIsUncertain(t *testing.T) {
 	h := newReaskHarness(t, false, 3, []reaskAnswer{{content: "Checked.\n**VERDICT: approve**"}}, 0)
+	// The package's tests share one database: restore the current reason
+	// check (0109's) when this test ends, so later tests still see it.
+	var current string
+	if err := h.f.Admin.Pool.QueryRow(`SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='review_runs_reason_check' AND conrelid='review_runs'::regclass`).Scan(&current); err != nil || !strings.Contains(current, "response-policy-observation-encoding") {
+		t.Fatal("current reason check", current, err)
+	}
+	t.Cleanup(func() {
+		if _, err := h.f.Admin.Pool.Exec(`ALTER TABLE review_runs DROP CONSTRAINT review_runs_reason_check; ALTER TABLE review_runs ADD CONSTRAINT review_runs_reason_check ` + current); err != nil {
+			t.Error("restore reason check", err)
+		}
+	})
 	if _, err := h.f.Admin.Pool.Exec(`ALTER TABLE review_runs DROP CONSTRAINT review_runs_reason_check;
 ALTER TABLE review_runs ADD CONSTRAINT review_runs_reason_check CHECK(reason IN ('','expired','revoked','uncertain','rejected','request-changes','review-budget-exhausted','criterion-conflict','model-provider','model-provider-request-too-large','model-provider-rate-limited','model-deadline'))`); err != nil {
 		t.Fatal(err)

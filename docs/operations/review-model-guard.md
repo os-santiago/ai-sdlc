@@ -392,10 +392,17 @@ The format refusals are the six verdict format rules (`verdict-length`,
 Only they can be [re-asked](#format-re-ask-opt-in), together with a
 well-formed tool proposal on the last turn; `verdict-on-first-turn` and every
 other rule are never re-asked. When a re-ask was sent, the reason names the
-rule that refused the re-asked answer. A well-formed tool proposal on the
-last turn that is not re-asked is not one of these stops: it stops as
-`review-budget-exhausted` ([step budget](#step-budget-forced-verdict)). Text
-without a valid verdict on the last turn (or on the forced verdict turn)
+rule that refused the re-asked answer. These ends are not response-policy
+stops; each stops as `review-budget-exhausted`
+([step budget](#step-budget-forced-verdict)):
+
+- a well-formed tool proposal on the last turn that is not re-asked;
+- a re-ask of such a last-turn proposal whose answer is refused for any
+  reason, and a re-asked answer that is again only a tool proposal;
+- a forced verdict turn whose answer is refused for any reason or holds no
+  verdict.
+
+Text without a valid verdict on the last turn (not the forced verdict turn)
 breaks a verdict format rule, so without a re-ask it stops as that
 `response-policy-verdict-*` reason.
 
@@ -412,7 +419,8 @@ feedback:
   attribute; the factory reads `review-stopped` with that cause, and the
   delivery funnel classes it `review-rejected`, like `uncertain` (it is not
   a provider stop);
-- the evaluation battery reads it as a policy stop (`policy-stop`);
+- the evaluation battery reads it as a policy stop (`policy-stop`) from
+  the stop line's first word, `model-response-policy`, not from the reason;
 - the [stop comment](admission-feedback.md#stop-feedback) of the lane is
   `review-stopped`, as it was for `uncertain`.
 
