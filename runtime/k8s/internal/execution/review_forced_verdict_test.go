@@ -155,8 +155,8 @@ func TestReviewToolBudgetVerdictTurn(t *testing.T) {
 				t.Fatalf("provider calls %d, want %d", len(bodies), tc.bodies)
 			}
 			// SCC's verdict turn is not the profile's last turn: the broker
-			// sends it unchanged.
-			if string(bodies[2]) != string(h.request(3).Payload) {
+			// sends it unchanged apart from its read tool definitions (#1860).
+			if string(bodies[2]) != sentRequest(t, h.request(3).Payload) {
 				t.Fatalf("verdict turn request changed: %s", bodies[2])
 			}
 			if tc.stage != "" {
@@ -184,7 +184,7 @@ func TestReviewToolBudgetVerdictTurn(t *testing.T) {
 }
 
 // Reviews that never reach the tool budget keep their behaviour: tool turns
-// within the budget are delivered unchanged and a verdict completes the
+// within the budget are delivered unchanged (apart from the read tool definitions, #1860) and a verdict completes the
 // review with no extra provider call.
 func TestReviewWithinTheStepBudgetIsUnchanged(t *testing.T) {
 	h := newReaskHarness(t, true, 8, []reaskAnswer{{tool: "read_file", calls: 4}, {tool: "read_file", calls: 2}, {content: "Checked.\nVERDICT: approve"}}, 0)
@@ -194,7 +194,7 @@ func TestReviewWithinTheStepBudgetIsUnchanged(t *testing.T) {
 		t.Fatal("normal review changed", result, err, len(bodies), len(replies))
 	}
 	for i := range bodies {
-		if string(bodies[i]) != string(h.request(uint64(i+1)).Payload) || string(replies[i].Payload) != string(responses[i]) {
+		if string(bodies[i]) != sentRequest(t, h.request(uint64(i+1)).Payload) || string(replies[i].Payload) != string(responses[i]) {
 			t.Fatal("turn changed", i)
 		}
 	}
