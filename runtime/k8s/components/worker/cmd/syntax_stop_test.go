@@ -21,3 +21,14 @@ func TestCandidateStoppedNamesTheSyntaxLocation(t *testing.T) {
 		t.Fatal(other)
 	}
 }
+
+// Issue #1865: an engine-budget-seconds stop's log line names the budget
+// stage, exit 30 and the same syntax detail.
+func TestCandidateStoppedNamesTheEngineBudgetAndTheSyntaxLocation(t *testing.T) {
+	line := candidateStopped(execution.EngineBudgetSyntaxStopForTest(30, "src/context_peer/autoupdate.py", 121))
+	for _, want := range []string{"stopped safely: engine-budget-seconds ", "workerExitCode=30", " syntaxFile=src/context_peer/autoupdate.py syntaxLine=121"} {
+		if !strings.Contains(line, want) {
+			t.Fatal(want, line)
+		}
+	}
+}

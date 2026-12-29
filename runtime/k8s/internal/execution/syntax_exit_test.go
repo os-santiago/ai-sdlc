@@ -64,7 +64,7 @@ func TestGenerationSyntaxStageAndDiagnostic(t *testing.T) {
 		}
 	}
 	// Twins: the neighbouring codes keep their stages.
-	if workerExitStage([]byte(`{"attempt":1}`), candidate.UnbuiltFinalEditExitCode) != "" || workerExitStage([]byte(`{"attempt":1}`), 30) != "" {
+	if workerExitStage([]byte(`{"attempt":1}`), candidate.UnbuiltFinalEditExitCode) != "" || workerExitStage([]byte(`{"attempt":1}`), 32) != "" {
 		t.Fatal("other exits")
 	}
 	err := GenerationSyntaxStopForTest("src/a.py", 3)

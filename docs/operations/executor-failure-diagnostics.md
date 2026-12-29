@@ -711,7 +711,8 @@ The gate runs twice:
   continuation that fails or is cut is restored and salvaged.
 - **After the export is aligned**, on every exit the controller would export
   (0, 23, 25, 26, 27 and 28). A candidate that still holds an unparseable
-  changed file exits 29 instead.
+  changed file exits 29 instead, or 30 or 31 when a launcher budget ended
+  the generation ([exits 30 and 31](#engine-budget-exits-30-and-31)).
 
 Exit 29 is never exported, captured or verified. The controller retains the
 observation and stops the attempt as `generation-syntax`. The candidate
@@ -740,6 +741,49 @@ be refused unless the file's base version also fails to parse.
 The code needs the worker image and the controller of this change together.
 This changes no configuration: the execution configuration, its digest and
 every compiled workload are unchanged.
+
+#### Engine budget exits 30 and 31
+
+Issue #1865. SCC checks its time and step budgets only between steps,
+before each model call. A tool edit takes effect when its call runs, so a
+budget can end a generation in the middle of a multi-step edit and leave a
+changed file that does not parse. The syntax-check continuations run only
+after a clean exit, and a budget exit has no budget left for one. The final
+syntax gate still refuses such a candidate, but the cause is the budget
+and the unparseable file is its symptom. The launcher therefore keeps the
+budget in the exit code instead of replacing it with 29:
+
+| Launcher exit before the gate | Gate refuses | Exit | Stop |
+|---|---|---|---|
+| 26 (time budget) | yes | 30 | `engine-budget-seconds` |
+| 25 (step budget) | yes | 31 | `engine-budget-steps` |
+| 0, 23, 27 or 28 | yes | 29 | `generation-syntax` |
+| any | no, or cannot tell | unchanged | as before |
+
+Exits 30 and 31 are, like 29, never exported, captured or verified, and
+spend no verification attempt or repair. The controller keeps the first
+unparseable file's location with the observation (migration 0110 admits
+it for 30 and 31; without it the observation is kept without the
+location). The worker logs
+`candidate reconciliation stopped safely: engine-budget-seconds ... workerExitCode=30 ... syntaxFile=<path> syntaxLine=<line>`.
+The flow console's `execution/stop` event is `stopped-safely` (a budget,
+not a model fault) with diagnostic `engine-budget-seconds` or
+`engine-budget-steps` and the same `syntaxFile` and `syntaxLine`
+attributes, so the factory counts it as `generation-stopped`. The engine
+self-report row keeps the launcher's budget (`launcher_budget` `seconds`
+for 30, `steps` for 31): before these codes such a run exited 29 and read
+`engineBudget=seconds.none.disagree`, although SCC and the launcher agreed.
+The time-budget code is decided on the launcher's clocks exactly like
+exit 26 ([telling them apart](#telling-a-time-out-from-a-step-budget-stop)).
+
+What to do: the generation ran out of budget, so raise `generationSeconds`
+(or `generationSteps`), or split the issue. A review repair has the same
+budget as a fresh generation
+([repair time budget](review-repair.md#repair-time-budget)).
+
+The worker image and the controller of this change go together. A
+controller from before it stops an exit 30 or 31 as a generic
+`worker-exit-30` or `worker-exit-31`, never exported.
 
 #### Telling a time-out from a step-budget stop
 

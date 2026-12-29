@@ -78,8 +78,8 @@ type SCCTermination struct {
 	// (at most MaxSCCTailLines lines and MaxSCCTailBytes bytes), or "".
 	Tail string
 	// SyntaxPath and SyntaxLine locate the first changed file the final
-	// syntax gate refused (issue #1831), for a SyntaxInvalidExitCode exit
-	// only: a clean repository path (ValidSyntaxLocation) and its 1-based
+	// syntax gate refused (issue #1831), for a syntax-refused exit only
+	// (candidate.SyntaxRefusedExitCode: 29, 30 or 31): a clean repository path (ValidSyntaxLocation) and its 1-based
 	// line (0 when the parser named none). SyntaxPath is "" otherwise.
 	SyntaxPath string
 	SyntaxLine int

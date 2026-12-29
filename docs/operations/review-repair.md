@@ -166,6 +166,38 @@ expired unclaimed. A child that never reaches the worker before its own window
 ends, or no child before the original request expires, produces the expired
 rejection fact.
 
+### Repair time budget
+
+A review repair keeps the generation time budget of a fresh generation:
+the profile's `maxSeconds`, with SCC's `--max-seconds` derived from it by
+`executor.SCCSeconds` exactly as for the first attempt (1,575 s of SCC time
+at `maxSeconds` 1,800 and `callSeconds` 600). The launcher would only cut
+it, to the child's expiry minus the capture margin
+(`executor.RepairGenerationSeconds`), and the child's own window
+(`execution.RepairExpiry`, above) always leaves the whole budget. This is
+deliberate (issue #1865):
+
+- A repair is not smaller work. It reads the review's findings and the
+  rejected candidate before it edits, so its prompt is larger (run 10 of
+  the v0.2.0-beta.2 validation: 605k prompt tokens for the repair against
+  341k for the first attempt), and it must still reach a candidate that
+  passes verification and a fresh review. A smaller budget would end it
+  earlier on the same work.
+- It cannot be larger. `MaxGenerationSeconds` (1,800 s) is the reviewed
+  ceiling from which the Pod deadline, the launcher's process bound, the
+  lifecycle claim and the command lifetime are all derived, below the
+  one-hour bound every command verifier enforces. A repair-only extension
+  would need all of them raised for one attempt.
+- Model calls stay bounded separately: the repair gets the work item's
+  remaining calls (the reserve above), never more.
+
+A repair that runs out of time is therefore an operator signal to raise
+`generationSeconds` or to split the issue, not a model fault. When a
+launcher budget ends a generation whose final candidate does not parse,
+the stop names the budget: `engine-budget-seconds` or `engine-budget-steps`
+([exits 30 and 31](executor-failure-diagnostics.md#engine-budget-exits-30-and-31)),
+never `generation-syntax`.
+
 The worker starts from the rejected candidate and treats the feedback as
 untrusted data. With generator tools, its context pack starts from the files the
 feedback names and the files the rejected candidate changed. Issue acceptance criteria, reviewed policy and model settings

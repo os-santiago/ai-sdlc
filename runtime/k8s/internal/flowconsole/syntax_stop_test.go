@@ -31,6 +31,12 @@ func TestFlowConsoleNamesTheGenerationSyntaxStop(t *testing.T) {
 		"older journal": {candidate.SyntaxInvalidExitCode, "", 0, "generation-syntax", "", "", flowevent.KindFailed},
 		"invalid path":  {candidate.SyntaxInvalidExitCode, "../x.py", 3, "generation-syntax", "", "", flowevent.KindFailed},
 		"other exit":    {candidate.UnbuiltFinalEditExitCode, "src/a.py", 3, "worker-exit-28", "", "", flowevent.KindStoppedSafely},
+		// Issue #1865: a launcher budget that ended the generation names the
+		// stop, a safe stop, with the same syntax detail.
+		"time budget":         {candidate.TimeBudgetSyntaxExitCode, "src/context_peer/autoupdate.py", 121, "engine-budget-seconds", "autoupdate.py", "121", flowevent.KindStoppedSafely},
+		"step budget":         {candidate.StepBudgetSyntaxExitCode, "pkg/__init__.py", 2, "engine-budget-steps", "file:__init__.py", "2", flowevent.KindStoppedSafely},
+		"budget, no location": {candidate.TimeBudgetSyntaxExitCode, "", 0, "engine-budget-seconds", "", "", flowevent.KindStoppedSafely},
+		"next code":           {32, "src/a.py", 3, "worker-exit-32", "", "", flowevent.KindStoppedSafely},
 	} {
 		code := c.code
 		j := store.FlowJournal{
@@ -47,7 +53,11 @@ func TestFlowConsoleNamesTheGenerationSyntaxStop(t *testing.T) {
 			t.Fatalf("%s: %v", name, err)
 		}
 		f := failedFlow(t, Factory(events, Status{}, base.Add(time.Hour)))
-		if f.Cause != c.want || f.Station != "generation" {
+		category := "generation-stopped"
+		if c.kind == flowevent.KindFailed {
+			category = "generation-refused"
+		}
+		if f.Cause != c.want || f.Station != "generation" || f.Category != category {
 			t.Fatalf("%s: flow %+v", name, f)
 		}
 	}

@@ -68,6 +68,15 @@ const GenerationNoChangeStage = candidate.GenerationNoChangeStage
 // (candidate.SyntaxInvalidExitCode, issue #1831).
 const GenerationSyntaxStage = candidate.GenerationSyntaxStage
 
+// EngineBudgetSecondsStage and EngineBudgetStepsStage are the stops of a
+// generation that ended on a launcher budget and whose candidate the syntax
+// gate then refused (candidate.TimeBudgetSyntaxExitCode and
+// StepBudgetSyntaxExitCode, issue #1865).
+const (
+	EngineBudgetSecondsStage = candidate.EngineBudgetSecondsStage
+	EngineBudgetStepsStage   = candidate.EngineBudgetStepsStage
+)
+
 func (e workerFailure) Error() string {
 	if e.stage != "" {
 		return "execution controller stopped: " + e.stage
@@ -88,10 +97,12 @@ func (e workerFailure) Unwrap() error {
 // other exit the generic worker-exit stage (""). Only the signed
 // assignment's attempt and repair references are read.
 func workerExitStage(assignment []byte, code int32) string {
-	if code == candidate.SyntaxInvalidExitCode {
+	if stage := candidate.SyntaxRefusedStage(code); stage != "" {
 		// The launcher's syntax gate refused the candidate (issue #1831),
 		// for any generation: initial, repair or external review repair.
-		return GenerationSyntaxStage
+		// A generation a launcher budget ended is named by that budget
+		// (issue #1865), the syntax location kept as its detail.
+		return stage
 	}
 	if code != candidate.NoChangeExitCode {
 		return ""
@@ -171,13 +182,14 @@ func NoChangeDiagnostic(err error) (cause, counts string, ok bool) {
 }
 
 // GenerationSyntaxDiagnostic returns the location of the first unparseable
-// changed file of a generation-syntax stop (issue #1831): a clean repository
+// changed file of a generation-syntax stop (issue #1831), or of an
+// engine-budget-seconds or engine-budget-steps stop (issue #1865): a clean repository
 // path and its line (0 when the parser named none), from the launcher's
 // untrusted termination record. ok is false for every other stop and for a
 // stop whose record carried none.
 func GenerationSyntaxDiagnostic(err error) (path string, line int, ok bool) {
 	var failed workerFailure
-	if !errors.As(err, &failed) || failed.stage != GenerationSyntaxStage || failed.scc.SyntaxPath == "" ||
+	if !errors.As(err, &failed) || !candidate.SyntaxRefusedExitCode(failed.code) || failed.stage != candidate.SyntaxRefusedStage(failed.code) || failed.scc.SyntaxPath == "" ||
 		!executor.ValidSyntaxLocation(failed.scc.SyntaxPath, failed.scc.SyntaxLine) {
 		return "", 0, false
 	}
@@ -190,6 +202,15 @@ func GenerationSyntaxDiagnostic(err error) (path string, line int, ok bool) {
 func GenerationSyntaxStopForTest(path string, line int) error {
 	return workerFailure{code: candidate.SyntaxInvalidExitCode, recorded: true, stage: GenerationSyntaxStage,
 		scc: executor.SCCTermination{Label: "exit:0", SyntaxPath: path, SyntaxLine: line}}
+}
+
+// EngineBudgetSyntaxStopForTest is the stop of a syntax-refused exit code
+// (candidate.SyntaxRefusedExitCode) whose termination record names path and
+// line, for other packages' tests (the worker's log line); it grants and
+// decides nothing.
+func EngineBudgetSyntaxStopForTest(code int32, path string, line int) error {
+	return workerFailure{code: code, recorded: true, stage: candidate.SyntaxRefusedStage(code),
+		scc: executor.SCCTermination{Label: "exit:22", SyntaxPath: path, SyntaxLine: line}}
 }
 
 // NoChangeStopForTest is a generation-no-change stop carrying diagnostic,
@@ -296,7 +317,7 @@ func DiagnosticStage(err error) string {
 		}
 	}
 	switch stopped.Stage {
-	case "source-preflight-authority", "source-preflight-snapshot-stale", "sandbox-runtime-class", "source-rate-limited", "source-unavailable", "configuration", "ownership", "resources", "config", "pod", "readiness", "source", "model", "start", "tools", "execution", "execution-authority", "execution-authority-snapshot-stale", "execution-observe", "execution-read", "execution-sequence", "execution-exit-race", "execution-tool-read", "execution-tool-sequence", "execution-tool-publish", "worker-exit", RepairNoChangeStage, GenerationNoChangeStage, GenerationSyntaxStage, "export", "capture", "cleanup", "cleanup-pod", "cleanup-config", "cleanup-confirm":
+	case "source-preflight-authority", "source-preflight-snapshot-stale", "sandbox-runtime-class", "source-rate-limited", "source-unavailable", "configuration", "ownership", "resources", "config", "pod", "readiness", "source", "model", "start", "tools", "execution", "execution-authority", "execution-authority-snapshot-stale", "execution-observe", "execution-read", "execution-sequence", "execution-exit-race", "execution-tool-read", "execution-tool-sequence", "execution-tool-publish", "worker-exit", RepairNoChangeStage, GenerationNoChangeStage, GenerationSyntaxStage, EngineBudgetSecondsStage, EngineBudgetStepsStage, "export", "capture", "cleanup", "cleanup-pod", "cleanup-config", "cleanup-confirm":
 		return stopped.Stage
 	}
 	if strings.HasPrefix(stopped.Stage, "model-") {
@@ -677,11 +698,12 @@ func finishGeneration(ctx context.Context, db *store.DB, l *Lifecycle, end gener
 		// A worker the controller stopped after a failed model call keeps
 		// that call's stop with the observation (issue #1634), so the stop
 		// comment and the flow console can name the model provider.
-		// A syntax-invalid exit (issue #1831) keeps the location of its
-		// first unparseable file, from the launcher's termination record,
-		// with the observation: diagnostic only, like the no-change cause.
+		// A syntax-refused exit (issue #1831; a budget's own code since
+		// issue #1865) keeps the location of its first unparseable file,
+		// from the launcher's termination record, with the observation:
+		// diagnostic only, like the no-change cause.
 		var syntax *store.SyntaxLocation
-		if observed && code == candidate.SyntaxInvalidExitCode && scc.SyntaxPath != "" {
+		if observed && candidate.SyntaxRefusedExitCode(code) && scc.SyntaxPath != "" {
 			syntax = &store.SyntaxLocation{Path: scc.SyntaxPath, Line: scc.SyntaxLine}
 		}
 		recorded := observed && recordFailure(ctx, db, l, uid, container, code, noChange, modelStopOf(modelStop), syntax)

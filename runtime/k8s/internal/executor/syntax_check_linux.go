@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"time"
 
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/candidate"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/generatortools"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/syntaxgate"
 )
@@ -293,8 +294,11 @@ func generationSteps(parent string) (steps, runs int, ok bool) {
 // syntaxGateExit is the final syntax gate on the aligned export of a
 // generation: for an exit the controller would export (exportedLauncherExit)
 // whose candidate holds a changed file that does not parse, it returns
-// SyntaxInvalidExitCode and that file's location; any other exit, a
-// candidate that parses and a gate that cannot tell keep code.
+// candidate.SyntaxRefusedExit(code) and that file's location: the budget
+// codes keep their cause (30 for the time budget, 31 for the step budget,
+// issue #1865), every other exported exit becomes SyntaxInvalidExitCode.
+// Any other exit, a candidate that parses and a gate that cannot tell keep
+// code.
 func syntaxGateExit(ctx context.Context, parent string, code int, baseline string) (int, *syntaxgate.Finding) {
 	if !exportedLauncherExit(code) {
 		return code, nil
@@ -305,5 +309,5 @@ func syntaxGateExit(ctx context.Context, parent string, code int, baseline strin
 		return code, nil
 	}
 	first := report.Findings[0]
-	return SyntaxInvalidExitCode, &first
+	return int(candidate.SyntaxRefusedExit(int32(code))), &first
 }

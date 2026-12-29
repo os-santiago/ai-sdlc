@@ -73,11 +73,12 @@ func noChangeDiagnostic(ctx context.Context, db *store.DB, l *Lifecycle, end gen
 // provisioned before its column grant) never costs the observation: it is
 // recorded without one, exactly as before. The diagnosed insert gets
 // noChangeDiagnosedInsert, so both inserts fit noChangeRecordReserve. A
-// syntax-invalid exit (candidate.SyntaxInvalidExitCode, issue #1831) keeps
+// syntax-refused exit (candidate.SyntaxRefusedExitCode: 29, issue #1831, or
+// a budget's 30 or 31, issue #1865) keeps
 // the location of its first unparseable file (syntax, from the launcher's
 // untrusted termination record; nil when it carries none) the same way.
 func recordFailure(ctx context.Context, db *store.DB, l *Lifecycle, podUID, containerID string, code int32, noChange *nochange.Diagnostic, modelStop string, syntax *store.SyntaxLocation) bool {
-	if syntax != nil && code == candidate.SyntaxInvalidExitCode {
+	if syntax != nil && candidate.SyntaxRefusedExitCode(code) {
 		insertCtx, cancel := context.WithTimeout(ctx, noChangeDiagnosedInsert)
 		err := db.RecordExecutionFailureSyntax(insertCtx, l.durable, podUID, containerID, code, *syntax)
 		cancel()

@@ -131,8 +131,9 @@ func candidateStopped(e error) string {
 	if cause, counts, ok := execution.NoChangeDiagnostic(e); ok {
 		line += " noChange=" + cause + " noChangeCounts=" + counts
 	}
-	// A generation-syntax stop names the first unparseable changed file and
-	// its line, from the launcher's termination record (#1831): a clean
+	// A generation-syntax stop (or an engine-budget-seconds or
+	// engine-budget-steps stop, #1865) names the first unparseable changed
+	// file and its line, from the launcher's termination record (#1831): a clean
 	// repository path and an integer, never source text or a parser message.
 	if path, syntaxLine, ok := execution.GenerationSyntaxDiagnostic(e); ok {
 		line += " syntaxFile=" + path + " syntaxLine=" + strconv.Itoa(syntaxLine)
