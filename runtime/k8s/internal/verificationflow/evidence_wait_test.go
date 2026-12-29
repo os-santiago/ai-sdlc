@@ -173,7 +173,7 @@ func TestRunWithMailboxFenceWaitsForFreshEvidence(t *testing.T) {
 			waits := false
 			ast.Inspect(fn.Body, func(n ast.Node) bool {
 				if call, ok := n.(*ast.CallExpr); ok {
-					if id, ok := call.Fun.(*ast.Ident); ok && id.Name == "awaitFreshProof" {
+					if id, ok := call.Fun.(*ast.Ident); ok && id.Name == "awaitFreshProofPausing" {
 						waits = true
 					}
 				}

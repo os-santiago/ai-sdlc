@@ -202,25 +202,36 @@ func fenceWait(ctx context.Context, limit time.Time, claimUntil func() time.Time
 		}
 		return bound
 	}
-	checks := 0
+	checks, pauses := 0, 0
 	started := time.Now()
-	current, e := awaitFreshProof(ctx, until, func() (verification.Command, error) {
+	current, e := awaitFreshProofPausing(ctx, until, func() (verification.Command, error) {
 		checks++
 		return check()
-	})
+	}, func() { pauses++ })
 	if byLimit && errors.As(e, new(evidenceWaitLimited)) {
 		e = fenceLimitReached{at: limit}
 	}
-	if checks > 1 {
-		// Only a wait that actually waited is logged: when it began, how
-		// long it took and how it ended, from a closed set (issue #1861).
-		outcome := "fresh"
-		if e != nil {
-			outcome = proofCause(e)
-		}
-		log.Printf("verification evidence wait: checks=%d waitedSeconds=%d outcome=%s", checks, int(time.Since(started)/time.Second), outcome)
+	if pauses > 0 {
+		// Only a wait that actually paused is logged (also one its context
+		// ended during the first pause): how many checks, how long since the
+		// fence began and how it ended, from a closed set (issue #1861).
+		log.Printf("verification evidence wait: checks=%d waitedSeconds=%d outcome=%s", checks, int(time.Since(started)/time.Second), waitOutcome(e))
 	}
 	return current, e
+}
+
+// waitOutcome is the outcome a fence's evidence wait that paused logs: fresh,
+// verification-window when its limit ended it, or the proof cause. A limit
+// that allows a pause is always the window (windowBound): a no-wait limit
+// (at or before now) never pauses, so it never reaches this line.
+func waitOutcome(e error) string {
+	switch {
+	case e == nil:
+		return "fresh"
+	case errors.As(e, new(fenceLimitReached)):
+		return verificationWindowStage
+	}
+	return proofCause(e)
 }
 
 // runsContextStop names the end of the runs' wait on its context: ctx is the

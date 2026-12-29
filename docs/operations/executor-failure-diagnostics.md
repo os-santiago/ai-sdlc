@@ -1498,11 +1498,13 @@ stage.
 | `claim-lost` | The verification claim is no longer held: replaced, its lease or command expired, or the request is gone |
 | `claim-unavailable` | Renewing or checking the claim failed for another reason (identity, connection, timeout) |
 
-A fence that actually waited for fresh evidence also logs one line when it
-ends: `verification evidence wait: checks=<n> waitedSeconds=<s>
-outcome=<fresh or a cause above>`. Its timestamp less the waited seconds
-gives the time the evidence went stale. The line carries counts and causes
-only.
+A fence that paused to wait for fresh evidence also logs one line when it
+ends, also when the verification's deadline ended it during its first
+pause: `verification evidence wait: checks=<n> waitedSeconds=<s>
+outcome=<fresh, verification-window or a cause above>`. Its timestamp less
+the waited seconds is when that fence began, to the second. The evidence was
+already stale then, possibly for longer: the line does not say when it went
+stale. The line carries counts and causes only.
 
 The stop and cleanup are unchanged. A failed cleanup after such a stop keeps
 the step, for example `cleanup-after-runs-renew`.

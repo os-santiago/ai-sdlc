@@ -196,6 +196,13 @@ func (e evidenceWaitLimited) Unwrap() error { return e.error }
 // refusal. It never renews the claim: claimUntil is read before each pause,
 // so only a renewal made elsewhere could move it.
 func awaitFreshProof(ctx context.Context, claimUntil func() time.Time, check func() (verification.Command, error)) (verification.Command, error) {
+	return awaitFreshProofPausing(ctx, claimUntil, check, func() {})
+}
+
+// awaitFreshProofPausing is awaitFreshProof that calls paused each time it
+// starts a pause between checks, so a caller can tell a wait that waited
+// (also one the context ended during its first pause) from one that did not.
+func awaitFreshProofPausing(ctx context.Context, claimUntil func() time.Time, check func() (verification.Command, error), paused func()) (verification.Command, error) {
 	var waitUntil time.Time
 	for {
 		c, err := check()
@@ -216,6 +223,7 @@ func awaitFreshProof(ctx context.Context, claimUntil func() time.Time, check fun
 			}
 			return c, err
 		}
+		paused()
 		timer := time.NewTimer(evidenceRetry)
 		select {
 		case <-ctx.Done():
