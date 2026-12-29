@@ -24,7 +24,14 @@ func reconcileQueues(ctx context.Context, review, verify queuePoll, handoff func
 		if err != nil {
 			stage := reviewflow.DiagnosticStage(err)
 			metrics.Stop("verifier", "review", stage)
-			log.Print("independent review stopped safely: " + stage)
+			// A response-policy stop also names the rules that refused the
+			// reviewer's answer (closed set, issue #1856); the metric keeps
+			// the stage alone.
+			line := stage
+			if detail := reviewflow.StopDetail(err); detail != "" {
+				line += " " + detail
+			}
+			log.Print("independent review stopped safely: " + line)
 		} else if state != "" {
 			log.Print("independent review: " + state)
 		}

@@ -130,7 +130,9 @@ default), the broker re-asks such a turn once:
   qualifies, whatever text accompanies it, and any strikethrough (`~~`) in
   the text refuses, because it can span lines. After any other refused
   answer the only accepted re-asked *verdict* is `request_changes`; a
-  re-asked `approve` stops the review as `model-response-policy`. Before the
+  re-asked `approve` stops the review as `model-response-policy` (reason
+  `response-policy-reask-approval`, see
+  [response-policy stops](#response-policy-stops)). Before the
   last turn the re-ask may instead request read-only tools (as the fixed note
   allows), which the usual tool policy checks; on the last turn it must be a
   verdict.
@@ -352,6 +354,81 @@ review call gets the gateway's
 [transient retry](model-gateway-adapters.md#transient-upstream-failures),
 including the one last-chance retry every gateway call gets when a long
 provider stall leaves less than 30 s of the call.
+
+## Response-policy stops
+
+A reviewer answer the response policy refuses ends the review without a
+verdict, as before, but no longer as a bare `uncertain` (issue #1856). The
+broker stops the review with `response-policy-` and the rule that refused
+the answer, from a fixed set (migration 0109). The reason names the rule,
+never the answer:
+
+| Rule | The answer that it refused |
+|---|---|
+| `envelope` | Not one bounded, valid UTF-8, strict JSON chat completion with one assistant choice at index 0 (unknown fields, duplicate keys), or text whose content is null |
+| `served-model` | The served `model` is not the signed profile's model |
+| `finish-reason` | Tool calls without `finish_reason: tool_calls`, or text without `stop` (truncation included) |
+| `tool-count` | More than 4 tool calls in one turn |
+| `tool-text` | Text next to tool calls that is 4,000 bytes or longer, holds NUL or CR, or contains `verdict:` |
+| `tool-id` | A tool call ID that is invalid or repeated, or a type other than `function` |
+| `tool-outside-surface` | A tool other than `read_file`, `list_dir`, `search_text` and `code_query` |
+| `tool-arguments` | Arguments the read rules refuse: a path that is absolute, starts with `./`, ends with `/` or holds `..`; an unknown field; an offset or limit out of range; `search_text` without exactly one of `path` or `glob`, or with `path: "."` |
+| `verdict-length` | Empty text, or text of 4,000 bytes or more |
+| `verdict-control-character` | Invalid UTF-8, NUL or CR in the text |
+| `verdict-fence` | Unbalanced, indented, inline or decorated code fences |
+| `verdict-marker-count` | Not exactly one `verdict:` and one verdict marker (no verdict at all included) |
+| `verdict-html` | A line that starts as an HTML block |
+| `verdict-last-line` | A last line that is not exactly `VERDICT: approve` or `VERDICT: request_changes` (bold, a trailing note or punctuation) |
+| `fenced-verdict-tool-final` | A verdict with a code fence on SCC's tool-final turn |
+| `verdict-on-first-turn` | A verdict on the first turn, before any read |
+| `reask-approval` | A re-asked `approve` after a first answer that was not an unambiguous approval |
+| `reask-request` | The re-ask request could not be built, or the profile's request limits refuse it |
+| `forced-request` | The forced verdict request could not be built |
+| `observation-encoding` | The accepted answer's observation could not be encoded |
+
+The format refusals are the six verdict format rules (`verdict-length`,
+`verdict-control-character`, `verdict-fence`, `verdict-marker-count`,
+`verdict-html` and `verdict-last-line`) and `fenced-verdict-tool-final`.
+Only they can be [re-asked](#format-re-ask-opt-in), together with a
+well-formed tool proposal on the last turn; `verdict-on-first-turn` and every
+other rule are never re-asked. When a re-ask was sent, the reason names the
+rule that refused the re-asked answer. These ends are not response-policy
+stops; each stops as `review-budget-exhausted`
+([step budget](#step-budget-forced-verdict)):
+
+- a well-formed tool proposal on the last turn that is not re-asked;
+- a re-ask of such a last-turn proposal whose answer is refused for any
+  reason, and a re-asked answer that is again only a tool proposal;
+- a forced verdict turn whose answer is refused for any reason or holds no
+  verdict.
+
+Text without a valid verdict on the last turn (not the forced verdict turn)
+breaks a verdict format rule, so without a re-ask it stops as that
+`response-policy-verdict-*` reason.
+
+The verifier's stop line keeps its stage and adds the rules:
+`independent review stopped safely: model-response-policy refusal=tool-arguments`,
+or `refusal=reask-approval first=verdict-last-line` when a re-ask was sent
+(the `first` rule refused the first answer). The stop metric keeps the stage
+alone. Each is a safe stop, never a refusal of the work and never review
+feedback:
+
+- the [flow console](flow-console.md) shows the review verdict as
+  `stopped-safely` with the reason (for example
+  `response-policy-verdict-last-line`) as its diagnostic and `reason`
+  attribute; the factory reads `review-stopped` with that cause, and the
+  delivery funnel classes it `review-rejected`, like `uncertain` (it is not
+  a provider stop);
+- the evaluation battery reads it as a policy stop (`policy-stop`) from
+  the stop line's first word, `model-response-policy`, not from the reason;
+- the [stop comment](admission-feedback.md#stop-feedback) of the lane is
+  `review-stopped`, as it was for `uncertain`.
+
+The rule tells a model-format mismatch (`verdict-*`, usually fixed by the
+prompt or the re-ask) from a policy violation (`tool-*`,
+`verdict-on-first-turn`, `reask-approval`). A broker running against a
+schema without migration 0109 has the reason refused and stops the review as
+`uncertain`, as before. The stop line still names the rule.
 
 ## Validation and limits
 

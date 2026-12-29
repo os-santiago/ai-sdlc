@@ -268,7 +268,7 @@ The summary crosses each attempt's last reviewer verdict with its outcome
 | `approved` | A review run passed |
 | `changes-requested` | The reviewer asked for changes, leading to a repair |
 | `rejected` | The reviewer rejected the candidate |
-| `policy-stop` | The reviewer's answer was refused by the response policy (`model-response-policy`, for example a final answer without a `VERDICT` line) |
+| `policy-stop` | The reviewer's answer was refused by the response policy (`model-response-policy`, for example a final answer without a `VERDICT` line); the review stop reason `response-policy-<rule>` names the refusing rule ([response-policy stops](review-model-guard.md#response-policy-stops)) |
 | `review-stopped` | The review stopped without a verdict (model transport, cleanup, authority) |
 | `not-reached` | The attempt stopped before review |
 | `not-observed` | The report does not say |

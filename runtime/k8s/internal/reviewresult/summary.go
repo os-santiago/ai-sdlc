@@ -147,8 +147,45 @@ var htmlBlock = regexp.MustCompile(`^ {0,3}<`)
 // final messages. A review may quote code in fenced blocks: the single
 // "verdict:" occurrence must still be the exact last line, outside any block.
 func Verdict(message string) (string, error) {
-	if len(message) == 0 || len(message) >= 4000 || !utf8.ValidString(message) || strings.ContainsAny(message, "\x00\r") || !balancedFences(message) || strings.Count(strings.ToLower(message), "verdict:") != 1 || len(verdictMarker.FindAllStringIndex(message, -1)) != 1 {
+	verdict, refusal := VerdictRefusal(message)
+	if refusal != "" {
 		return "", ErrInvalid
+	}
+	return verdict, nil
+}
+
+// Verdict refusal rules (VerdictRefusals): the first rule, in this order,
+// that refuses a final message. They name the rule, never the message:
+// empty or 4,000 bytes or more; invalid UTF-8, NUL or CR; unbalanced,
+// indented, inline or decorated code fences; not exactly one "verdict:" and
+// one verdict marker; a raw HTML block line; a last line that is not exactly
+// a verdict line.
+const (
+	VerdictLength           = "verdict-length"
+	VerdictControlCharacter = "verdict-control-character"
+	VerdictFence            = "verdict-fence"
+	VerdictMarkerCount      = "verdict-marker-count"
+	VerdictHTML             = "verdict-html"
+	VerdictLastLine         = "verdict-last-line"
+)
+
+// VerdictRefusals is the closed set of rules VerdictRefusal names.
+var VerdictRefusals = []string{VerdictLength, VerdictControlCharacter, VerdictFence, VerdictMarkerCount, VerdictHTML, VerdictLastLine}
+
+// VerdictRefusal is Verdict that names the rule refusing message (one of
+// VerdictRefusals), or returns the verdict and "" when it accepts it. It is
+// the only implementation of the verdict rules: Verdict accepts exactly the
+// messages it accepts.
+func VerdictRefusal(message string) (string, string) {
+	switch {
+	case len(message) == 0 || len(message) >= 4000:
+		return "", VerdictLength
+	case !utf8.ValidString(message) || strings.ContainsAny(message, "\x00\r"):
+		return "", VerdictControlCharacter
+	case !balancedFences(message):
+		return "", VerdictFence
+	case strings.Count(strings.ToLower(message), "verdict:") != 1 || len(verdictMarker.FindAllStringIndex(message, -1)) != 1:
+		return "", VerdictMarkerCount
 	}
 	lines := strings.Split(strings.TrimSpace(message), "\n")
 	last := lines[len(lines)-1]
@@ -156,15 +193,15 @@ func Verdict(message string) (string, error) {
 	// rendered as Markdown (an unclosed comment, <pre> or <script>).
 	for _, line := range lines {
 		if htmlBlock.MatchString(line) {
-			return "", ErrInvalid
+			return "", VerdictHTML
 		}
 	}
 	for _, verdict := range []string{"approve", "request_changes"} {
 		if last == "VERDICT: "+verdict {
-			return verdict, nil
+			return verdict, ""
 		}
 	}
-	return "", ErrInvalid
+	return "", VerdictLastLine
 }
 
 // balancedFences accepts code fences only as whole fence lines that open and

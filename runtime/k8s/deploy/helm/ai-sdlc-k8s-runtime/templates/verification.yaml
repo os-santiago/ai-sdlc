@@ -318,6 +318,10 @@ spec:
             {{- end }}
             {{- /* The reviewer never writes files: no rewrite guard. */}}
             - {name: AI_SDLC_MODEL_GATEWAY_REWRITE_GUARD, value: "false"}
+            {{- /* Abandon and retry, once per call, a streamed review attempt
+                   with no response headers within a cap derived from the
+                   benchmark profile (issue #1857). Not a setting. */}}
+            - {name: AI_SDLC_MODEL_STALL_CAP, value: "derived"}
             - {name: AI_SDLC_MODEL_BENCHMARK_PROMPT_TOKENS, value: {{ $.Values.modelGateway.reviewBenchmark.promptTokens | quote }}}
             - {name: AI_SDLC_MODEL_BENCHMARK_COMPLETION_TOKENS, value: {{ $.Values.modelGateway.reviewBenchmark.completionTokens | quote }}}
             {{- if hasKey $.Values.modelGateway "retryWindowSeconds" }}

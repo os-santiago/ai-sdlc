@@ -11,6 +11,7 @@ import (
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/authority"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/executor"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/externalreview"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/project"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/repair"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/store"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/workspacebundle"
@@ -59,7 +60,8 @@ const BaseGenerationSeconds = 600
 // claim: queueing, preparation and the verification handoff.
 const HandoffSeconds = 480
 
-// CommandLifetime is the signed execution command's lifetime, and the worker's
+// CommandLifetime is the generation part of the signed execution command's
+// window (CommandWindow adds the verification runs), and the worker's
 // per-poll bound, for a reviewed generation budget: the lifecycle claim at the
 // default 600 s budget (store.ClaimOverheadSeconds beyond it) plus
 // HandoffSeconds, 22 minutes 20 seconds. A budget above 600 s extends both by
@@ -79,20 +81,75 @@ func CommandLifetime(maxSeconds, startSeconds int) time.Duration {
 	return time.Duration(claim+HandoffSeconds) * time.Second
 }
 
+// MaxCommandWindow bounds a signed execution command's whole window,
+// generation and verification together (CommandWindow), below the one-hour
+// bound every command verifier enforces (Verify, executor.Assignment), so a
+// worker or verifier of the previous release still admits a command the
+// orchestrator of this one signs.
+const MaxCommandWindow = 55 * time.Minute
+
 // MaxRepairWindow bounds a derived repair child's own execution window, below
 // the one-hour bound every command verifier enforces.
-const MaxRepairWindow = 55 * time.Minute
+const MaxRepairWindow = MaxCommandWindow
+
+// CommandWindow is the signed execution command's window (issue #1852): the
+// generation lifetime (CommandLifetime) plus verificationSeconds for the
+// verification runs, at most MaxCommandWindow. The verification command
+// inherits what is left of this window at the handoff (at most
+// verification.MaxCommandAge), and its runs stop at that expiry; before
+// #1852 only HandoffSeconds followed the lifecycle claim, so a generation
+// that used its budget left a verification about seven minutes, less than
+// one 600 s run repeated twice. verificationSeconds is
+// VerificationSecondsFor the command's repository; it is clamped to
+// [0, project.MaxVerificationSeconds], the verification command's own
+// lifetime bound, so 0 keeps the generation lifetime exactly. Generation
+// never gains time from it: its budget is the lifecycle claim (maxSeconds),
+// not the expiry.
+func CommandWindow(maxSeconds, startSeconds, verificationSeconds int) time.Duration {
+	verify := time.Duration(max(0, min(verificationSeconds, project.MaxVerificationSeconds))) * time.Second
+	return min(CommandLifetime(maxSeconds, startSeconds)+verify, MaxCommandWindow)
+}
+
+// VerificationSecondsFor is the verification part of a repository's command
+// window (CommandWindow): the longest repository-tests run pod's deadline
+// its reviewed manifest allows (project.Verification.LongestRunSeconds: the
+// pulls, the import wait, the longest service readiness, every candidate
+// repetition, the analysis and a margin), which is the bound the verifier's
+// run loop enforces (runs-deadline). Only the manifest the policy with
+// projectSHA256 binds counts; without one, or without a verification
+// section, it is 0.
+func VerificationSecondsFor(repository, projectSHA256 string) int {
+	m, ok := project.BoundOrNone(repository, projectSHA256)
+	if !ok || m.Verification == nil {
+		return 0
+	}
+	return m.Verification.LongestRunSeconds()
+}
+
+// CommandWindowFor is CommandWindow for a repository under the manifest the
+// policy with projectSHA256 binds: its toolchain start (StartSecondsFor) and
+// its verification budget (VerificationSecondsFor). Every signed execution
+// window is minted through it or RepairExpiryFor.
+func CommandWindowFor(repository, projectSHA256 string, maxSeconds int) time.Duration {
+	return CommandWindow(maxSeconds, StartSecondsFor(repository, projectSHA256), VerificationSecondsFor(repository, projectSHA256))
+}
+
+// RepairExpiryFor is RepairExpiry for a repository under the manifest the
+// policy with projectSHA256 binds (see CommandWindowFor).
+func RepairExpiryFor(now time.Time, repository, projectSHA256 string, maxSeconds int) int64 {
+	return RepairExpiry(now, maxSeconds, StartSecondsFor(repository, projectSHA256), VerificationSecondsFor(repository, projectSHA256))
+}
 
 // RepairExpiry is the expiry of a repair child (review or external review)
-// derived at now: the lifetime any generation with this budget gets
-// (CommandLifetime), at most MaxRepairWindow. A child runs in its own window
+// derived at now: the window any generation with this budget and its
+// verification gets (CommandWindow), at most MaxRepairWindow. A child runs in its own window
 // because its parent's window was sized for the parent's generation alone,
 // and is mostly spent by that generation, its verification and its review
 // before a repair is decided. The derivation itself must still happen while
 // the parent's signed evidence is valid, and the child's calls and bytes stay
 // within the bounds each derivation sets.
-func RepairExpiry(now time.Time, maxSeconds, startSeconds int) int64 {
-	return min(now.Add(CommandLifetime(maxSeconds, startSeconds)).UnixMilli(), now.Add(MaxRepairWindow).UnixMilli())
+func RepairExpiry(now time.Time, maxSeconds, startSeconds, verificationSeconds int) int64 {
+	return min(now.Add(CommandWindow(maxSeconds, startSeconds, verificationSeconds)).UnixMilli(), now.Add(MaxRepairWindow).UnixMilli())
 }
 
 // RepairStartSeconds is the part of a repair child's window its generation

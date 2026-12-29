@@ -2,9 +2,9 @@ package modelbroker
 
 import (
 	"encoding/json"
-	"errors"
 	"path"
 	"regexp"
+	"slices"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -118,33 +118,95 @@ func ObserveReviewResponse(raw []byte, model string) (ReviewObservation, error) 
 // observeReviewResponse is ObserveReviewResponse that also reports whether a
 // refusal broke only the answer format: one complete, well-formed assistant
 // choice that finished with text and no tool calls, whose text is not a valid
-// verdict. Every other refusal (envelope, model, truncation, tools) is not.
+// verdict (a reviewresult.VerdictRefusals rule). Every other refusal
+// (envelope, model, truncation, tools) is not. A refusal's error is a
+// ResponseRefusal naming its rule; it matches ErrRejected.
 func observeReviewResponse(raw []byte, model string) (ReviewObservation, bool, error) {
-	o, err := observeReviewChoice(raw, model)
-	var format formatRefusal
-	if errors.As(err, &format) {
-		return ReviewObservation{}, true, ErrRejected
+	o, rule := observeReviewChoice(raw, model)
+	if rule != "" {
+		return ReviewObservation{}, slices.Contains(reviewresult.VerdictRefusals, rule), ResponseRefusal(rule)
 	}
-	return o, false, err
+	return o, false, nil
 }
 
-// formatRefusal marks a final answer refused only by the verdict format.
-type formatRefusal struct{}
+// ResponseRefusal is the error of a review answer the response policy
+// refused: the rule that refused it, one of ResponseRefusals. It names the
+// rule only, never the answer, and matches ErrRejected.
+type ResponseRefusal string
 
-func (formatRefusal) Error() string { return "review answer format refused" }
+func (r ResponseRefusal) Error() string { return "review answer refused: " + string(r) }
 
-func observeReviewChoice(raw []byte, model string) (ReviewObservation, error) {
-	invalid := func() (ReviewObservation, error) { return ReviewObservation{}, ErrRejected }
+// Is makes a refusal an ErrRejected, as every refusal was before it was named.
+func (r ResponseRefusal) Is(target error) bool { return target == ErrRejected }
+
+// Rules of the review response policy (ResponseRefusals). The answer rules
+// are observeReviewChoice's, the verdict rules reviewresult.VerdictRefusals,
+// and the turn rules DeliverReview's.
+const (
+	// RefusalEnvelope: not one bounded, valid UTF-8, strict JSON chat
+	// completion with one assistant choice at index 0, or a text answer whose
+	// content is null.
+	RefusalEnvelope = "envelope"
+	// RefusalServedModel: the served model is not the signed profile's.
+	RefusalServedModel = "served-model"
+	// RefusalFinishReason: tool calls without finish_reason tool_calls, or a
+	// text answer without stop (a truncated answer included).
+	RefusalFinishReason = "finish-reason"
+	// RefusalToolCount: more than 4 tool calls in one answer.
+	RefusalToolCount = "tool-count"
+	// RefusalToolText: text beside tool calls that is 4,000 bytes or longer,
+	// holds NUL or CR, or contains "verdict:".
+	RefusalToolText = "tool-text"
+	// RefusalToolID: an invalid or repeated tool call ID, or a type other
+	// than function.
+	RefusalToolID = "tool-id"
+	// RefusalToolOutsideSurface: a tool other than the review's read tools.
+	RefusalToolOutsideSurface = "tool-outside-surface"
+	// RefusalToolArguments: arguments the read tool's rules refuse
+	// (reviewArguments).
+	RefusalToolArguments = "tool-arguments"
+	// RefusalFencedVerdictToolFinal: a verdict holding a code fence on SCC's
+	// tool-final turn, which SCC refuses.
+	RefusalFencedVerdictToolFinal = "fenced-verdict-tool-final"
+	// RefusalVerdictOnFirstTurn: a verdict on the review's first turn, which
+	// must read the candidate.
+	RefusalVerdictOnFirstTurn = "verdict-on-first-turn"
+	// RefusalReaskApproval: a re-asked approval after a refused answer that
+	// was not unambiguously an approval.
+	RefusalReaskApproval = "reask-approval"
+	// RefusalReaskRequest: the re-ask request could not be built, or the
+	// signed profile's request limits refuse it.
+	RefusalReaskRequest = "reask-request"
+	// RefusalForcedRequest: the forced verdict request could not be built.
+	RefusalForcedRequest = "forced-request"
+	// RefusalObservationEncoding: the accepted answer's observation could not
+	// be encoded.
+	RefusalObservationEncoding = "observation-encoding"
+)
+
+// ResponseRefusals is the closed set of rules a response-policy stop names
+// (store.ReviewResponsePolicyReasons, prefixed "response-policy-").
+var ResponseRefusals = append([]string{RefusalEnvelope, RefusalServedModel, RefusalFinishReason, RefusalToolCount, RefusalToolText, RefusalToolID, RefusalToolOutsideSurface, RefusalToolArguments},
+	append(slices.Clone(reviewresult.VerdictRefusals), RefusalFencedVerdictToolFinal, RefusalVerdictOnFirstTurn, RefusalReaskApproval, RefusalReaskRequest, RefusalForcedRequest, RefusalObservationEncoding)...)
+
+// reviewReadTools are the tools a review answer may propose (reviewArguments).
+var reviewReadTools = []string{"read_file", "list_dir", "search_text", "code_query"}
+
+// observeReviewChoice returns the observation of an accepted answer and "",
+// or the rule (one of ResponseRefusals) that refuses it. The rules are tried
+// in a fixed order, so the first one that fails names the refusal.
+func observeReviewChoice(raw []byte, model string) (ReviewObservation, string) {
+	refuse := func(rule string) (ReviewObservation, string) { return ReviewObservation{}, rule }
 	if len(raw) < 1 || len(raw) > 32768 || !utf8.Valid(raw) || model == "" {
-		return invalid()
+		return refuse(RefusalEnvelope)
 	}
 	var fields map[string]json.RawMessage
 	if authority.DecodeStrict(raw, &fields) != nil || fields == nil {
-		return invalid()
+		return refuse(RefusalEnvelope)
 	}
 	var served string
 	if authority.DecodeStrict(fields["model"], &served) != nil || served != model {
-		return invalid()
+		return refuse(RefusalServedModel)
 	}
 	var choices []struct {
 		Index   *int   `json:"index"`
@@ -163,42 +225,54 @@ func observeReviewChoice(raw []byte, model string) (ReviewObservation, error) {
 		} `json:"message"`
 	}
 	if authority.DecodeStrict(fields["choices"], &choices) != nil || len(choices) != 1 || choices[0].Index == nil || *choices[0].Index != 0 || choices[0].Message.Role != "assistant" {
-		return invalid()
+		return refuse(RefusalEnvelope)
 	}
 	c := choices[0]
 	o := ReviewObservation{Version: reviewObservationVersion, Tools: map[string]int{}}
 	if len(c.Message.Tools) > 0 {
-		if c.Finish != "tool_calls" || len(c.Message.Tools) > 4 {
-			return invalid()
+		if c.Finish != "tool_calls" {
+			return refuse(RefusalFinishReason)
+		}
+		if len(c.Message.Tools) > 4 {
+			return refuse(RefusalToolCount)
 		}
 		// Standard chat completions may include a short explanation alongside
 		// read-only tools. It is not a verdict and confers no authority.
 		if c.Message.Content != nil {
 			text := *c.Message.Content
 			if len(text) >= 4000 || strings.ContainsAny(text, "\x00\r") || strings.Contains(strings.ToLower(text), "verdict:") {
-				return invalid()
+				return refuse(RefusalToolText)
 			}
 		}
 		seen := map[string]bool{}
 		for _, tool := range c.Message.Tools {
-			if !reviewToolID.MatchString(tool.ID) || seen[tool.ID] || tool.Type != "function" || !reviewArguments(tool.Function.Name, tool.Function.Arguments) {
-				return invalid()
+			if !reviewToolID.MatchString(tool.ID) || seen[tool.ID] || tool.Type != "function" {
+				return refuse(RefusalToolID)
+			}
+			if !slices.Contains(reviewReadTools, tool.Function.Name) {
+				return refuse(RefusalToolOutsideSurface)
+			}
+			if !reviewArguments(tool.Function.Name, tool.Function.Arguments) {
+				return refuse(RefusalToolArguments)
 			}
 			seen[tool.ID] = true
 			o.Tools[tool.Function.Name]++
 		}
 	} else {
-		if c.Finish != "stop" || c.Message.Content == nil {
-			return invalid()
+		if c.Finish != "stop" {
+			return refuse(RefusalFinishReason)
 		}
-		verdict, err := reviewresult.Verdict(*c.Message.Content)
-		if err != nil {
-			return ReviewObservation{}, formatRefusal{}
+		if c.Message.Content == nil {
+			return refuse(RefusalEnvelope)
+		}
+		verdict, rule := reviewresult.VerdictRefusal(*c.Message.Content)
+		if rule != "" {
+			return refuse(rule)
 		}
 		o.Verdict = verdict
 		o.FinalSHA256 = authority.Digest([]byte(*c.Message.Content))
 	}
-	return o, nil
+	return o, ""
 }
 
 // MatchReviewSummary compares untrusted SCC output to independently committed

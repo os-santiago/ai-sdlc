@@ -498,7 +498,7 @@ func testsStage(stage string, err error) string {
 func knownStage(stage string) bool {
 	switch stage {
 	case "source-rate-limited", "source-credential-rejected", "source-credential-invalid", "sandbox-runtime-class", "runs-deadline", "runs-renew", "runs-context",
-		string(stopDependencyKey), string(stopDependencyUnavailable), "already-satisfied-review-renew":
+		verificationWindowStage, string(stopDependencyKey), string(stopDependencyUnavailable), "already-satisfied-review-renew":
 		return true
 	}
 	if base, step, ok := strings.Cut(stage, "-"); ok {

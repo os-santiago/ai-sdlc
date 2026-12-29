@@ -22,9 +22,32 @@ import (
 type ControllerError struct {
 	Stage          string
 	CleanupPending bool
+	// Refusal and FirstRefusal name, for a model-response-policy stop, the
+	// response policy rules that refused the reviewer's answer and, when a
+	// re-ask was sent, its first answer (modelbroker.ReviewDelivery). Closed
+	// set values only, never model text; "" for every other stop.
+	Refusal, FirstRefusal string
 }
 
 func (e ControllerError) Error() string { return "independent review stopped at " + e.Stage }
+
+// modelStopError is the stop of the model stage: a model-response-policy
+// stop keeps the rules that refused the answer (refused, the failed
+// delivery), for the stop line only (StopDetail); the broker already
+// recorded the rule as the review's stop reason. Every other stage keeps
+// none.
+func modelStopError(stage string, refused modelbroker.ReviewDelivery) ControllerError {
+	if stage == "model-response-policy" {
+		return ControllerError{Stage: stage, Refusal: refused.Refusal, FirstRefusal: refused.FirstRefusal}
+	}
+	return ControllerError{Stage: stage}
+}
+
+// cleanupPendingError is the stop of a run whose cleanup did not complete:
+// the primary stage, with the refusal rules of the stop it replaces.
+func cleanupPendingError(primary string, stopped ControllerError) ControllerError {
+	return ControllerError{Stage: primary, CleanupPending: true, Refusal: stopped.Refusal, FirstRefusal: stopped.FirstRefusal}
+}
 
 type Proof struct {
 	Version               string `json:"version"`
@@ -174,7 +197,7 @@ func run(ctx context.Context, db *store.DB, policy verificationflow.PolicyLoader
 				if errors.As(err, &diagnostic) {
 					primary = diagnostic.Stage
 				}
-				err = ControllerError{Stage: primary, CleanupPending: true}
+				err = cleanupPendingError(primary, diagnostic)
 			}
 		}
 		if err != nil {
@@ -230,10 +253,12 @@ func run(ctx context.Context, db *store.DB, policy verificationflow.PolicyLoader
 	}
 	dispatcher := modelbroker.ReviewDispatcher{DB: db, Provider: provider, Mailbox: session, Authority: auth, ConfigurationDigest: p.run.ConfigurationDigest, Changes: p.changes}
 	stage = "model"
+	var refused modelbroker.ReviewDelivery
 	e = drive(ctx, session, fence, func(request modelmailbox.Envelope) error {
 		outcome, e := dispatcher.DeliverReview(ctx, claim, p.binding.Profile, request)
 		if e != nil {
 			stage = "model-" + outcome.FailureStage
+			refused = outcome
 		}
 		return e
 	})
@@ -242,7 +267,7 @@ func run(ctx context.Context, db *store.DB, policy verificationflow.PolicyLoader
 		if errors.As(e, &detail) {
 			stage = "model-" + detail.Stage
 		}
-		return proof, ControllerError{Stage: stage}
+		return proof, modelStopError(stage, refused)
 	}
 	stage = "export"
 	var summary podtransport.Review
