@@ -148,6 +148,19 @@ func TestReviewRepairKeepsTheFreshGenerationBudget(t *testing.T) {
 		if !ok || seconds != c.maxSeconds {
 			t.Fatal("repair generation cut", c.maxSeconds, seconds, ok)
 		}
+		// The whole budget holds until the generation would end inside the
+		// capture margin before the child's expiry, and is cut second by
+		// second after that, never earlier.
+		last := time.UnixMilli(expiry).Add(-time.Duration(c.maxSeconds+executor.CaptureSeconds) * time.Second)
+		if !last.After(derived.Add(start)) {
+			t.Fatal("the child's window does not cover a worst-case start", c.maxSeconds)
+		}
+		if s, ok := executor.RepairGenerationSeconds(c.maxSeconds, expiry, last); !ok || s != c.maxSeconds {
+			t.Fatal("repair cut before the capture margin", c.maxSeconds, s, ok)
+		}
+		if s, ok := executor.RepairGenerationSeconds(c.maxSeconds, expiry, last.Add(time.Second)); !ok || s != c.maxSeconds-1 {
+			t.Fatal("repair not cut inside the capture margin", c.maxSeconds, s, ok)
+		}
 		repaired := profile
 		repaired.MaxSeconds = seconds
 		if executor.SCCSeconds(repaired) != c.scc {
