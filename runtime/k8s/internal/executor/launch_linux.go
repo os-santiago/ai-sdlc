@@ -373,9 +373,11 @@ func Run(ctx context.Context, assignmentDigest string) int {
 	}
 	// The final syntax gate (issue #1831), on the export as aligned: an
 	// exported exit whose candidate still holds an unparseable changed file
-	// exits SyntaxInvalidExitCode, which the controller never exports, so
-	// it never reaches verification. The termination message names the
-	// first such file and line for the operator.
+	// exits SyntaxInvalidExitCode, or the budget's own syntax-refused code
+	// when a launcher budget ended the generation (issue #1865), which the
+	// controller never exports, so it never reaches verification. The
+	// termination message names the first such file and line for the
+	// operator.
 	if p.Version == ProfileVersion {
 		var finding *syntaxgate.Finding
 		if code, finding = syntaxGateExit(ctx, WorkspaceDirectory, code, baseline); finding != nil {

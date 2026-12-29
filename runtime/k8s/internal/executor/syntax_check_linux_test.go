@@ -176,10 +176,20 @@ func TestSyntaxGateExitDecidesEveryExportedExitOnly(t *testing.T) {
 	f := newSyntaxFixture(t, 10)
 	f.write("src/context_peer/gateway.py", truncatedGateway)
 	exported := []int{0, candidate.StepBudgetExitCode, candidate.TimeBudgetExitCode, candidate.LivelockExitCode, candidate.UnbuiltFinalEditExitCode, ModelFailureExitCode}
+	// A launcher budget keeps its cause (issue #1865): 26 exits 30 and 25
+	// exits 31; every other exported exit is 29.
+	want := map[int]int{candidate.TimeBudgetExitCode: candidate.TimeBudgetSyntaxExitCode, candidate.StepBudgetExitCode: candidate.StepBudgetSyntaxExitCode}
 	for _, code := range exported {
+		refused, ok := want[code]
+		if !ok {
+			refused = SyntaxInvalidExitCode
+		}
 		got, finding := syntaxGateExit(f.ctx, f.parent, code, f.baseline)
-		if got != SyntaxInvalidExitCode || finding == nil || finding.Path != "src/context_peer/gateway.py" || finding.Line != 8 {
+		if got != refused || finding == nil || finding.Path != "src/context_peer/gateway.py" || finding.Line != 8 {
 			t.Fatal(code, got, finding)
+		}
+		if candidate.ExportedExitCode(int32(got)) || exportedLauncherExit(got) || candidate.GenerationEnded(int32(got)) != "" {
+			t.Fatal("a refused candidate's exit is exported", code, got)
 		}
 	}
 	if !strings.Contains(log.String(), "stage=final outcome=refused checked=1 findings=1 skipped=0 first=src/context_peer/gateway.py:8") {

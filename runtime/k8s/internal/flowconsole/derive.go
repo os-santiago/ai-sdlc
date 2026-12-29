@@ -692,8 +692,16 @@ func (d *deriver) executions(rows []store.FlowExecution, effects map[string][]st
 				// The launcher's syntax gate refused the candidate (issue
 				// #1831): it never reached verification. The stop names the
 				// first unparseable file and its line when the row has them.
-				if *r.ExitCode == candidate.SyntaxInvalidExitCode {
-					diagnostic, kind = candidate.GenerationSyntaxStage, flowevent.KindFailed
+				// A generation a launcher budget ended before its candidate
+				// parsed (exit 30 or 31, issue #1865) is named by that
+				// budget, a safe stop like the budget itself, with the same
+				// file and line: the budget is the cause, the unparseable
+				// file its symptom.
+				if code := int32(*r.ExitCode); candidate.SyntaxRefusedExitCode(code) {
+					diagnostic, kind = candidate.SyntaxRefusedStage(code), flowevent.KindFailed
+					if code != candidate.SyntaxInvalidExitCode {
+						kind = flowevent.KindStoppedSafely
+					}
 					syntaxFile, syntaxLine = syntaxAttributes(r.SyntaxPath, r.SyntaxLine)
 				}
 			}

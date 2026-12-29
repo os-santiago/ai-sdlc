@@ -34,11 +34,16 @@ import (
 //   - after the export is aligned (alignExport), on every exit the controller
 //     would export (a clean exit, the budget, livelock, unbuilt-final-edit
 //     and model-failure codes): a candidate that still does not parse exits
-//     with SyntaxInvalidExitCode instead. That code is never exported, so the
-//     candidate never reaches verification and spends no verification
-//     attempt or repair; the controller stops the attempt as
-//     generation-syntax. The termination message names the first finding's
-//     path and line for the operator (FormatSCCTermination).
+//     with SyntaxInvalidExitCode instead, or, when the generation ended on a
+//     launcher budget, with the code that keeps that cause
+//     (candidate.TimeBudgetSyntaxExitCode or StepBudgetSyntaxExitCode, issue
+//     #1865: SCC stops between steps, so a budget can cut a multi-step
+//     edit). None of these codes is exported, so the candidate never reaches
+//     verification and spends no verification attempt or repair; the
+//     controller stops the attempt as generation-syntax, or as
+//     engine-budget-seconds or engine-budget-steps. The termination message
+//     names the first finding's path and line for the operator
+//     (FormatSCCTermination).
 //
 // A gate that cannot tell (an unreadable workspace, a Git directory with
 // info/attributes, more changed content than it reads, a missing

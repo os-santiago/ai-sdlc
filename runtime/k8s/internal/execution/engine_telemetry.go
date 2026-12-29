@@ -32,12 +32,15 @@ var engineStoreRoom = time.Second
 
 // launcherBudget is the budget the launcher's own exit code names (its
 // inference from its clocks, executor.budgetExitCode): authoritative, and
-// what the self-report's budgetKind is only compared with.
+// what the self-report's budgetKind is only compared with. A budget run
+// whose final candidate the syntax gate refused keeps its budget in its
+// syntax-refused code (issue #1865): before those codes it exited 29 and
+// read "none", so its engine row disagreed with SCC's own report.
 func launcherBudget(workerExit int32) string {
 	switch workerExit {
-	case candidate.StepBudgetExitCode:
+	case candidate.StepBudgetExitCode, candidate.StepBudgetSyntaxExitCode:
 		return "steps"
-	case candidate.TimeBudgetExitCode:
+	case candidate.TimeBudgetExitCode, candidate.TimeBudgetSyntaxExitCode:
 		return "seconds"
 	}
 	return "none"
