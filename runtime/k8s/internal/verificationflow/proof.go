@@ -111,9 +111,13 @@ func currentProof(ctx context.Context, db *store.DB, load PolicyLoader, id strin
 	// every check below,
 	// so a changed revision, recipe, policy or receipt refuses at once; it is
 	// reported as stale only when all of them pass.
-	stale := false
-	if errors.Is(err, execution.ErrSnapshotStale) {
+	stale, issueStale := false, false
+	switch {
+	case errors.Is(err, execution.ErrSnapshotStale):
 		stale, err = true, nil
+	case errors.Is(err, execution.ErrIssueObservationStale):
+		// A refusal either way; named only once every other check passed.
+		issueStale, err = true, nil
 	}
 	_, selected := verification.SelectRecipe(c.Repository, snapshot.Issue.Body)
 	if err != nil || snapshot.Revision != c.IssueRevision || !selected {
@@ -128,6 +132,9 @@ func currentProof(ctx context.Context, db *store.DB, load PolicyLoader, id strin
 	}
 	if _, err = verification.Verify(latest, receipt, r.Payload, time.Now()); err != nil {
 		return reject()
+	}
+	if issueStale {
+		return verification.Command{}, store.VerificationCandidate{}, intake.Snapshot{}, issueObservationStale{}
 	}
 	if stale {
 		return verification.Command{}, store.VerificationCandidate{}, intake.Snapshot{}, evidenceStale{wait: intake.EvidenceRefreshWait(config.PollSeconds)}
@@ -149,6 +156,16 @@ type evidenceStale struct{ wait time.Duration }
 func (e evidenceStale) Error() string               { return "verification issue evidence is stale" }
 func (e evidenceStale) Unwrap() error               { return store.ErrObservationUnavailable }
 func (e evidenceStale) EvidenceWait() time.Duration { return e.wait }
+
+// issueObservationStale refuses a proof whose only fault is that the issue's
+// own observation is older than the evidence window while intake scans
+// complete (execution.ErrIssueObservationStale): no complete scan is known to
+// refresh it, so nothing waits for it. It unwraps to verification.ErrVerification,
+// a rejection exactly as before; it only names the cause (issue #1861).
+type issueObservationStale struct{}
+
+func (issueObservationStale) Error() string { return "verification issue observation is stale" }
+func (issueObservationStale) Unwrap() error { return verification.ErrVerification }
 
 // evidenceRetry is the pause between proof checks while the only refusal is
 // stale issue evidence.

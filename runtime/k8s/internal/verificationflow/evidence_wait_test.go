@@ -243,7 +243,7 @@ func TestNoEvidenceWaitWhileRunsAwaitTheirImport(t *testing.T) {
 			t.Fatalf("the runs loop has %d of %q, want %d", got, want, n)
 		}
 	}
-	if !strings.Contains(text, "var limited fenceLimitReached\n\t\tif errors.As(e, &limited) {\n\t\t\treturn limited\n\t\t}\n\t\tif e != nil || current != c") {
+	if !strings.Contains(text, "var limited fenceLimitReached\n\t\tif errors.As(e, &limited) {\n\t\t\treturn limited\n\t\t}\n") {
 		t.Fatal("fenceBy drops the limit refusal")
 	}
 	if !strings.Contains(text, `createFence := func() error { return fenceBy(time.Now()) }`) {

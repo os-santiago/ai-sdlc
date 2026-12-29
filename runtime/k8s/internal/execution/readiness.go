@@ -87,6 +87,17 @@ func verifiedSnapshotStatus(ctx context.Context, db *store.DB, p authority.Polic
 // verifier can still refuse a changed revision at once.
 var ErrSnapshotStale = fmt.Errorf("%w: issue evidence older than the window", ErrAuthority)
 
+// ErrIssueObservationStale is CandidateSnapshot's refusal of unchanged issue
+// evidence whose own observation is older than the window while the
+// repository's intake watermark is fresh (scans complete, but none observed
+// the issue: held behind another lane, deferred, deleted or transferred).
+// No complete scan is known to refresh it, so nothing waits for it. It wraps
+// ErrAuthority, so it refuses exactly as before; it only names the cause.
+// Like ErrSnapshotStale it comes with the validated snapshot, so the
+// verifier still runs its other checks first and names a changed proof as
+// such.
+var ErrIssueObservationStale = fmt.Errorf("%w: issue observation older than the window", ErrAuthority)
+
 // CandidateSnapshot verifies current issue/admission/plan evidence for the
 // independent verifier. The original signed execution remains bounded by its
 // own expiry; a verification command cannot extend generation authority.
@@ -109,8 +120,15 @@ func CandidateSnapshot(ctx context.Context, db *store.DB, p authority.Policy, co
 	e, err := db.ReadVerificationEvidence(ctx, c.WorkItemID, c.Repository, c.IssueNumber, age)
 	if errors.Is(err, store.ErrEvidenceStale) {
 		observed, verr := validateSnapshotEvidence(p, config, c, "running", e)
-		if verr != nil || !errors.Is(err, store.ErrRepositoryEvidenceStale) {
+		if verr != nil {
 			return intake.Snapshot{}, ErrAuthority
+		}
+		if !errors.Is(err, store.ErrRepositoryEvidenceStale) {
+			// Unchanged, with complete scans, but this issue's own
+			// observation is old: it refuses like any authority stop
+			// (ErrIssueObservationStale wraps ErrAuthority); only its name
+			// differs, so the verifier's stop can say so (issue #1861).
+			return observed, ErrIssueObservationStale
 		}
 		return observed, ErrSnapshotStale
 	}

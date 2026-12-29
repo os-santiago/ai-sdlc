@@ -280,14 +280,19 @@ func TestLoopStepsAreBoundedByTheWindow(t *testing.T) {
 	if stage, err := windowOr(fenceLimitReached{at: window}, window, "candidate-import-fence"); stage != verificationWindowStage || DiagnosticStage(err) != "verification-window" {
 		t.Fatal("window refusal", stage, err)
 	}
-	for name, e := range map[string]error{
-		"no-wait limit":  fenceLimitReached{at: now},
-		"claim bound":    evidenceStale{wait: time.Minute},
-		"changed proof":  verification.ErrVerification,
-		"failed renewal": context.DeadlineExceeded,
-		"wrapped claim":  evidenceWaitLimited{evidenceStale{wait: time.Minute}},
+	for name, c := range map[string]struct {
+		e    error
+		want string
+	}{
+		// Issue #1861: a refusal that carries its cause names it.
+		"no-wait limit":  {fenceLimitReached{at: now}, "runs-renew-no-wait-stale"},
+		"claim bound":    {renewalStop{renewClaimBoundStale}, "runs-renew-claim-bound-stale"},
+		"changed proof":  {renewalStop{renewProofChanged}, "runs-renew-proof-changed"},
+		"lost claim":     {renewalStop{renewClaimLost}, "runs-renew-claim-lost"},
+		"untyped stale":  {evidenceStale{wait: time.Minute}, "runs-renew"},
+		"failed renewal": {context.DeadlineExceeded, "runs-renew"},
 	} {
-		if stage, err := windowOr(e, window, "runs-renew"); stage != "runs-renew" || DiagnosticStage(err) != "runs-renew" {
+		if stage, err := windowOr(c.e, window, "runs-renew"); stage != c.want || DiagnosticStage(err) != c.want {
 			t.Fatal(name, stage, err)
 		}
 	}
@@ -319,7 +324,7 @@ func TestFenceWaitTellsTheWindowFromTheClaim(t *testing.T) {
 	// once under the step's own stage.
 	checks = 0
 	_, e = fenceWait(context.Background(), windowBound(time.Now(), window), farClaim, stale)
-	if stage, _ := windowOr(e, window, "candidate-import-fence"); stage != "candidate-import-fence" || checks != 1 {
+	if stage, _ := windowOr(e, window, "candidate-import-fence"); stage != "candidate-import-fence-no-wait-stale" || checks != 1 {
 		t.Fatal("no-wait refusal", stage, e, checks)
 	}
 	// After the window: a changed proof is an authority stop, not the window.

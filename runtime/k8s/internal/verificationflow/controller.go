@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log"
 	"time"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/authority"
@@ -157,9 +158,11 @@ func windowBound(limit, window time.Time) time.Time {
 // windowOr is the stop of a loop step (a renewal or a fence) that failed with
 // e: verification-window when the window itself refused the step's evidence
 // wait (fenceWait's fenceLimitReached at the window, its reserve included),
-// else the step's own stage. A refusal at the claim's bound, at a no-wait
-// limit before the window, a failed renewal, a changed proof or a lost claim
-// keeps the step's own stage, also after the window has ended.
+// else the step's own stage with the renewal cause e carries (renewalStage,
+// issue #1861), for example runs-renew-claim-bound-stale. A refusal at the
+// claim's bound, at a no-wait limit before the window, a failed renewal, a
+// changed proof or a lost claim keeps the step's own stage, also after the
+// window has ended.
 //
 // Known limit: the window is checked between steps, and every wait is
 // bounded by it, but a status read or an import already in flight at the
@@ -171,6 +174,7 @@ func windowOr(e error, window time.Time, stage string) (string, error) {
 	if errors.As(e, &limited) && limited.at.Equal(window) {
 		return verificationWindowStage, windowStop()
 	}
+	stage = renewalStage(stage, e)
 	return stage, ControllerError{stage}
 }
 
@@ -198,9 +202,23 @@ func fenceWait(ctx context.Context, limit time.Time, claimUntil func() time.Time
 		}
 		return bound
 	}
-	current, e := awaitFreshProof(ctx, until, check)
+	checks := 0
+	started := time.Now()
+	current, e := awaitFreshProof(ctx, until, func() (verification.Command, error) {
+		checks++
+		return check()
+	})
 	if byLimit && errors.As(e, new(evidenceWaitLimited)) {
-		return current, fenceLimitReached{at: limit}
+		e = fenceLimitReached{at: limit}
+	}
+	if checks > 1 {
+		// Only a wait that actually waited is logged: when it began, how
+		// long it took and how it ended, from a closed set (issue #1861).
+		outcome := "fresh"
+		if e != nil {
+			outcome = proofCause(e)
+		}
+		log.Printf("verification evidence wait: checks=%d waitedSeconds=%d outcome=%s", checks, int(time.Since(started)/time.Second), outcome)
 	}
 	return current, e
 }
@@ -436,8 +454,16 @@ func runWithMailbox(ctx context.Context, db *store.DB, load PolicyLoader, id str
 		if errors.As(e, &limited) {
 			return limited
 		}
-		if e != nil || current != c || db.CheckVerificationClaim(ctx, claim) != nil {
-			return verification.ErrVerification
+		// Every other refusal names its cause (renewalStop, issue #1861) and
+		// still refuses as verification.ErrVerification.
+		if e != nil {
+			return renewalStop{proofCause(e)}
+		}
+		if current != c {
+			return renewalStop{renewProofChanged}
+		}
+		if e := db.CheckVerificationClaim(ctx, claim); e != nil {
+			return renewalStop{claimCause(e)}
 		}
 		return nil
 	}
@@ -545,7 +571,7 @@ func runWithMailbox(ctx context.Context, db *store.DB, load PolicyLoader, id str
 			}
 			renewed, e := db.RenewVerificationClaim(ctx, claim)
 			if e != nil {
-				return e
+				return renewalStop{claimCause(e)}
 			}
 			claim = renewed
 			return fenceBy(limit)
@@ -598,8 +624,8 @@ func runWithMailbox(ctx context.Context, db *store.DB, load PolicyLoader, id str
 		}
 		// Each create is bounded by the claim (createEffect): renew first,
 		// so a claim the waits above left short does not cut a POST.
-		if renew() != nil {
-			stage = "runs-renew"
+		if renewed := renew(); renewed != nil {
+			stage = renewalStage("runs-renew", renewed)
 			return proof, ControllerError{stage}
 		}
 		stage = "config"
