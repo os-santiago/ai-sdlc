@@ -541,6 +541,9 @@ func (t *TestsRun) Collect(ctx context.Context, uid string) ([]repositorytests.R
 	}
 	r := t.resources
 	limit := int64(t.runs * (repositorytests.MaxResultBytes + 1))
+	if limit > maxResultLogBytes {
+		return nil, nil, ErrTransport
+	}
 	raw, err := r.fetch(ctx, r.url("pods", r.pod.Name)+"/log?container=tests&limitBytes="+url.QueryEscape(itoa(limit+1)), "*/*", limit)
 	if err != nil {
 		return nil, nil, err
@@ -569,6 +572,21 @@ func (t *TestsRun) Collect(ctx context.Context, uid string) ([]repositorytests.R
 	}
 	return runs, append([]byte(nil), raw...), nil
 }
+
+// maxResultLogBytes bounds the result log Collect reads from one tests
+// pod (issue #1868): at most project.MaxVerificationRepeat result lines of
+// repositorytests.MaxResultBytes each, about 3.8 MiB at 8192 test cases.
+// It stays below kubeletDefaultContainerLogMaxBytes, so the kubelet's log
+// rotation cannot cut a result set on a cluster with the default
+// containerLogMaxSize (a cluster configured below 4 MiB could; Collect then
+// refuses the short log, never decides on it). The fetch reads it within
+// its 5-second request timeout, which needs about 0.8 MB/s from the API
+// server.
+const maxResultLogBytes = 4 * 1024 * 1024
+
+// kubeletDefaultContainerLogMaxBytes is the kubelet's default
+// containerLogMaxSize (10Mi), above which it rotates a container's log.
+const kubeletDefaultContainerLogMaxBytes = 10 * 1024 * 1024
 
 func itoa(n int64) string {
 	raw, _ := json.Marshal(n)

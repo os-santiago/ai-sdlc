@@ -16,7 +16,8 @@ toolchain version) so verification can be made to match it. Maven tests that
 start containers, which the offline verifier cannot, are excluded by name,
 skipped with -DskipITs or replaced by a failing placeholder, each with a
 WARNING note (_docker_plan), and a static test count near or over the
-runner's 512-case report bound is noted (_test_cases). When those tests pull
+runner's 8192-case report bound is noted (_test_cases; for Python,
+_python_test_cases). When those tests pull
 container images and the required CI job's workflow sets no image-name
 override and runs no registry login, a WARNING note advises on anonymous
 Docker Hub pulls (_anonymous_pull_note).
@@ -2171,10 +2172,11 @@ def _docker_plan(root, modules, detected=None):
 
 
 # The runner's bound on the cases of one JUnit report
-# (repositorytests.MaxTests in runtime/k8s/internal/repositorytests/decide.go).
-MAX_REPORT_CASES = 512
+# (repositorytests.MaxTests in runtime/k8s/internal/repositorytests/decide.go,
+# raised from 512 by #1868).
+MAX_REPORT_CASES = 8192
 # The share of that bound from which the proposal notes the count.
-NEAR_REPORT_CASES = 384
+NEAR_REPORT_CASES = MAX_REPORT_CASES * 3 // 4
 _TEST_ANNOTATION = re.compile(r'@(Test|ParameterizedTest|RepeatedTest|TestFactory|TestTemplate)\b')
 _EXTENDS = re.compile(r'\bclass\s+[A-Za-z_][A-Za-z0-9_]*\s*(?:<[^>{]{0,200}>)?\s+extends\s+([A-Za-z_][A-Za-z0-9_]*)')
 _ABSTRACT = re.compile(r'\babstract\s+class\b')
@@ -2211,6 +2213,37 @@ def _planned_cases(sources, planned):
     elif action == 'exclude':
         sources = {p: t for p, t in sources.items() if _stem(p) not in classes}
     return _test_cases(sources)
+
+
+# pytest's default discovery: test_*.py and *_test.py files, and in them the
+# functions and methods whose name starts with "test" (#1868).
+_PYTEST_FILE = re.compile(r'(^|/)(test_[^/]*|[^/]*_test)\.py$')
+_PYTEST_FUNCTION = re.compile(r'^[ \t]*(?:async[ \t]+)?def[ \t]+test\w*[ \t]*\(', re.M)
+
+
+def _python_test_cases(root, files):
+    """A static count of the test functions pytest's default discovery finds:
+    one per "def test..." (or "async def test...") in a test_*.py or *_test.py
+    file. A parametrized test reports one case per parameter set and a
+    helper named test... that is not collected is counted too, so it is an
+    estimate, not a bound; each file is read up to MAX_READ."""
+    return sum(len(_PYTEST_FUNCTION.findall(_read(root / f))) for f in files if _PYTEST_FILE.search(f))
+
+
+def _python_case_notes(cases, notes):
+    """Review notes on the report's case bound for a Python proposal: the
+    count always, a WARNING above the bound (#1868 item 2)."""
+    if cases > MAX_REPORT_CASES:
+        notes.append('WARNING: the test files define about %d test functions by a static count of "def test" '
+                     '(parametrized tests report more cases), more than the %d cases the verifier reads from one '
+                     'JUnit report (pytest --junitxml). A report over that bound is refused, and then no '
+                     'verification can decide: count the cases with "pytest --collect-only -q" and narrow '
+                     'verification.command if it is over.' % (cases, MAX_REPORT_CASES))
+    elif cases:
+        notes.append('The test files define about %d test functions by a static count of "def test" (parametrized '
+                     'tests report more cases); the verifier reads at most %d cases from one JUnit report (pytest '
+                     '--junitxml). %sCount them with "pytest --collect-only -q".'
+                     % (cases, MAX_REPORT_CASES, 'That is close to the bound. ' if cases > NEAR_REPORT_CASES else ''))
 
 
 def _case_notes(cases, modules, notes):
@@ -2621,6 +2654,7 @@ def _python(root, notes):
                     'network': 'none', 'result': {'exitCode': True}, 'repeat': 2,
                     'testGlobs': list(TEST_GLOBS['python']), 'harnessGlobs': list(HARNESS['python'])}
     files = _walk(root)
+    _python_case_notes(_python_test_cases(root, files), notes)
     hidden = sorted({f.rsplit('/', 1)[0] for f in files if re.search(r'(^|/)test_[^/]*\.py$', f) and '/' in f
                      and not _package_path(root, f.rsplit('/', 1)[0])})
     if hidden:

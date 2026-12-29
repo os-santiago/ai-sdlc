@@ -302,7 +302,7 @@ var stopMarker = regexp.MustCompile(`(?i)stopped\s+safely`)
 
 // maxListedFailures bounds the failed= line: it lists at most this many
 // digests, then how many more, so one log record stays small (MaxTests
-// digests could otherwise make it about 33 KB).
+// digests could otherwise make it about 530 KB at 8192 cases).
 const maxListedFailures = 16
 
 // maxRunDiagnostics bounds the excerpts of one refusal: the baseline, the

@@ -1752,7 +1752,7 @@ verification reconciliation stopped safely: tests-observe-container tests:exit-n
 | `tests` | `report-not-regular` | The report is not a regular file (a directory, FIFO or device) |
 | `tests` | `report-too-large` | The report is larger than 64 MiB |
 | `tests` | `report-parse` | The report is not well-formed JUnit XML (strict parsing, no custom entities, a `testsuites` or `testsuite` root) |
-| `tests` | `report-too-many-tests` | The report has more than 512 test cases, duplicates counted |
+| `tests` | `report-too-many-tests` | The report has more than 8192 test cases (`MaxTests`), duplicates counted |
 | `tests` | `report-name-too-long` | A suite, class or case name is longer than 1024 bytes |
 | `tests` | `report-name-illegal` | A suite, class or case name contains a character XML 1.0 does not allow (see below) |
 | `tests` | `report-too-deep` | Suites are nested more than 16 levels deep, or elements more than 256 |

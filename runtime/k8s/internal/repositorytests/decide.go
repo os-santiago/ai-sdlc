@@ -150,12 +150,34 @@ func PassedReason(reason string) bool {
 	return reason == "" || reason == DependencyMaintenance
 }
 
-// Bounds of one runner result line.
+// Bounds of one runner result line (issue #1868).
+//
+// MaxTests is the most test cases one JUnit report may hold (counted with
+// duplicates, see ParseJUnit) and the most Tests and Classes entries one
+// result line may carry. It was 512, sized to a 96 KiB line, which refused
+// the report of a mid-size repository (about 878 pytest cases) and left no
+// verification able to decide.
+//
+// MaxResultBytes is derived from it, not chosen by hand: every test adds at
+// most ResultBytesPerTest to a line, and every other field at its bound
+// (Diagnostic, Failure, CompileErrors, Analysis and the fixed fields) fits
+// ResultReserveBytes. The encoding and the 64-hex test identity are the
+// same as at 512 cases; only the line is longer, so no digest is shortened
+// and a controller built before this bound refuses a longer line
+// (ErrResult) instead of misreading it. At MaxTests the bound is 1,327,104
+// bytes (about 1.27 MiB); podtransport keeps a pod's log of at most
+// project.MaxVerificationRepeat lines within the kubelet's default log
+// rotation size.
 const (
-	// 512 tests encode to about 38 KiB (64-hex id plus status per test),
-	// and their Classes to about 43 KiB more (64-hex id plus 16-hex key).
-	MaxResultBytes = 96 * 1024
-	MaxTests       = 512
+	MaxTests = 8192
+	// ResultBytesPerTest is the most one test adds to a result line: its
+	// Tests entry `"<64 hex>":"pass",` (74 bytes; every status has four
+	// letters) and its Classes entry `"<64 hex>":"<16 hex>",` (86 bytes).
+	ResultBytesPerTest = 74 + 86
+	// ResultReserveBytes holds every field other than Tests and Classes at
+	// its bound, and the two objects' keys and braces.
+	ResultReserveBytes = 16 * 1024
+	MaxResultBytes     = MaxTests*ResultBytesPerTest + ResultReserveBytes
 )
 
 var (
@@ -332,9 +354,10 @@ func changedTestClassKeys(file string, keys map[string]bool) {
 	}
 }
 
-// MaxCompileErrorFiles bounds the files a CompileErrors lists. With MaxTests
-// tests and every file at failuresummary.MaxName bytes, a cross result still
-// fits MaxResultBytes.
+// MaxCompileErrorFiles bounds the files a CompileErrors lists. With every
+// file at failuresummary.MaxName bytes, the list fits ResultReserveBytes
+// with the other optional fields, so a cross result at MaxTests still fits
+// MaxResultBytes.
 const MaxCompileErrorFiles = 16
 
 // CompileErrors is the set of repository files the compiler reported an
