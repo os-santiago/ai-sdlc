@@ -218,11 +218,67 @@ func ReviewModelStop(reason string) string {
 	return stop
 }
 
+// ReviewResponsePolicyRefusals are the rules of the review broker's response
+// policy (modelbroker.ResponseRefusals, issue #1856): the answer rules
+// (envelope, served model, finish reason, tool calls), the verdict rules
+// (reviewresult.VerdictRefusals) and the turn rules. Each names which rule
+// refused a reviewer's answer, never the answer.
+var ReviewResponsePolicyRefusals = []string{"envelope", "served-model", "finish-reason", "tool-count", "tool-text", "tool-id", "tool-outside-surface", "tool-arguments",
+	"verdict-length", "verdict-control-character", "verdict-fence", "verdict-marker-count", "verdict-html", "verdict-last-line",
+	"fenced-verdict-tool-final", "verdict-on-first-turn", "reask-approval", "reask-request", "forced-request", "observation-encoding"}
+
+// ReviewResponsePolicyReasons are the stop reasons of a review whose model
+// answer the response policy refused (migration 0109, issue #1856):
+// "response-policy-" and the rule that refused it
+// (ReviewResponsePolicyRefusals). Like uncertain each is a safe stop without
+// a verdict, never a refusal of the work and never review feedback. A schema
+// without 0109 refuses them, and the broker then stops the review as
+// uncertain, as before.
+var ReviewResponsePolicyReasons = func() []string {
+	reasons := make([]string, 0, len(ReviewResponsePolicyRefusals))
+	for _, rule := range ReviewResponsePolicyRefusals {
+		reasons = append(reasons, "response-policy-"+rule)
+	}
+	return reasons
+}()
+
+// ReviewResponsePolicyReason is the review stop reason of the response
+// policy rule rule (one of ReviewResponsePolicyRefusals), or "" for any other
+// value.
+func ReviewResponsePolicyReason(rule string) string {
+	if !slices.Contains(ReviewResponsePolicyRefusals, rule) {
+		return ""
+	}
+	return "response-policy-" + rule
+}
+
+// ReviewResponsePolicyRefusal is the response policy rule a review stop
+// reason names, or "" for any other reason.
+func ReviewResponsePolicyRefusal(reason string) string {
+	rule, ok := strings.CutPrefix(reason, "response-policy-")
+	if !ok || !slices.Contains(ReviewResponsePolicyRefusals, rule) {
+		return ""
+	}
+	return rule
+}
+
+// reviewStopReason reports whether StopReview may write reason: the fixed
+// stop reasons, a model call stop (ReviewModelStopReasons) or a response
+// policy stop (ReviewResponsePolicyReasons, exactly the closed set). The
+// review_runs reason check enforces the same list in the schema.
+func reviewStopReason(reason string) bool {
+	switch reason {
+	case "expired", "revoked", "uncertain", "rejected", "request-changes", ReviewBudgetExhausted:
+		return true
+	}
+	return slices.Contains(ReviewModelStopReasons, reason) || slices.Contains(ReviewResponsePolicyReasons, reason)
+}
+
 func (db *DB) StopReview(ctx context.Context, c ReviewClaim, reason string) error {
 	c.revoke()
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	if AssertComponent(ctx, db.Pool, "verifier") != nil || (reason != "expired" && reason != "revoked" && reason != "uncertain" && reason != "rejected" && reason != "request-changes" && reason != ReviewBudgetExhausted && !slices.Contains(ReviewModelStopReasons, reason)) {
+	if AssertComponent(ctx, db.Pool, "verifier") != nil || !reviewStopReason(reason) {
 		return ErrExecution
 	}
 	// A lost claim commit may leave Until unknown; the fresh token still scopes

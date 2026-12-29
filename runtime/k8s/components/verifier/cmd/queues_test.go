@@ -220,3 +220,40 @@ func TestRepairFailureIsNeverAPublicationStop(t *testing.T) {
 		t.Fatal("repair failure with publication", sent, err, published)
 	}
 }
+
+// Issue #1856: a response-policy stop line names the rules that refused the
+// reviewer's answer, from a closed set, after the unchanged stage; values
+// outside that set and other stages print nothing more, and the metric keeps
+// the stage alone.
+func TestReviewResponsePolicyLogNamesOnlyTheClosedSetRule(t *testing.T) {
+	count := func() float64 {
+		v, _ := metrics.Default.Sample("ai_sdlc_stops_total", "verifier", "review", "model-response-policy")
+		return v
+	}
+	for name, c := range map[string]struct {
+		err  reviewflow.ControllerError
+		want string
+	}{
+		"rule":         {reviewflow.ControllerError{Stage: "model-response-policy", Refusal: "tool-arguments"}, "independent review stopped safely: model-response-policy refusal=tool-arguments\n"},
+		"reasked":      {reviewflow.ControllerError{Stage: "model-response-policy", Refusal: "reask-approval", FirstRefusal: "verdict-last-line"}, "independent review stopped safely: model-response-policy refusal=reask-approval first=verdict-last-line\n"},
+		"cleanup":      {reviewflow.ControllerError{Stage: "model-response-policy", CleanupPending: true, Refusal: "verdict-fence"}, "independent review stopped safely: model-response-policy refusal=verdict-fence\n"},
+		"unknown-rule": {reviewflow.ControllerError{Stage: "model-response-policy", Refusal: "VERDICT: approve"}, "independent review stopped safely: model-response-policy\n"},
+		"unknown-first": {reviewflow.ControllerError{Stage: "model-response-policy", Refusal: "tool-count", FirstRefusal: "free text"},
+			"independent review stopped safely: model-response-policy refusal=tool-count\n"},
+		"other-stage": {reviewflow.ControllerError{Stage: "model-evidence", Refusal: "tool-count"}, "independent review stopped safely: model-evidence\n"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var buf bytes.Buffer
+			log.SetOutput(&buf)
+			defer log.SetOutput(os.Stderr)
+			before := count()
+			reconcileQueues(context.Background(), func(context.Context) (string, error) { return "", c.err }, func(context.Context) (string, error) { return "", nil }, nil)
+			if !strings.HasSuffix(buf.String(), c.want) {
+				t.Fatalf("log = %q", buf.String())
+			}
+			if c.err.Stage == "model-response-policy" && count() != before+1 {
+				t.Fatal("stop not counted under its stage alone")
+			}
+		})
+	}
+}
