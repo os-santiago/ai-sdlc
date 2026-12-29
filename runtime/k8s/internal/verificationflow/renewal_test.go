@@ -238,22 +238,28 @@ func TestFinishProofRefusesAStaleIssueObservation(t *testing.T) {
 	}
 
 	// A13: a stale observation with every other check passing is never
-	// accepted; it is named, it is a rejection and never unavailable.
+	// accepted: it is a rejection, never unavailable, and returns no proof.
 	got, gotCandidate, gotSnapshot, err := run(base(), execution.ErrIssueObservationStale)
-	if err == nil || !errors.As(err, new(issueObservationStale)) || !errors.Is(err, verification.ErrVerification) ||
-		errors.Is(err, store.ErrObservationUnavailable) || got != (verification.Command{}) || gotCandidate.WorkItem != "" || gotSnapshot.Revision != "" {
-		t.Fatal("A13: stale issue observation accepted or misnamed", err)
+	if err == nil || !errors.Is(err, verification.ErrVerification) || errors.Is(err, store.ErrObservationUnavailable) ||
+		got != (verification.Command{}) || gotCandidate.WorkItem != "" || gotSnapshot.Revision != "" {
+		t.Errorf("A13: stale issue observation accepted or not a rejection: %v", err)
+	}
+	if !errors.As(err, new(issueObservationStale)) {
+		t.Errorf("stale issue observation not named: %v", err)
 	}
 	// A12: it is checked exactly once and never waits (no complete scan
 	// refreshes it), unlike repository staleness.
+	// A wait would pause at least once; the context bounds the test.
+	bounded, stop := context.WithTimeout(context.Background(), time.Second)
+	defer stop()
 	checks, pauses := 0, 0
-	_, err = awaitFreshProofPausing(context.Background(), farClaim, func() (verification.Command, error) {
+	_, err = awaitFreshProofPausing(bounded, farClaim, func() (verification.Command, error) {
 		checks++
 		cmd, _, _, err := run(base(), execution.ErrIssueObservationStale)
 		return cmd, err
 	}, func() { pauses++ })
-	if checks != 1 || pauses != 0 || !errors.As(err, new(issueObservationStale)) || errors.As(err, &wait) {
-		t.Fatal("A12: stale issue observation waited", checks, pauses, err)
+	if checks != 1 || pauses != 0 || errors.As(err, &wait) || errors.Is(err, store.ErrObservationUnavailable) {
+		t.Errorf("A12: stale issue observation waited or asked for a wait: checks=%d pauses=%d %v", checks, pauses, err)
 	}
 
 	changedPolicy := p
@@ -295,11 +301,11 @@ func TestFinishProofRefusesAStaleIssueObservation(t *testing.T) {
 		tc.mutate(&f)
 		if _, _, _, err := run(f, execution.ErrIssueObservationStale); err == nil || !errors.Is(err, verification.ErrVerification) ||
 			errors.As(err, new(issueObservationStale)) || errors.Is(err, store.ErrObservationUnavailable) {
-			t.Fatal("stale issue observation with a changed proof", name, err)
+			t.Errorf("stale issue observation with a changed proof (%s): %v", name, err)
 		}
 		// The same path under repository staleness is unchanged.
 		if _, _, _, err := run(f, execution.ErrSnapshotStale); err == nil || errors.Is(err, store.ErrObservationUnavailable) != tc.unavailable || errors.As(err, &wait) {
-			t.Fatal("repository staleness with a changed proof", name, err)
+			t.Errorf("repository staleness with a changed proof (%s): %v", name, err)
 		}
 	}
 }
