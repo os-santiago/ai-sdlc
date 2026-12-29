@@ -449,8 +449,10 @@ The review's read tools are `read_file`, `list_dir`, `search_text` and
 | `code_query` | `path` (a file) |
 | `search_text` | `pattern` (literal text, 1-512 bytes, no control characters) and exactly one of `path` or `glob`; `regex` absent or `false` |
 
-Every path and glob is relative to the workspace root: no leading `/` or
-`./`, no `..` or `.git` segment, no empty segment (so no trailing slash), no
+Every path and glob is relative to the workspace root and is valid UTF-8 of
+at most 512 bytes: no leading `/`, `./` or `-`, no `.`, `..` or `.git`
+segment (a lone `.` is accepted only as the `list_dir` root), no empty
+segment (so no trailing slash), no control characters, none of
 `\ ~ : ! { } ( )`, and glob characters (`* ? [ ]`) only in a `search_text`
 path or glob. No other key is accepted.
 
@@ -509,14 +511,20 @@ re-asked read that the tool budget cannot hold stops as
 `review-budget-exhausted`. On a turn that may not read, a `tool-arguments`
 refusal stops the review as `response-policy-tool-arguments`, as before.
 
-A re-ask that is never sent keeps the refusal it was meant to repair, with
-its check, and has no `first=`. That happens in two cases. If the request
-plus the note exceeds 128 KiB, the stop stays `request-too-large`, and its
-stop line still shows `refusal=tool-arguments argument=<tool>:<check>`. If
-the review's input budget refuses the reservation (a deterministic refusal
-that reserved nothing), the stop is `response-policy-tool-arguments`. Any
-other reservation failure may have reserved bytes, so it stays uncertain at
-`reask-reservation`.
+Two kinds of unsent re-ask keep the refusal they were meant to repair, with
+its check and without `first=`:
+
+- The request plus the note exceeds 128 KiB. The stop stage is
+  `request-too-large` and the stored stop reason is `uncertain`. The stop
+  line still shows `refusal=tool-arguments argument=<tool>:<check>`.
+- The review's input budget refuses the reservation, a deterministic
+  refusal that reserved nothing. The stop stage is `response-policy`, and
+  the stored stop reason is `response-policy-tool-arguments`.
+
+Any other re-ask that is not sent keeps no refusal or check. That covers an
+authority check that fails before the retry (stage `reask-authorization`)
+and a reservation failure, which may have reserved bytes (stage
+`reask-reservation`). Both store `uncertain`.
 
 The check is recorded on the verifier's stop line only
 (`refusal=tool-arguments argument=<tool>:<check>`): the review's stop reason

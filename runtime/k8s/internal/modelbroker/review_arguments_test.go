@@ -419,12 +419,23 @@ func TestReviewToolSchemaClaimsMatchTheValidator(t *testing.T) {
 					t.Fatalf("%s accepts %s", name, args)
 				}
 			}
-			for _, want := range []string{"no leading ./, / or -", "no control characters", "at most 512 bytes", "no trailing slash"} {
+			inner := `{"path":"src/./a.py"}`
+			if name == "search_text" {
+				inner = `{"pattern":"x","` + key + `":"src/./a.py"}`
+			}
+			if reviewArguments(name, inner) == "" {
+				t.Fatalf("%s accepts %s", name, inner)
+			}
+			for _, want := range []string{"no leading ./, / or -", "no inner . segment", "no control characters", "at most 512 bytes", "no trailing slash"} {
 				if !strings.Contains(description, want) {
 					t.Fatalf("%s.%s misses %q", name, key, want)
 				}
 			}
 		}
+	}
+	// A lone "." stays the list_dir root.
+	if reviewArguments("list_dir", `{"path":"."}`) != "" || !strings.Contains(properties("list_dir")["path"].Description, `"." for the root`) {
+		t.Fatal("list_dir root")
 	}
 	pattern := properties("search_text")["pattern"]
 	if pattern.MinLength == nil || *pattern.MinLength != 1 || pattern.MaxLength != nil || !strings.Contains(pattern.Description, "1 to 512 bytes of UTF-8") || !strings.Contains(pattern.Description, "no control characters") {
@@ -440,10 +451,10 @@ func TestReviewToolSchemaClaimsMatchTheValidator(t *testing.T) {
 		}
 	}
 	for _, key := range []string{"offset", "limit"} {
-		if p := properties("read_file")[key]; p.Type != "integer" || !strings.Contains(p.Description, "without a decimal point") {
+		if p := properties("read_file")[key]; p.Type != "integer" || !strings.Contains(p.Description, "without a decimal point or exponent") || !strings.Contains(p.Description, "never 10.0 or 1e1") {
 			t.Fatalf("%s %+v", key, p)
 		}
-		if reviewArguments("read_file", `{"path":"a","`+key+`":10.0}`) == "" || reviewArguments("read_file", `{"path":"a","`+key+`":10}`) != "" {
+		if reviewArguments("read_file", `{"path":"a","`+key+`":10.0}`) == "" || reviewArguments("read_file", `{"path":"a","`+key+`":1e1}`) == "" || reviewArguments("read_file", `{"path":"a","`+key+`":10}`) != "" {
 			t.Fatal(key, "integer rule")
 		}
 	}

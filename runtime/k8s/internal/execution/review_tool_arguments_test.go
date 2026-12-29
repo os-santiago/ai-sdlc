@@ -258,23 +258,23 @@ func TestReviewToolArgumentsReaskNotSent(t *testing.T) {
 		serve                            func(h *reaskHarness) func(n int)
 	}{
 		{name: "too-large", stage: "request-too-large", rule: "tool-arguments", check: "search_text:path-and-glob", reason: "uncertain", pad: true},
-		// The budget is spent on the journal, balanced: the check holds the
-		// per-call bound, so the test lifts it to reach a refusal that the
-		// profile's turn bound otherwise keeps out of reach.
+		// The journal is filled to the review's input budget with rows the
+		// schema accepts, balanced: turns 1 and 2 at the per-call maximum
+		// and uncertain calls for turns 3-8, so 8 x 128 KiB = 1 MiB is
+		// reserved and any re-ask is refused by the budget. No schema change.
 		{name: "budget-refused", stage: "response-policy", rule: "tool-arguments", check: "search_text:path-and-glob", reason: "response-policy-tool-arguments", serve: func(h *reaskHarness) func(int) {
 			return func(n int) {
 				if n != 2 {
 					return
 				}
-				if _, err := h.f.Admin.Pool.Exec(`ALTER TABLE review_model_calls DROP CONSTRAINT review_model_calls_input_bytes_check`); err != nil {
-					t.Error(err)
-				}
-				if _, err := h.f.Admin.Pool.Exec(`WITH room AS (SELECT 1048576-reserved_input_bytes-16 AS n FROM review_runs WHERE id=$1)
-UPDATE review_model_calls SET input_bytes=input_bytes+(SELECT n FROM room) WHERE run_id=$1 AND sequence=1`, h.run.ID); err != nil {
-					t.Error(err)
-				}
-				if _, err := h.f.Admin.Pool.Exec(`UPDATE review_runs SET reserved_input_bytes=1048560 WHERE id=$1`, h.run.ID); err != nil {
-					t.Error(err)
+				for _, statement := range []string{
+					`UPDATE review_model_calls SET input_bytes=131072 WHERE run_id=$1`,
+					`INSERT INTO review_model_calls(run_id,sequence,token,pod_uid,request_digest,input_bytes,state) SELECT $1,s,gen_random_uuid(),pod_uid,repeat('a',64),131072,'uncertain' FROM review_model_calls, generate_series(3,8) s WHERE run_id=$1 AND sequence=2`,
+					`UPDATE review_runs SET reserved_input_bytes=1048576 WHERE id=$1`,
+				} {
+					if _, err := h.f.Admin.Pool.Exec(statement, h.run.ID); err != nil {
+						t.Error(err)
+					}
 				}
 			}
 		}},

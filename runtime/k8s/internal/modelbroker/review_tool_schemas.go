@@ -39,11 +39,12 @@ var reviewToolSchemas = map[string]struct{ description, parameters string }{
 
 // reviewPathRules states reviewPath's rules in the tool definitions, as JSON
 // string content: \\ is one backslash. Glob characters are named per tool.
-const reviewPathRules = `no leading ./, / or -, no .. or .git segment, no empty segment (so no trailing slash), none of the characters \\ ~ : ! { } ( ), no control characters, at most 512 bytes`
+const reviewPathRules = `no leading ./, / or -, no inner . segment (such as src/./a), no .. or .git segment, no empty segment (so no trailing slash), none of the characters \\ ~ : ! { } ( ), no control characters, at most 512 bytes`
 
 // reviewIntegerRule states that a line number is a JSON integer without a
-// decimal point: reviewArguments refuses 1.0 although JSON Schema accepts it.
-const reviewIntegerRule = `Write it as a whole number without a decimal point, such as 10, never 10.0.`
+// decimal point or exponent: reviewArguments refuses 1.0 and 1e1 although
+// JSON Schema accepts them as integers.
+const reviewIntegerRule = `Write it as a whole number without a decimal point or exponent, such as 10, never 10.0 or 1e1.`
 
 // reviewToolSchemasPayload returns the request with the description and
 // parameters of every read tool it defines replaced by reviewToolSchemas.
