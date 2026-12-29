@@ -80,6 +80,18 @@ No retry is ever refused for this. Every forwarded call's event, ``ok``,
 ``failed`` or ``abandoned``, carries the retry fields when the call retried
 or waited; an abandoned call counts the retry it was waiting for.
 
+The review gateway (issue #1857: the chart renders ``AI_SDLC_MODEL_STALL_CAP``
+as ``derived`` only there) caps how long one streamed attempt may go without
+response headers (``upstream_policy.stall_cap``, derived from the benchmark
+profile and the request's size, at least 45 s). An attempt past it is
+abandoned and retried inside the same call, once per call, and only when that
+retry is certain to be admitted with a full budget
+(``upstream_policy.stall_admitted``); a long answer that is streaming is
+never cut. The cap applies only once every answer of the upstream so far, at
+least three, was an SSE stream (``Adapter.streams_reliably``). The event
+counts the abandoned attempt in ``retried`` (``retriedReason: stall`` when it
+was the first) and names it (``"stalled": 1``, ``stallCapSeconds``).
+
 Every upstream body is bounded by the upstream's request limit (issue #1015):
 the installation's optional ``AI_SDLC_MODEL_UPSTREAM_MAX_REQUEST_BYTES``,
 never above ``MAX_UPSTREAM_REQUEST_BYTES``. The adapter compacts earlier tool
@@ -122,8 +134,8 @@ from upstream_policy import (BUSY_STATUS, BUSY_WAIT_SECONDS, COMPLETION_STATUSES
                              TRANSIENT_RETRY_WINDOW_SECONDS, TRANSIENT_STATUSES, RESET_HINT_MAX_SECONDS,
                              PACED_STOPS, RETRY_AFTER_TOO_LONG, RETRY_STOPS, STOP_BUDGET,
                              STOP_BUDGET_PACED, STOP_CANCELLED, STOP_DEADLINE_PACED, STOP_RETRY_CAP, STOP_WINDOW,
-                             AnswerLatency, Attempts, backoff_seconds, call_with_retries, failure_class, retry_pause,
-                             retry_window, transient, wait_for_retry)
+                             AnswerLatency, Attempts, backoff_seconds, call_with_retries,
+                             failure_class, retry_pause, retry_window, stall_cap, transient, wait_for_retry)
 
 ATTEMPTS = 5
 # Short randomized backoff: contention between gateways sharing one upstream
@@ -151,6 +163,11 @@ CALL_SECONDS_HEADER = "X-AI-SDLC-Call-Seconds"
 # actually enforced (``enforcedSeconds``: the ceiling, cut to this window)
 # beside the benchmark's derived admission timeout (``timeoutSeconds``).
 CALL_WINDOW_ENV = "AI_SDLC_MODEL_CALL_WINDOW_SECONDS"
+# Whether this gateway caps stalled attempts (issue #1857): "derived" (the
+# chart renders it only on the independent review gateway) or unset. Not a
+# setting: the cap itself is always derived (``upstream_policy.stall_cap``).
+STALL_CAP_ENV = "AI_SDLC_MODEL_STALL_CAP"
+STALL_CAP_DERIVED = "derived"
 # The header that names why a failed call failed, for the broker
 # (modelbroker.ModelFailureHeader): RATE_LIMITED_FAILURE or
 # ANSWER_TRUNCATED_FAILURE on a forwarded call's 502, REFUSED_FAILURE below.
@@ -176,7 +193,8 @@ WATCH_THREAD = "model-call-caller-watch"
 def log_call(outcome, started, seconds, reason=None, prompt=None, completion=None, estimated=None, recounted=0,
              degenerate_retries=0, withheld=0, rewrite_retries=0, rewrite_passed=0, copy_retries=0, copy_passed=0,
              delete_retries=0, delete_passed=0, retried_reason=None, request_bytes=None, compacted=0, size_retries=0,
-             upstream_status=None, retried_status=None, retries=0, retry_wait=None, retry_stop=None):
+             upstream_status=None, retried_status=None, retries=0, retry_wait=None, retry_stop=None, stalled=0,
+             stall_cap_seconds=None):
     """One bounded event per completion: outcome, duration, the call budget,
     token counts, how many edit_file patches had their hunk counts repaired,
     when the degenerate-output guard fired, how many retries it spent
@@ -199,7 +217,9 @@ def log_call(outcome, started, seconds, reason=None, prompt=None, completion=Non
     call records the status that answered it (``upstreamStatus``: 200 or
     202, issue #1829), so a provider answering 202 stays visible. A transient
     failure that was not retried names why (``retryStop``, one of
-    ``RETRY_STOPS``; issue #1816). Never request or
+    ``RETRY_STOPS``; issue #1816). An attempt abandoned by the stall cap
+    (issue #1857) is one of the retries, and the event names it
+    (``"stalled": 1`` and the cap, ``stallCapSeconds``). Never request or
     response content, tool names or paths.
     The outcome is ``ok``, ``failed`` (the upstream call failed or a bound
     refused its answer), ``refused`` (the gateway refused the request before
@@ -231,6 +251,8 @@ def log_call(outcome, started, seconds, reason=None, prompt=None, completion=Non
         event["retried"], event["retriedReason"] = retries, retried_reason
         if type(retried_status) is int and 100 <= retried_status <= 599:
             event["retriedStatus"] = retried_status
+    if type(stalled) is int and stalled == 1 and type(stall_cap_seconds) is int and 1 <= stall_cap_seconds <= 3600:
+        event["stalled"], event["stallCapSeconds"] = stalled, stall_cap_seconds
     if type(retry_wait) in (int, float) and 0 < retry_wait <= 3600:
         event["retryWaitSeconds"] = round(retry_wait, 1)
     if outcome == "failed" and retry_stop in RETRY_STOPS:
@@ -434,6 +456,13 @@ class GatewayHandler(Handler):
         # logged while a wait runs (abandoned), reads its retry fields here
         # (issue #1849).
         progress = Attempts()
+        # The review gateway's stall cap (issue #1857), or None.
+        cap = self.stall_cap(profile, request)
+        adapter = self.server.adapter
+        if cap is None:
+            call = lambda budget: adapter.complete(request, budget)  # noqa: E731
+        else:
+            call = lambda budget, stall: adapter.complete(request, budget, stall=stall)  # noqa: E731
 
         def abandoned():
             # Log first, then wake the wait: the woken handler's own
@@ -447,11 +476,10 @@ class GatewayHandler(Handler):
                 # The same logical call: one broker request, one response and
                 # one event; a failed attempt's partial answer is discarded.
                 completion, attempts = call_with_retries(
-                    lambda budget: self.server.adapter.complete(request, budget), seconds,
-                    getattr(self.server.adapter, "honors_deadline", False), started=started,
+                    call, seconds, getattr(adapter, "honors_deadline", False), started=started,
                     window=self.server.retry_window, last_chance=TRANSIENT_RETRY_LAST_CHANCE_SECONDS,
                     paced=True, cancelled=cancelled, sleep=self.server.retry_sleep, attempts=progress,
-                    recent_max=self.server.answers.recent_max())
+                    recent_max=self.server.answers.recent_max(), stall_cap=cap)
                 failures, waited = attempts.failures, attempts.waited
             except Exception as error:
                 # The call's own Attempts, whatever the error carries (an
@@ -463,7 +491,7 @@ class GatewayHandler(Handler):
                                             copy_retries=_retries(failures, error, "copy_retries"),
                                             delete_retries=_retries(failures, error, "delete_retries"),
                                             upstream_status=_status(error), retry_stop=stop,
-                                            **self._retried(failures, waited), **_sizes(failures, error)))
+                                            **self._retried(failures, waited, error), **_sizes(failures, error)))
                 # A final 429, a paced call whose budget ran out (whatever
                 # HTTP failure came last) or a deadline its paced waits
                 # caused (issue #1849) is the provider's rate limit.
@@ -495,16 +523,42 @@ class GatewayHandler(Handler):
         finally:
             finished.set()
 
+    def stall_cap(self, profile, request):
+        """The stall cap in seconds for this call (issue #1857), or None:
+        only on a gateway with ``STALL_CAP_ENV`` set, an adapter that keeps
+        to its deadline and whose upstream streams reliably
+        (``streams_reliably``), and a profile ``upstream_policy.stall_cap``
+        can derive it from."""
+        adapter = self.server.adapter
+        if (not self.server.stall_cap or not getattr(adapter, "honors_deadline", False)
+                or getattr(adapter, "streams_reliably", False) is not True):
+            return None
+        try:
+            size = len(json.dumps(request, separators=(",", ":"), ensure_ascii=False).encode("utf-8", "surrogatepass"))
+        except (TypeError, ValueError):
+            return None
+        return stall_cap(profile, size)
+
     @staticmethod
-    def _retried(failures, waited):
+    def _retried(failures, waited, last=None):
         """The transient retry fields of one call's event: how many retries,
         the seconds waited between attempts (also a last wait whose retry the
-        remaining budget then refused), and the first failed attempt's class
-        and upstream status."""
+        remaining budget then refused), the first failed attempt's class
+        and upstream status, and an attempt the stall cap abandoned (issue
+        #1857) with its cap, among ``failures`` or as the call's ``last``
+        error (a stall whose retry was refused)."""
+        # The call's last error may be one of ``failures`` itself (the
+        # #1650 last-chance rule raises the failure before it): counted once.
+        extra = [last] if last is not None and not any(last is failure for failure in failures) else []
+        stalls = [failure for failure in list(failures) + extra if failure_class(failure) == "stall"]
         if not failures:
-            return {"retry_wait": waited} if waited > 0 else {}
-        return {"retries": len(failures), "retry_wait": waited, "retried_reason": failure_class(failures[0]),
-                "retried_status": getattr(failures[0], "upstream_status", None)}
+            fields = {"retry_wait": waited} if waited > 0 else {}
+        else:
+            fields = {"retries": len(failures), "retry_wait": waited, "retried_reason": failure_class(failures[0]),
+                      "retried_status": getattr(failures[0], "upstream_status", None)}
+        if stalls:
+            fields["stalled"], fields["stall_cap_seconds"] = len(stalls), getattr(stalls[0], "stall_seconds", None)
+        return fields
 
     def retry_seconds(self, error, started, seconds, retry=0):
         """``upstream_policy.wait_for_retry`` for this gateway's adapter, its
@@ -573,8 +627,10 @@ class GatewayServer(ThreadingMixIn, HTTPServer):
     daemon_threads = True
 
     def __init__(self, address, handler, adapter, tools=None, retry_window=TRANSIENT_RETRY_WINDOW_SECONDS,
-                 call_window=None):
+                 call_window=None, stall_cap=False):
         self.adapter = adapter
+        # Whether calls of this gateway get a stall cap (STALL_CAP_ENV).
+        self.stall_cap = stall_cap
         self.tools = tools
         # The calling profile's per-call window (CALL_WINDOW_ENV), or None.
         self.call_window = call_window
@@ -624,6 +680,18 @@ def enforced_seconds(server):
     call's event reports (``budgetSeconds``)."""
     ceiling = server.adapter.seconds
     return ceiling if server.call_window is None else min(ceiling, server.call_window)
+
+
+def stall_cap_enabled(environ=os.environ):
+    """Whether ``STALL_CAP_ENV`` turns the stall cap on (issue #1857):
+    ``derived`` on, unset or empty off. Any other value is refused with a
+    fixed text, never the value."""
+    raw = environ.get(STALL_CAP_ENV, "")
+    if raw == "":
+        return False
+    if raw != STALL_CAP_DERIVED:
+        raise RuntimeError("model stall cap invalid")
+    return True
 
 
 def stagger_seconds(environ=os.environ):
@@ -686,6 +754,8 @@ def run_benchmark(server, prompt_tokens, completion_tokens, attempts=ATTEMPTS, p
         event = {"event": "model-benchmark", "profile": profile, "enforcedSeconds": enforced_seconds(server)}
         if server.call_window is not None:
             event["callWindowSeconds"] = server.call_window
+        if server.stall_cap:
+            event["stallCap"] = STALL_CAP_DERIVED
         print(json.dumps(event), flush=True)
         server.profile = profile
         return profile
@@ -728,6 +798,7 @@ def main():
         adapter = adapter_from_environ()
         window = retry_window()
         caller = call_window()
+        stalls = stall_cap_enabled()
     except RuntimeError as error:
         # Every configuration refusal is a fixed text (never a value), such
         # as "model upstream CA bundle unavailable": name it in the
@@ -742,7 +813,7 @@ def main():
     stagger = stagger_seconds()
     if tools is not None:
         print(json.dumps({"event": "model-gateway-tools", "allowed": sorted(tools)}), flush=True)
-    server = GatewayServer(("127.0.0.1", 8787), GatewayHandler, adapter, tools, window, caller)
+    server = GatewayServer(("127.0.0.1", 8787), GatewayHandler, adapter, tools, window, caller, stalls)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     if run_benchmark(server, prompt_tokens, completion_tokens, stagger=stagger) is None:
         # Never ready with an unmeasured model; the restart is the signal,
