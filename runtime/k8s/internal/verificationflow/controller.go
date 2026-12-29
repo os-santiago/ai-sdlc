@@ -159,7 +159,7 @@ func windowBound(limit, window time.Time) time.Time {
 // e: verification-window when the window itself refused the step's evidence
 // wait (fenceWait's fenceLimitReached at the window, its reserve included),
 // else the step's own stage with the renewal cause e carries (renewalStage,
-// issue #1861), for example runs-renew-claim-bound-stale. A refusal at the
+// issue #1861), for example runs-renew-evidence-stale. A refusal at the
 // claim's bound, at a no-wait limit before the window, a failed renewal, a
 // changed proof or a lost claim keeps the step's own stage, also after the
 // window has ended.

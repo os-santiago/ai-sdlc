@@ -103,12 +103,13 @@ var ErrIssueObservationStale = fmt.Errorf("%w: issue observation older than the 
 // own expiry; a verification command cannot extend generation authority.
 //
 // Evidence that is only older than its window is validated like fresh
-// evidence: a changed snapshot refuses with ErrAuthority at once, as does an
-// unchanged one whose staleness is only its own observation; an unchanged one
-// behind a stale repository watermark returns ErrSnapshotStale together with
-// the snapshot, which
-// authorizes nothing and lets the caller finish its own checks before it
-// waits for a complete intake scan.
+// evidence: a changed snapshot refuses with plain ErrAuthority and no
+// snapshot at once. An unchanged one comes back with the validated snapshot
+// and a staleness error that authorizes nothing: ErrSnapshotStale behind a
+// stale repository watermark (the caller finishes its own checks, then may
+// wait for a complete intake scan), or ErrIssueObservationStale when scans
+// complete but only this issue's own observation is old (the caller finishes
+// its own checks, then refuses without waiting).
 func CandidateSnapshot(ctx context.Context, db *store.DB, p authority.Policy, config intake.Config, c Command) (intake.Snapshot, error) {
 	if config.Validate(p.Repository) != nil {
 		return intake.Snapshot{}, ErrAuthority

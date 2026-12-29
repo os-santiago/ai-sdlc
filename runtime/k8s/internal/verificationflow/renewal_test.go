@@ -12,6 +12,10 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/authority"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/execution"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/intake"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/project"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/store"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/verification"
 )
@@ -84,10 +88,15 @@ func TestDiagnosticNamesTheRenewalCause(t *testing.T) {
 	}
 }
 
-// Run 9 (issue #1861): once every run was imported, a renewal's fence waited
-// for stale evidence until the claim's reserve; the stop said only
-// cleanup-after-runs-renew. The same refusal now names its cause.
-func TestClaimBoundStaleRenewalIsNamed(t *testing.T) {
+// Run 9 (issue #1861): once every run was imported, a renewal failed and the
+// stop said only cleanup-after-runs-renew. A fence wait now names which limit
+// ended it. With the defaults (pollSeconds 30, a fresh 180 s claim) the
+// wait's own bound, intake.EvidenceRefreshWait(30) = 150 s, ends before the
+// claim reserve (180 s - 15 s = 165 s), so a run-9-like wait stops as
+// runs-renew-evidence-stale. claim-bound-stale is reachable on runs-renew only
+// with pollSeconds >= 38 (a bound of 166 s or more) or a claim that
+// expires_at capped below 180 s; the first case below uses such a short claim.
+func TestFenceWaitNamesTheLimitThatEndedIt(t *testing.T) {
 	var logged bytes.Buffer
 	log.SetOutput(&logged)
 	t.Cleanup(func() { log.SetOutput(os.Stderr) })
@@ -113,6 +122,15 @@ func TestClaimBoundStaleRenewalIsNamed(t *testing.T) {
 		}
 		if !strings.HasSuffix(line, "verification evidence wait: checks=4 waitedSeconds=9 outcome=claim-bound-stale\n") || strings.Count(line, "\n") != 1 {
 			t.Fatalf("wait log %q", line)
+		}
+		// Defaults: a fresh 180 s claim; the bound for pollSeconds 30 (150 s)
+		// and 37 (164 s) ends first, 38 (166 s) passes the 165 s reserve.
+		for poll, want := range map[int]string{30: renewEvidenceStale, 37: renewEvidenceStale, 38: renewClaimBoundStale} {
+			claimEnd := time.Now().Add(180 * time.Second)
+			_, e := wait(windowBound(time.Time{}, window), func() time.Time { return claimEnd }, staleProofs(intake.EvidenceRefreshWait(poll), -1, nil, &checks))
+			if stage, _ := windowOr(renewalStop{proofCause(e)}, window, "runs-renew"); stage != "runs-renew-"+want {
+				t.Fatal("default claim", poll, stage)
+			}
 		}
 		// The wait's own bound (7 s) ended first: evidence-stale.
 		line, e = wait(windowBound(time.Time{}, window), farClaim, staleProofs(7*time.Second, -1, nil, &checks))
@@ -176,20 +194,112 @@ func TestRenewalAndFenceCarryTheirCause(t *testing.T) {
 	}
 }
 
-// currentProof names an issue observation refusal only once every other check
-// passed (the snapshot comes with it, as with stale evidence): a changed
-// revision, policy or receipt still refuses as such.
-func TestCurrentProofNamesTheIssueObservationLast(t *testing.T) {
-	src, err := os.ReadFile("proof.go")
-	if err != nil {
-		t.Fatal(err)
+// currentProof's tail (finishProof) names an issue observation refusal only
+// once every other check passed, refuses on every path of that branch, and
+// never waits for it (issue #1861). The snapshot, its error and the policy
+// loader are injected; the rest is the production code.
+func TestFinishProofRefusesAStaleIssueObservation(t *testing.T) {
+	project.SetInstalled(nil)
+	t.Cleanup(func() { project.SetInstalled(nil) })
+	p := authority.Policy{Version: "v1", Repository: project.Homedir}
+	config := intake.Config{Version: 1, Repository: project.Homedir, PollSeconds: 30}
+	profile := strings.Repeat("a", 64)
+	c := verification.Command{Repository: project.Homedir, IssueNumber: 5, IssueRevision: strings.Repeat("b", 64)}
+	candidate := store.VerificationCandidate{WorkItem: "11111111-1111-4111-8111-111111111111"}
+	snapshot := intake.Snapshot{Repository: project.Homedir, Revision: c.IssueRevision}
+	snapshot.Issue.Body = "AI-SDLC validation recipe: " + verification.LocaleRecipe
+	type fixture struct {
+		ctx      context.Context
+		snapshot intake.Snapshot
+		load     PolicyLoader
+		reverify func(authority.Policy) error
 	}
-	text := string(src)
-	from := strings.Index(text, "case errors.Is(err, execution.ErrIssueObservationStale):")
-	named := strings.Index(text, "if issueStale {\n\t\treturn verification.Command{}, store.VerificationCandidate{}, intake.Snapshot{}, issueObservationStale{}\n\t}")
-	reload := strings.Index(text, "if _, err = verification.Verify(latest, receipt, r.Payload, time.Now()); err != nil {")
-	revision := strings.Index(text, "if err != nil || snapshot.Revision != c.IssueRevision || !selected {")
-	if from < 0 || !strings.Contains(text[from:from+200], "issueStale, err = true, nil") || named < 0 || reload < 0 || revision < from || named < reload {
-		t.Fatal("issue observation refusal wiring", from, named, reload, revision)
+	base := func() fixture {
+		return fixture{context.Background(), snapshot,
+			func() (authority.Policy, intake.Config, string, error) { return p, config, profile, nil },
+			func(authority.Policy) error { return nil }}
+	}
+	run := func(f fixture, snapErr error) (verification.Command, store.VerificationCandidate, intake.Snapshot, error) {
+		return finishProof(f.ctx, c, candidate, f.snapshot, snapErr, p, config, profile, f.load, f.reverify)
+	}
+	// The fixture is a valid proof: no snapshot error accepts it, and
+	// repository staleness asks for the evidence wait.
+	if got, gotCandidate, gotSnapshot, err := run(base(), nil); err != nil || got != c || gotCandidate.WorkItem != candidate.WorkItem || gotSnapshot.Revision != c.IssueRevision {
+		t.Fatal("fixture is not a valid proof", err)
+	}
+	var wait interface{ EvidenceWait() time.Duration }
+	if _, _, _, err := run(base(), execution.ErrSnapshotStale); !errors.As(err, &wait) || wait.EvidenceWait() != 150*time.Second {
+		t.Fatal("repository staleness", err)
+	}
+
+	// Any other snapshot error (a changed snapshot) rejects, unnamed.
+	if _, _, _, err := run(base(), execution.ErrAuthority); !errors.Is(err, verification.ErrVerification) || errors.As(err, new(issueObservationStale)) || errors.As(err, &wait) {
+		t.Fatal("changed snapshot", err)
+	}
+
+	// A13: a stale observation with every other check passing is never
+	// accepted; it is named, it is a rejection and never unavailable.
+	got, gotCandidate, gotSnapshot, err := run(base(), execution.ErrIssueObservationStale)
+	if err == nil || !errors.As(err, new(issueObservationStale)) || !errors.Is(err, verification.ErrVerification) ||
+		errors.Is(err, store.ErrObservationUnavailable) || got != (verification.Command{}) || gotCandidate.WorkItem != "" || gotSnapshot.Revision != "" {
+		t.Fatal("A13: stale issue observation accepted or misnamed", err)
+	}
+	// A12: it is checked exactly once and never waits (no complete scan
+	// refreshes it), unlike repository staleness.
+	checks, pauses := 0, 0
+	_, err = awaitFreshProofPausing(context.Background(), farClaim, func() (verification.Command, error) {
+		checks++
+		cmd, _, _, err := run(base(), execution.ErrIssueObservationStale)
+		return cmd, err
+	}, func() { pauses++ })
+	if checks != 1 || pauses != 0 || !errors.As(err, new(issueObservationStale)) || errors.As(err, &wait) {
+		t.Fatal("A12: stale issue observation waited", checks, pauses, err)
+	}
+
+	changedPolicy := p
+	changedPolicy.Autonomy = "changed"
+	changedConfig := config
+	changedConfig.PollSeconds = 31
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	for name, tc := range map[string]struct {
+		mutate func(*fixture)
+		// unavailable is the repository-staleness result on the same
+		// path; a stale issue observation always rejects (LOW-1).
+		unavailable bool
+	}{
+		"changed revision": {mutate: func(f *fixture) { f.snapshot.Revision = strings.Repeat("c", 64) }},
+		"no recipe marker": {mutate: func(f *fixture) { f.snapshot.Issue.Body = "" }},
+		"changed policy": {mutate: func(f *fixture) {
+			f.load = func() (authority.Policy, intake.Config, string, error) { return changedPolicy, config, profile, nil }
+		}},
+		"changed config": {mutate: func(f *fixture) {
+			f.load = func() (authority.Policy, intake.Config, string, error) { return p, changedConfig, profile, nil }
+		}},
+		"changed profile": {mutate: func(f *fixture) {
+			f.load = func() (authority.Policy, intake.Config, string, error) {
+				return p, config, strings.Repeat("f", 64), nil
+			}
+		}},
+		"receipt refused": {mutate: func(f *fixture) { f.reverify = func(authority.Policy) error { return verification.ErrVerification } }},
+		"reload fails": {unavailable: true, mutate: func(f *fixture) {
+			f.load = func() (authority.Policy, intake.Config, string, error) { return p, config, profile, errors.New("load") }
+		}},
+		"unbound manifest": {unavailable: true, mutate: func(f *fixture) {
+			unbound := authority.Policy{Version: "v1", Repository: "example/service", ProjectSHA256: strings.Repeat("d", 64)}
+			f.load = func() (authority.Policy, intake.Config, string, error) { return unbound, config, profile, nil }
+		}},
+		"context ended": {unavailable: true, mutate: func(f *fixture) { f.ctx = cancelled }},
+	} {
+		f := base()
+		tc.mutate(&f)
+		if _, _, _, err := run(f, execution.ErrIssueObservationStale); err == nil || !errors.Is(err, verification.ErrVerification) ||
+			errors.As(err, new(issueObservationStale)) || errors.Is(err, store.ErrObservationUnavailable) {
+			t.Fatal("stale issue observation with a changed proof", name, err)
+		}
+		// The same path under repository staleness is unchanged.
+		if _, _, _, err := run(f, execution.ErrSnapshotStale); err == nil || errors.Is(err, store.ErrObservationUnavailable) != tc.unavailable || errors.As(err, &wait) {
+			t.Fatal("repository staleness with a changed proof", name, err)
+		}
 	}
 }

@@ -106,40 +106,69 @@ func currentProof(ctx context.Context, db *store.DB, load PolicyLoader, id strin
 	if errors.Is(err, store.ErrObservationUnavailable) {
 		return unavailable()
 	}
-	// Unchanged evidence behind a stale repository watermark (only
-	// CandidateSnapshot reports it, with the validated snapshot) still runs
-	// every check below,
-	// so a changed revision, recipe, policy or receipt refuses at once; it is
-	// reported as stale only when all of them pass.
-	stale, issueStale := false, false
-	switch {
-	case errors.Is(err, execution.ErrSnapshotStale):
-		stale, err = true, nil
-	case errors.Is(err, execution.ErrIssueObservationStale):
-		// A refusal either way; named only once every other check passed.
-		issueStale, err = true, nil
+	return finishProof(ctx, c, candidate, snapshot, err, p, config, profile, load, func(latest authority.Policy) error {
+		_, err := verification.Verify(latest, receipt, r.Payload, time.Now())
+		return err
+	})
+}
+
+// finishProof is currentProof's last step: it checks the snapshot readSnapshot
+// returned (with its error snapErr) against the verified command, loads the
+// policy again and re-verifies the receipt under it (reverify), and only then
+// names a stale snapshot or accepts the proof.
+//
+// Unchanged evidence that comes back stale (execution.ErrSnapshotStale or
+// execution.ErrIssueObservationStale, both with the validated snapshot) still
+// runs every check, so a changed revision, recipe, policy or receipt refuses
+// at once; it is named stale only when all of them pass. A stale issue
+// observation is a refusal on every path of its branch, so no success is
+// reachable from it, and a failed reload there stays a refusal too (as before
+// issue #1861), never a retry.
+func finishProof(ctx context.Context, c verification.Command, candidate store.VerificationCandidate, snapshot intake.Snapshot, snapErr error, p authority.Policy, config intake.Config, profile string, load PolicyLoader, reverify func(authority.Policy) error) (verification.Command, store.VerificationCandidate, intake.Snapshot, error) {
+	refuse := func(err error) (verification.Command, store.VerificationCandidate, intake.Snapshot, error) {
+		return verification.Command{}, store.VerificationCandidate{}, intake.Snapshot{}, err
 	}
+	switch {
+	case errors.Is(snapErr, execution.ErrIssueObservationStale):
+		if recheckProof(ctx, c, snapshot, p, config, profile, load, reverify) != nil {
+			return refuse(verification.ErrVerification)
+		}
+		return refuse(issueObservationStale{})
+	case errors.Is(snapErr, execution.ErrSnapshotStale):
+		if err := recheckProof(ctx, c, snapshot, p, config, profile, load, reverify); err != nil {
+			return refuse(err)
+		}
+		return refuse(evidenceStale{wait: intake.EvidenceRefreshWait(config.PollSeconds)})
+	case snapErr != nil:
+		return refuse(verification.ErrVerification)
+	}
+	if err := recheckProof(ctx, c, snapshot, p, config, profile, load, reverify); err != nil {
+		return refuse(err)
+	}
+	return c, candidate, snapshot, nil
+}
+
+// recheckProof returns nil when the snapshot still matches the command and a
+// fresh policy load is the same policy, configuration and profile under which
+// the receipt still verifies; store.ErrObservationUnavailable when the reload
+// fails, the context ended or the manifest is not bound; and
+// verification.ErrVerification for any change.
+func recheckProof(ctx context.Context, c verification.Command, snapshot intake.Snapshot, p authority.Policy, config intake.Config, profile string, load PolicyLoader, reverify func(authority.Policy) error) error {
 	_, selected := verification.SelectRecipe(c.Repository, snapshot.Issue.Body)
-	if err != nil || snapshot.Revision != c.IssueRevision || !selected {
-		return reject()
+	if snapshot.Revision != c.IssueRevision || !selected {
+		return verification.ErrVerification
 	}
 	latest, latestConfig, latestProfile, err := load()
 	if err != nil || ctx.Err() != nil || !BoundManifest(latest) {
-		return unavailable()
+		return store.ErrObservationUnavailable
 	}
 	if latestProfile != profile || latest.Revision() != p.Revision() || latestConfig.Digest() != config.Digest() || ctx.Err() != nil {
-		return reject()
+		return verification.ErrVerification
 	}
-	if _, err = verification.Verify(latest, receipt, r.Payload, time.Now()); err != nil {
-		return reject()
+	if reverify(latest) != nil {
+		return verification.ErrVerification
 	}
-	if issueStale {
-		return verification.Command{}, store.VerificationCandidate{}, intake.Snapshot{}, issueObservationStale{}
-	}
-	if stale {
-		return verification.Command{}, store.VerificationCandidate{}, intake.Snapshot{}, evidenceStale{wait: intake.EvidenceRefreshWait(config.PollSeconds)}
-	}
-	return c, candidate, snapshot, nil
+	return nil
 }
 
 // evidenceStale refuses a proof whose only fault is issue evidence behind a
