@@ -40,6 +40,11 @@ type ReviewDispatcher struct {
 type ReviewDelivery struct {
 	FailureStage                        string
 	DispatchAttempted, HandoffConfirmed bool
+	// Refusal is the rule (one of ResponseRefusals) that refused the answer
+	// of a response-policy stop, "" for any other outcome. When a re-ask was
+	// sent it refused the re-asked answer, and FirstRefusal names the rule
+	// that refused the first one. Neither carries model text.
+	Refusal, FirstRefusal string
 }
 
 func (d ReviewDispatcher) authorizeReview(ctx context.Context, r store.ReviewRun, c store.ReviewClaim) (until time.Time, err error) {
@@ -79,9 +84,16 @@ func (d ReviewDispatcher) DeliverReview(ctx context.Context, c store.ReviewClaim
 	// modelStop is the model call stop (store.ModelStops) of a provider
 	// failure of this turn's call or its re-ask, "" otherwise.
 	modelStop := ""
+	// refusal is the rule that refused this turn's answer at a
+	// response-policy stop (ResponseRefusals); firstRefusal the rule that
+	// refused the first answer of a re-asked turn.
+	refusal, firstRefusal := "", ""
 	defer func() {
 		if err != nil {
 			result.FailureStage = stage
+			if stage == "response-policy" {
+				result.Refusal, result.FirstRefusal = refusal, firstRefusal
+			}
 			if d.DB != nil {
 				cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 				defer cancel()
@@ -92,12 +104,17 @@ func (d ReviewDispatcher) DeliverReview(ctx context.Context, c store.ReviewClaim
 				// review whose model call failed at the model provider or
 				// its deadline (issue #1650): it names that model call stop
 				// (model-provider-rate-limited, ...; migration 0093), never
-				// a rejection.
+				// a rejection. A review whose answer the response policy
+				// refused names the rule that refused it
+				// (response-policy-<rule>, migration 0109, issue #1856);
+				// a schema without that reason stops it as uncertain.
 				reason := "uncertain"
 				if stage == ReviewBudgetExhausted {
 					reason = store.ReviewBudgetExhausted
 				} else if modelStop != "" {
 					reason = store.ReviewModelStopReason(modelStop)
+				} else if named := store.ReviewResponsePolicyReason(refusal); stage == "response-policy" && named != "" {
+					reason = named
 				}
 				if d.DB.StopReview(cleanup, c, reason) != nil && reason != "uncertain" {
 					_ = d.DB.StopReview(cleanup, c, "uncertain")
@@ -243,7 +260,7 @@ func (d ReviewDispatcher) DeliverReview(ctx context.Context, c store.ReviewClaim
 		// SCC's verdict turn also refuses any code fence, so a fenced
 		// verdict there is a format refusal here, which the re-ask covers.
 		if err == nil && toolFinal && o.Verdict != "" && answerHasFence(raw) {
-			return ReviewObservation{}, true, ErrRejected
+			return ReviewObservation{}, true, ResponseRefusal(RefusalFencedVerdictToolFinal)
 		}
 		return o, formatOnly, err
 	}
@@ -252,6 +269,19 @@ func (d ReviewDispatcher) DeliverReview(ctx context.Context, c store.ReviewClaim
 	// only lead to a refused request, so it is refused now.
 	refused := func(o ReviewObservation, err error) bool {
 		return err != nil || (request.Sequence == 1 && o.Verdict != "") || (final && o.Verdict == "")
+	}
+	// refusedBy names the rule that refused an answer (refused): its
+	// observation refusal or the first-turn rule. A final turn without a
+	// verdict names none: it stops as review-budget-exhausted.
+	refusedBy := func(o ReviewObservation, err error) string {
+		var rule ResponseRefusal
+		switch {
+		case errors.As(err, &rule):
+			return string(rule)
+		case err == nil && request.Sequence == 1 && o.Verdict != "":
+			return RefusalVerdictOnFirstTurn
+		}
+		return ""
 	}
 	// overflowing is a well-formed read request that the worker's remaining
 	// tool budget cannot hold: SCC refuses the whole batch before running any
@@ -273,6 +303,10 @@ func (d ReviewDispatcher) DeliverReview(ctx context.Context, c store.ReviewClaim
 			return nil, ErrRejected
 		}
 		if limits.Validate(retry) != nil {
+			refusal = RefusalReaskRequest
+			if forced {
+				refusal = RefusalForcedRequest
+			}
 			return nil, ErrRejected
 		}
 		stage = "reask-authorization"
@@ -313,6 +347,7 @@ func (d ReviewDispatcher) DeliverReview(ctx context.Context, c store.ReviewClaim
 		}
 		retry, e := forcedVerdictPayload(sent)
 		if e != nil {
+			refusal = RefusalForcedRequest
 			return result, ErrRejected
 		}
 		first := authority.Digest(response)
@@ -333,14 +368,17 @@ func (d ReviewDispatcher) DeliverReview(ctx context.Context, c store.ReviewClaim
 		// worker; the re-ask is the same request plus a fixed note. A last
 		// turn that ends without a verdict stops as review-budget-exhausted.
 		atLimit := err == nil && final && observation.Verdict == ""
+		refusal = refusedBy(observation, err)
 		if !profile.VerdictReask || reasked || !(formatOnly || atLimit) {
 			if atLimit {
 				stage = ReviewBudgetExhausted
 			}
 			return result, ErrRejected
 		}
+		firstRefusal = refusal
 		retry, e := reviewReaskPayload(sent)
 		if e != nil {
+			refusal = RefusalReaskRequest
 			return result, ErrRejected
 		}
 		first := authority.Digest(response)
@@ -357,15 +395,18 @@ func (d ReviewDispatcher) DeliverReview(ctx context.Context, c store.ReviewClaim
 			if atLimit || (err == nil && observation.Verdict == "") {
 				stage = ReviewBudgetExhausted
 			}
+			refusal = refusedBy(observation, err)
 			return result, ErrRejected
 		}
 		if !mayApprove && observation.Verdict == "approve" {
+			refusal = RefusalReaskApproval
 			return result, ErrRejected
 		}
 		observation.Reask = &reviewresult.Reask{RequestSHA256: authority.Digest(retry), FirstResponseSHA256: first}
 	}
 	observationRaw, err := json.Marshal(observation)
 	if err != nil {
+		refusal = RefusalObservationEncoding
 		return result, ErrRejected
 	}
 	stage = "authorization-completion"

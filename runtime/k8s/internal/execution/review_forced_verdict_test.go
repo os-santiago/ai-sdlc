@@ -163,9 +163,13 @@ func TestReviewToolBudgetVerdictTurn(t *testing.T) {
 				if err == nil || result.FailureStage != tc.stage || len(replies) != 2 {
 					t.Fatal("verdict turn not refused", result, err)
 				}
-				want := "uncertain"
+				// A fenced verdict on SCC's verdict turn names its rule (issue #1856).
+				want := "response-policy-fenced-verdict-tool-final"
 				if tc.stage == modelbroker.ReviewBudgetExhausted {
 					want = "review-budget-exhausted"
+				}
+				if tc.stage == "response-policy" && (result.Refusal != modelbroker.RefusalFencedVerdictToolFinal || result.FirstRefusal != "") {
+					t.Fatal("refusal", result.Refusal, result.FirstRefusal)
 				}
 				if reason := h.reason(t); reason != want {
 					t.Fatal("stop reason", reason)

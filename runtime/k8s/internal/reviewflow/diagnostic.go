@@ -3,6 +3,7 @@ package reviewflow
 import (
 	"errors"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/modelbroker"
@@ -54,6 +55,23 @@ func DiagnosticStage(err error) string {
 		return "rejected"
 	}
 	return "unknown"
+}
+
+// StopDetail is the bounded detail of a model-response-policy stop for the
+// stop line, after its stage: "refusal=<rule>", and " first=<rule>" when a
+// re-ask was sent, with each rule from modelbroker.ResponseRefusals (issue
+// #1856). It is "" for every other stop and for a value outside that closed
+// set, so it never carries model or repository text.
+func StopDetail(err error) string {
+	var stopped ControllerError
+	if !errors.As(err, &stopped) || DiagnosticStage(err) != "model-response-policy" || !slices.Contains(modelbroker.ResponseRefusals, stopped.Refusal) {
+		return ""
+	}
+	detail := "refusal=" + stopped.Refusal
+	if slices.Contains(modelbroker.ResponseRefusals, stopped.FirstRefusal) {
+		detail += " first=" + stopped.FirstRefusal
+	}
+	return detail
 }
 
 // The review controller's own model stages, beyond the shared dispatch ones.
