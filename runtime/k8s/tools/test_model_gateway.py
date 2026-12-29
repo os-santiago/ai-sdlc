@@ -2662,6 +2662,14 @@ class StallUpstream(BaseHTTPRequestHandler):
         StallUpstream.seen.append(body)
         step = StallUpstream.script[min(len(StallUpstream.seen), len(StallUpstream.script)) - 1]
         try:
+            if step[0] == "slowbody":
+                self.send_response(step[1])
+                self.send_header("Content-Length", str(len(step[2])))
+                self.end_headers()
+                self.wfile.flush()
+                time.sleep(step[3])
+                self.wfile.write(step[2])
+                return
             if step[0] == "hang":
                 time.sleep(step[1])
                 self.send_response(step[2] if len(step) > 2 else 502)
@@ -2842,6 +2850,98 @@ class StallCapAdapterTests(StallCase):
             self.adapter().complete(REQUEST, 20, stall=lambda now: 5)
         self.assertEqual(model_gateway.failure_class(failed.exception), "stall")
 
+    def test_an_unadmitted_2xx_that_arrives_as_the_cap_fires_is_refused_as_itself(self):
+        """CodeRabbit on #1859: a 204 (or 201, 206) is refused as an upstream
+        status and never retried, also when the cap fires as it arrives."""
+        made = self.fire_stall_as_headers_arrive()
+
+        class NoContent(StallUpstream):
+            def send_response(self, code, message=None):
+                super().send_response(204, message)
+        self.server.RequestHandlerClass = NoContent
+        self.addCleanup(setattr, self.server, "RequestHandlerClass", StallUpstream)
+        StallUpstream.script = [("stream", 0, [], 0)]
+        with self.assertRaises(RuntimeError) as failed:
+            self.adapter().complete(REQUEST, 20, stall=lambda now: 5)
+        self.assertTrue(made[-1].stalled.is_set())
+        self.assertEqual((model_gateway.failure_class(failed.exception), getattr(failed.exception, "upstream_status", None)),
+                         ("upstream-status", 204))
+        self.assertFalse(upstream_policy.transient(failed.exception))
+
+    def test_an_error_status_body_read_is_never_cut_by_the_cap(self):
+        """CodeRabbit on #1859: a 400 whose size-refusal body comes after the
+        cap still reads as a size refusal (the cap is disarmed at its
+        headers); only the deadline bounds the body."""
+        StallUpstream.script = [("slowbody", 400, b'{"error": {"message": "request too large"}}', 0.6)]
+        call = adapters._Call(time.monotonic() + 20)
+        call.stall = lambda now: 0.3
+        try:
+            adapters.post_completion(self.url, {"model": "m", "messages": []}, {}, 20, seen=call)
+        except adapters.UpstreamRequestTooLarge:
+            pass
+        except RuntimeError as error:
+            self.fail("the size refusal's body was cut: %s" % model_gateway.failure_class(error))
+        else:
+            self.fail("a 400 size refusal was accepted")
+
+    def test_a_tls_handshake_that_hangs_is_abandoned_at_the_cap(self):
+        """CodeRabbit on #1859: the cap also bounds connecting and the TLS
+        handshake, before any socket is tracked. A listener that accepts and
+        never answers the ClientHello."""
+        listener = socket.socket()
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(4)
+        self.addCleanup(listener.close)
+        adapter = adapters.OpenAIAdapter("https://127.0.0.1:%d/v1/chat/completions" % listener.getsockname()[1],
+                                         "hosted-model", 20)
+        started = time.monotonic()
+        with self.assertRaises(RuntimeError) as failed:
+            adapter.complete(REQUEST, 20, stall=lambda now: 0.5)
+        self.assertEqual(model_gateway.failure_class(failed.exception), "stall")
+        self.assertLess(time.monotonic() - started, 3)
+        # The connect timeout alone names it, also when the timer thread has
+        # not fired yet (here it never does).
+        class SilentTimer(adapters._Deadline):
+            def fire_stall(self):
+                pass
+        with unittest.mock.patch.object(adapters, "_Deadline", SilentTimer):
+            with self.assertRaises(RuntimeError) as failed:
+                adapter.complete(REQUEST, 20, stall=lambda now: 0.5)
+        self.assertEqual(model_gateway.failure_class(failed.exception), "stall")
+        # Without a cap the handshake keeps the call's own timeout.
+        started = time.monotonic()
+        with self.assertRaises(RuntimeError) as failed:
+            adapter.complete(REQUEST, 1.5, stall=None)
+        self.assertEqual(model_gateway.failure_class(failed.exception), "deadline")
+        self.assertGreaterEqual(time.monotonic() - started, 1.4)
+
+    def test_a_connect_timeout_under_the_cap_is_a_stall_only_before_headers_and_deadline(self):
+        """The connect and handshake timeout is the cap's rest; when it runs
+        out before the stall timer thread fires, the attempt is still a
+        stall, never after the headers or the deadline."""
+        now = [50.0]
+        with unittest.mock.patch.object(adapters.time, "monotonic", lambda: now[0]):
+            deadline = adapters._Deadline(10, 5)
+            self.addCleanup(deadline.cancel)
+            deadline.start()
+            now[0] += 2
+            self.assertEqual(deadline.connect_seconds(20), 3)
+            self.assertEqual(deadline.connect_seconds(1.5), 1.5)
+            now[0] += 10
+            self.assertEqual(deadline.connect_seconds(20), 0.001)
+        deadline.connect_timed_out()
+        self.assertTrue(deadline.stalled.is_set())
+        for spoil in ("headers", "fire"):
+            deadline = adapters._Deadline(10, 5)
+            self.addCleanup(deadline.cancel)
+            getattr(deadline, spoil)()
+            deadline.connect_timed_out()
+            self.assertFalse(deadline.stalled.is_set(), spoil)
+        uncapped = adapters._Deadline(10)
+        self.assertEqual(uncapped.connect_seconds(20), 20)
+        uncapped.connect_timed_out()
+        self.assertFalse(uncapped.stalled.is_set())
+
     def test_a_socket_connected_after_the_cap_fired_is_closed(self):
         """Audit N3: a connection that completes after the cap fired is shut
         down as soon as it is tracked."""
@@ -2914,6 +3014,10 @@ class StallCapGatewayTests(StallCase):
                     status, answer = response.status, json.loads(response.read())
             except urllib.error.HTTPError as error:
                 status, answer = error.code, json.loads(error.read())
+            # The handler releases the model slot only after its response;
+            # wait for it so a following post is never refused as busy.
+            self.assertTrue(self.server_under_test.model_slot.acquire(timeout=10), "model slot never released")
+            self.server_under_test.model_slot.release()
         events = [json.loads(line) for line in out.getvalue().splitlines() if '"model-call"' in line]
         return status, answer, events
 

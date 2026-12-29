@@ -890,13 +890,16 @@ one attempt may wait for the upstream's **response headers**:
 
 - **Only the review gateway.** The chart renders
   `AI_SDLC_MODEL_STALL_CAP=derived` on the verifier's gateway only. It is a
-  fixed constant, not a values setting. Any other value stops the gateway at
-  startup with `model stall cap invalid`. Without it (the generation
-  gateway, or an older chart) nothing changes. The generation gateway had no
+  fixed constant, not a values setting. Unset or empty turns the cap off and
+  the gateway starts as before (the generation gateway, or an older chart).
+  Any other value, whitespace included, stops the gateway at startup with
+  `model stall cap invalid`. The generation gateway had no
   stalls in the same run, and its 300 s budget already absorbs one.
 - **Only the time to the headers of a streamed request.** The `openai`
   adapter asks for `stream: true`, so an upstream that streams sends its
-  headers before the answer. Once the headers arrive, the cap is disarmed,
+  headers before the answer. The cap covers connecting, the TLS handshake
+  and the wait for the headers. Once the headers arrive (an error status
+  included, so a size refusal's body is never cut), the cap is disarmed,
   so a slow or long answer that is streaming is never cut. The cap applies
   only after at least three answers from this upstream, all of them SSE
   streams. One buffered answer (a server that ignored `stream`, or a
@@ -935,11 +938,17 @@ one attempt may wait for the upstream's **response headers**:
   never run tools, so posting the same body again is the same as the
   existing retry after a dropped connection.
 
-An abandoned attempt counts in `"retried"`. When it was the first failed
-attempt, `"retriedReason"` is `stall`. The event also carries `"stalled": 1`
+An abandoned attempt whose retry was admitted counts in `"retried"`, and
+when it was the first such failure, `"retriedReason"` is `stall`. A stall
+whose retry was refused (for example because the retry window was already
+spent) is not a retry: `"retried"` and `"retriedReason"` then describe only
+the earlier retries, if any. The event also carries `"stalled": 1`
 and the cap that applied (`"stallCapSeconds"`) on every outcome: `ok`,
 `failed` and `abandoned`, also when the stalled attempt is the call's
-last failure (its retry was refused, for example because the caller left).
+last failure (its retry was refused). One narrow exception: a caller that
+leaves in the instant between the stall and the admission of its retry wait
+is logged `abandoned` without the stall fields, because the stall is not
+yet held for a retry (`Attempts.snapshot`).
 The startup benchmark event carries
 `"stallCap": "derived"` on a gateway with the cap.
 

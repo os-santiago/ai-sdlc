@@ -1286,7 +1286,7 @@ class _Deadline:
         self.lock = threading.Lock()
         self.timer = threading.Timer(seconds, self.fire)
         self.timer.daemon = True
-        self.stall_timer = None
+        self.stall_timer, self.stall, self.started = None, stall, None
         if stall is not None:
             self.stall_timer = threading.Timer(stall, self.fire_stall)
             self.stall_timer.daemon = True
@@ -1298,6 +1298,7 @@ class _Deadline:
                 self._close(sock)
 
     def start(self):
+        self.started = time.monotonic()
         self.timer.start()
         if self.stall_timer is not None:
             self.stall_timer.start()
@@ -1316,6 +1317,23 @@ class _Deadline:
             self.stalled.set()
             for sock in self.sockets:
                 self._close(sock)
+
+    def connect_seconds(self, timeout):
+        """The socket timeout for connecting and the TLS handshake: ``timeout``,
+        cut to what is left of the stall cap. A socket is tracked only once
+        it is connected, so the cap bounds those phases through this timeout
+        (CodeRabbit on #1859)."""
+        if self.stall is None or self.started is None:
+            return timeout
+        left = max(0.001, self.started + self.stall - time.monotonic())
+        return left if type(timeout) not in (int, float) else min(timeout, left)
+
+    def connect_timed_out(self):
+        """A connect or handshake ran out of its timeout: a stall when the
+        cap applied and neither the headers nor the deadline came first."""
+        with self.lock:
+            if self.stall is not None and not self.answered and not self.expired.is_set():
+                self.stalled.set()
 
     def headers(self):
         """The response headers arrived: disarms the stall cap. False when
@@ -1351,7 +1369,18 @@ class _Deadline:
 def _tracked(base, deadline):
     class Connection(base):
         def connect(self):
-            super().connect()
+            # The stall cap also bounds connecting and the TLS handshake;
+            # the connected socket then gets the call's own timeout back.
+            timeout = self.timeout
+            self.timeout = deadline.connect_seconds(timeout)
+            try:
+                super().connect()
+            except (TimeoutError, socket.timeout):
+                deadline.connect_timed_out()
+                raise
+            finally:
+                self.timeout = timeout
+            self.sock.settimeout(timeout if type(timeout) in (int, float) else socket.getdefaulttimeout())
             deadline.track(self.sock)
     return Connection
 
@@ -1504,7 +1533,14 @@ def _exchange(url, payload, headers, seconds, read, context=None, seen=None, sta
     deadline.start()
     try:
         with opener.open(call, timeout=seconds) as response:
-            if not deadline.headers():
+            answered = deadline.headers()
+            # A status outside COMPLETION_STATUSES is refused as itself, also
+            # when the cap fired as it arrived (CodeRabbit on #1859).
+            if type(response.status) is not int or response.status not in COMPLETION_STATUSES:
+                refused = RuntimeError("upstream status")
+                refused.upstream_status = response.status if type(response.status) is int else 0
+                raise refused
+            if not answered:
                 # The cap fired as the headers arrived. A 202 may be an
                 # asynchronous job: never posted again (#1830), so it is
                 # refused like an accepted 202 without events.
@@ -1513,10 +1549,6 @@ def _exchange(url, payload, headers, seconds, read, context=None, seen=None, sta
                         seen.upstream_status = response.status
                     raise RuntimeError("upstream status: incomplete 202 answer")
                 raise _stall_error(stall)
-            if type(response.status) is not int or response.status not in COMPLETION_STATUSES:
-                refused = RuntimeError("upstream status")
-                refused.upstream_status = response.status if type(response.status) is int else 0
-                raise refused
             if seen is not None:
                 seen.upstream_status = response.status
             result = read(response, deadline)
@@ -1528,6 +1560,9 @@ def _exchange(url, payload, headers, seconds, read, context=None, seen=None, sta
     except urllib.error.HTTPError as failure:
         # Same message (and log class) as any other backend failure; the
         # status (and Retry-After) lets the gateway retry only a transient one.
+        # Its headers arrived: the stall cap never cuts the body read below
+        # (a size refusal), only the deadline does (CodeRabbit on #1859).
+        deadline.headers()
         if deadline.expired.is_set():
             raise RuntimeError("completion deadline exceeded") from None
         if type(failure.code) is int and size_refusal(failure, len(raw)):
