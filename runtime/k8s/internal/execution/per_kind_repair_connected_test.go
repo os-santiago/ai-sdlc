@@ -485,16 +485,14 @@ func TestConnectedPerKindUnderivedSecondRepairExpiresWithTheFirstChild(t *testin
 	if e := f.Admin.Pool.QueryRow(`SELECT expires_at FROM execution_requests WHERE id=$1`, f.Command.ID()).Scan(&originalExpiry); e != nil {
 		t.Fatal(e)
 	}
-	expire(f.Command.ID(), `clock_timestamp()`)
-	time.Sleep(20 * time.Millisecond)
+	expire(f.Command.ID(), `clock_timestamp()-interval '1 second'`)
 	if review, _, _, e := f.Verifier.NextRejectedStop(ctx, f.Policy.Repository); e != nil || review != "" {
 		t.Fatal("the original's expiry stopped a second repair whose parent is live", review, e)
 	}
 	if _, e := f.Admin.Pool.Exec(`UPDATE execution_requests SET expires_at=$2 WHERE id=$1`, f.Command.ID(), originalExpiry); e != nil {
 		t.Fatal(e)
 	}
-	expire(firstChild, `clock_timestamp()`)
-	time.Sleep(20 * time.Millisecond)
+	expire(firstChild, `clock_timestamp()-interval '1 second'`)
 	if review, reason, unstarted, e := f.Verifier.NextRejectedStop(ctx, f.Policy.Repository); e != nil || review == "" || reason != "expired" || unstarted != "" {
 		t.Fatal("the first child's expiry did not stop the second repair", review, reason, unstarted, e)
 	}
