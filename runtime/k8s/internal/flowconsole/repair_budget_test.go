@@ -117,14 +117,17 @@ func TestSpentRepairBudgetIsNamed(t *testing.T) {
 		t.Fatalf("findings %+v", f.ReviewFindings)
 	}
 	// Findings come from the decision's own work item: a replaced work item
-	// of the issue whose late verdict at the same attempt falls between the
-	// verdict and the decision is not read.
+	// of the issue whose late verdict at the same attempt (its pod done at
+	// 23m30s) falls between the verdict and the decision is not read.
 	other := j
 	otherLink := store.FlowLink{WorkItem: "8f9a2c1e-3b4d-4e5f-8a6b-7c8d9e0f1a91", Attempt: 3, Repository: "example/app"}
 	late := store.FlowVerdict{ID: "review-other", FlowLink: otherLink, State: "failed", Reason: "request-changes", Cleanup: "complete",
 		CreatedAt: base.Add(23 * time.Minute), ExpiresAt: base.Add(53 * time.Minute), Candidate: "execution-other",
 		Findings: []reviewresult.Finding{{Criterion: 0, Category: "regression", Severity: "blocking"}}}
 	other.Reviews = append(append([]store.FlowVerdict(nil), j.Reviews...), late)
+	lateDone := base.Add(23*time.Minute + 30*time.Second)
+	other.ReviewEffects = append(append([]store.FlowEffect(nil), j.ReviewEffects...),
+		store.FlowEffect{Parent: late.ID, Kind: "pod", CreatedAt: base.Add(22*time.Minute + 30*time.Second), CompletedAt: &lateDone})
 	other.WorkItems = []store.FlowWorkItem{
 		{UUID: otherLink.WorkItem, Repository: "example/app", Issues: []int{7}, Status: "failed", CreatedAt: base.Add(-time.Hour), UpdatedAt: base.Add(-time.Hour)},
 		{UUID: j.Executions[0].WorkItem, Repository: "example/app", Issues: []int{7}, Status: "running", CreatedAt: base, UpdatedAt: base},
