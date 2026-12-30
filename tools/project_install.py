@@ -66,6 +66,23 @@ def load(path, repository):
 REPOSITORY = re.compile(r'[a-z0-9][a-z0-9._-]{0,99}/[a-z0-9][a-z0-9._-]{0,99}')
 
 
+# Verification repair reads the failing test names from the JUnit report;
+# without verification.result.junitPath it stops at once (#1867).
+REPAIR_DISABLED = ('verification repair is disabled: verification.result.junitPath is not set, so a candidate whose '
+                   'test fails ends the flow as no-test-report instead of being repaired. Have the test command write '
+                   'one JUnit report (for pytest, --junitxml=ai-sdlc-junit.xml) and set verification.result.junitPath '
+                   'to it')
+
+
+def repair_disabled(manifest):
+    """REPAIR_DISABLED when the manifest's verification names no JUnit report,
+    else None."""
+    verification = (manifest or {}).get('verification')
+    result = verification.get('result') if isinstance(verification, dict) else None
+    path = result.get('junitPath') if isinstance(result, dict) else None
+    return None if isinstance(path, str) and path else REPAIR_DISABLED
+
+
 def reviewed(repository, manifest):
     """A repository may be published to when it is a reference or installed."""
     return repository in REFERENCES or (manifest is not None and manifest.get('repository') == repository)
