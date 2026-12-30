@@ -18,8 +18,9 @@ the repository (a local checkout, or a temporary shallow clone without
 
 It detects the build tool (Maven, Gradle, npm/pnpm/yarn, Python, Go), the
 modules with tests (`--module` to choose), an offline test command with a
-merged JUnit report where the build writes one (Maven and Gradle reports, and
-Vitest's built-in junit reporter for an npm `test` script that is Vitest),
+merged JUnit report where the build writes one (Maven and Gradle reports,
+Vitest's built-in junit reporter for an npm `test` script that is Vitest, and
+pytest's `--junitxml=ai-sdlc-junit.xml` for a repository that uses pytest),
 conservative test and harness globs, PostgreSQL sidecars for Quarkus
 datasources and for Spring datasources set in the default profile (throwaway
 credentials), and the CI job to require (`--check` to choose). The required
@@ -46,7 +47,11 @@ and warn when the checkout's branch is not `main`. Maven tests that need
 Docker, which the verifier lacks, are excluded by name, skipped with
 `-DskipITs` or replaced by a failing placeholder, each with a `WARNING`; a
 static test count near or over the 8192-case report bound is noted too (for
-Python, a count of `def test` functions is always noted). The
+a pytest proposal, a static count of `def test` functions is noted whenever it
+finds any, with its limits: parametrized tests report more cases, and large or
+deeply nested files are not fully counted). A proposal without a JUnit report
+says so by name: verification repair is disabled and a candidate whose test
+fails ends the flow as `no-test-report`. The
 [bring your own repository](../bring-your-own-repository.md) guide walks
 through the review and making verification match CI. The proposal
 keeps every default (no network, required exit code, strict checks, resolved
@@ -64,7 +69,7 @@ Start from [`examples/ai-sdlc-sample.project.json`](../../examples/ai-sdlc-sampl
 |---|---|
 | `verification.image` | The toolchain image pinned by digest. Tests run offline, so dependencies must be vendored, in the image, or in a sealed dependency cache (`verification.dependencies`). Browsers for UI tests must be in the image; see [browser UI tests](#optional-browser-ui-tests-playwright) |
 | `verification.command` | The test command as an argument list, run from the repository root. Tests it effectively excludes (a Maven `-Dtest=!PATTERN` entry in a run that does not reach Failsafe, pytest `--ignore=` or `--ignore-glob=`, also inside a `sh -c` script; `PYTEST_ADDOPTS`, `MAVEN_ARGS` or `MAVEN_OPTS` in `verification.env` drop them) are stated to the generator and the independent review, which count only executed tests as acceptance coverage; see [only executed tests count as coverage](verification-repair.md#only-executed-tests-count-as-coverage) |
-| `verification.result` | `exitCode: true`, plus an optional JUnit `junitPath` for per-test evidence. Without a report the decision is *weak* and the reviewer must judge it |
+| `verification.result` | `exitCode: true`, plus an optional JUnit `junitPath` for per-test evidence. Without a report the decision is *weak* and the reviewer must judge it, and [verification repair](verification-repair.md) does not run at all: a candidate whose test fails ends the flow as `no-test-report`. `install.sh plan`/`local` and `install.sh doctor --project-manifest` (check `verification-repair`) name a manifest without `junitPath`. For pytest, add `--junitxml=ai-sdlc-junit.xml` to the command and set `"junitPath": "ai-sdlc-junit.xml"` (see [`examples/context-peer.project.json`](../../examples/context-peer.project.json)) |
 | `verification.testGlobs` | The files that count as tests |
 | `verification.harnessGlobs` | Files a candidate may not change (build, dependency and test configuration, and the configuration of any `verification.analysis` tool, such as `.golangci.yml`, so a candidate cannot switch off its own analysis) |
 | `verification.env` | Optional reviewed toolchain variables, for example `GOTOOLCHAIN=local` |
@@ -738,7 +743,15 @@ expected value, most of them on one issue
 ([evidence](../evidence/2026-11-26-claude-cli-agent-experiment.md)). A generation toolchain (#831) or a verification repair (#837)
 would catch these mechanically.
 
-The Python example runs the suite as `python3 -I -B -m unittest discover -s . -t .`.
+The Python example runs the suite as `python3 -I -B -m unittest discover -s . -t .`,
+which writes no JUnit report, so verification repair does not run for it.
+`init-manifest` proposes this command only for a repository that does not use
+pytest; for one that does (pytest in `pyproject.toml`, `setup.cfg`,
+`requirements.txt` or `tox.ini`, or a root `conftest.py` or `pytest.ini`) it
+proposes `python3 -I -B -m pytest -p no:cacheprovider --junitxml=ai-sdlc-junit.xml`
+with `junitPath`, and a `WARNING` to replace the image with one that has pytest.
+With `-I` the repository root is not on `sys.path`; a root `conftest.py` or
+pytest's `pythonpath` setting puts it back.
 Isolated mode (`-I`) keeps the candidate's working tree off `sys.path` until
 discovery starts, so a candidate's `unittest.py` or `sitecustomize.py` cannot
 replace the test runner, and it ignores `PYTHON*` variables; `-B` keeps the

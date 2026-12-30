@@ -252,6 +252,31 @@ func TestPythonSampleManifestParses(t *testing.T) {
 	}
 }
 
+// The context-peer battery manifest (#1867) is kept as code so the battery
+// can be reproduced: it must parse, write and name its pytest JUnit report
+// (verification repair stops as no-test-report without one), and classify
+// the battery's test, harness and analysis inputs.
+func TestContextPeerBatteryManifestParses(t *testing.T) {
+	raw, err := os.ReadFile("../../../../examples/context-peer.project.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := ParseManifest(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := m.Verification
+	script := v.Command[len(v.Command)-1]
+	if v.Result.JUnitPath != "ai-sdlc-junit.xml" || !strings.Contains(script, "-m pytest ") ||
+		!strings.HasSuffix(script, " --junitxml=ai-sdlc-junit.xml") || v.Analysis == nil ||
+		len(v.Analysis.Commands) != 2 || v.Format == nil || m.Merge.RulesetID != 1 ||
+		!v.MatchesTest("tests/test_gateway_timeout.py") || v.MatchesTest("src/context_peer/gateway.py") ||
+		!v.MatchesHarness("tests/conftest.py") || !m.Publication.Allows("src/context_peer/gateway.py") ||
+		m.Publication.Allows("pyproject.toml") {
+		t.Fatalf("unexpected context-peer battery manifest: %+v", m)
+	}
+}
+
 func TestGenerationToolchainRoundTripsAndChangesTheDigest(t *testing.T) {
 	m := withToolchain()
 	m.Generation.Toolchain.Path = []string{"bin", "pkg/tool/linux_amd64"}

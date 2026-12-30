@@ -1462,6 +1462,12 @@ def _main(argv, stack):
         raise ValueError('--verification-repair requires plan or local without --configure-prepared')
     if getattr(args, 'verification_repair', None) and not (args.review_repair and args.profile == 'verification'):
         raise ValueError('Verification repair requires --review-repair and the verification profile')
+    if args.command in ('plan', 'local') and project_manifest is not None:
+        # Named here, not only as the terminal no-test-report stop after a
+        # full generation (#1867).
+        repair_warning = project_install.repair_disabled(project_manifest)
+        if repair_warning:
+            print('Warning: ' + repair_warning + '.', file=sys.stderr)
     if getattr(args, 'verification_dependency_maintenance', None) is not None and (args.command not in ('plan', 'local') or args.configure_prepared):
         # The prepared transition renders from its durable intent, which does
         # not record the option; refuse rather than silently omit it.
