@@ -362,8 +362,8 @@ func TestConnectedPerKindRepairConcurrentDerivationsSpendOnce(t *testing.T) {
 // layer, not only at derivation: an attempt-3 allowance forged one first
 // repair's use too large (as if that use were still free) is refused when
 // the worker reads it for activation, and, forged after a legal
-// activation, when the worker reserves a model call against it (the
-// ledger).
+// activation (allowance and allocation alike), when the worker reserves a
+// model call against it (the ledger).
 func TestConnectedPerKindSecondAllowanceExcludesTheFirstRepairAtEveryLayer(t *testing.T) {
 	f, _ := execution.NewVerificationRepairFixtureForTest(t, execution.VerificationRepairOptionsForTest{PerKind: true})
 	ctx := context.Background()
@@ -442,12 +442,21 @@ func TestConnectedPerKindSecondAllowanceExcludesTheFirstRepairAtEveryLayer(t *te
 	}); e != nil {
 		t.Fatal(e)
 	}
-	oversize(allowance + firstUse)
+	// The allocation must equal its allowance (lockModel), so both are
+	// forged: only the ledger's other-allowance bound is left to refuse.
+	ledgerOversize := func(calls int) {
+		t.Helper()
+		oversize(calls)
+		if _, e := f.Admin.Pool.Exec(`UPDATE model_allocations SET max_calls=$2 WHERE id=$1`, scope.AllocationID, calls); e != nil {
+			t.Fatal(e)
+		}
+	}
+	ledgerOversize(allowance + firstUse)
 	request := []byte(`{"model":"fixture","messages":[{"role":"user","content":"second repair"}]}`)
 	if reserved, e := f.Worker.ReserveModelCall(ctx, scope.AllocationID, pod, 1, request); e == nil && reserved.Reason == "reserved" {
 		t.Fatal("the ledger reserved a call against an allowance that spends the first repair's use again")
 	}
-	oversize(allowance)
+	ledgerOversize(allowance)
 	if reserved, e := f.Worker.ReserveModelCall(ctx, scope.AllocationID, pod, 1, request); e != nil || reserved.Reason != "reserved" {
 		t.Fatal("legal second allowance's call refused", reserved.Reason, e)
 	}
