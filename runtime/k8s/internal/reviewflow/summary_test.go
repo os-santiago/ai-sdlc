@@ -12,6 +12,22 @@ import (
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/verificationflow"
 )
 
+// A decision that counted collection failures on the base says the
+// evidence is file-level (issue #1870), and one without them reads as before.
+func TestReviewerSeesCollectionFailureEvidence(t *testing.T) {
+	d, _ := json.Marshal(repositorytests.Decision{Passed: true, Summary: repositorytests.Summary{CrossExitCode: 2, CandidateRuns: 2, TestReport: true, FailToPass: 2,
+		CollectionFailToPass: 2, CollectionErrorFiles: []string{"tests/test_autoupdate.py"}, ChangedTestFiles: []string{"tests/test_autoupdate.py"}}})
+	text := verificationSummary(verificationflow.BehaviorProof{Version: verificationflow.BehaviorProofV2, Decision: d})
+	if !strings.Contains(text, `2 of the failing-to-passing tests count only because their test modules ["tests/test_autoupdate.py"] could not be imported (collected) on the base code`) ||
+		!strings.Contains(text, "file-level evidence") || strings.Contains(text, "compile") {
+		t.Fatal(text)
+	}
+	plain, _ := json.Marshal(repositorytests.Decision{Passed: true, Summary: repositorytests.Summary{TestReport: true, FailToPass: 1, ChangedTestFiles: []string{}}})
+	if text := verificationSummary(verificationflow.BehaviorProof{Version: verificationflow.BehaviorProofV2, Decision: plain}); strings.Contains(text, "imported") || strings.Contains(text, "file-level") {
+		t.Fatal(text)
+	}
+}
+
 func TestReviewerSeesTheRepositoryTestSummary(t *testing.T) {
 	d, _ := json.Marshal(repositorytests.Decision{Passed: true, Summary: repositorytests.Summary{CrossExitCode: 1, CandidateRuns: 2, Weak: true, FailToPass: 1, ChangedTestFiles: []string{"textutil/textutil_test.go"}}})
 	text := verificationSummary(verificationflow.BehaviorProof{Version: verificationflow.BehaviorProofV2, Decision: d})

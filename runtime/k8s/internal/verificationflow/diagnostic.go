@@ -295,6 +295,10 @@ type RunDiagnostic struct {
 	ExitCode   int
 	Text       string   // the output excerpt
 	Failed     []string // the cross run's failed test digests, sorted
+	// CollectionErrors is how many of Failed are pytest collection errors
+	// (repositorytests.Run.CollectionErrorModules, issue #1870): a test module
+	// that did not import on the base code. A count, never a name.
+	CollectionErrors int
 }
 
 // stopMarker is the phrase stop lines carry, in any case and spacing.
@@ -406,7 +410,8 @@ func runDiagnostics(v project.Verification, results map[string][]repositorytests
 			// (issue #1321).
 			for i, run := range results[name] {
 				if failed := failedTests(run.Tests); len(failed) > 0 && len(out) < maxRunDiagnostics {
-					out = append(out, RunDiagnostic{Run: name, Repetition: i + 1, ExitCode: run.ExitCode, Failed: failed})
+					out = append(out, RunDiagnostic{Run: name, Repetition: i + 1, ExitCode: run.ExitCode, Failed: failed,
+						CollectionErrors: len(run.CollectionErrorModules)})
 				}
 			}
 			continue
@@ -441,6 +446,7 @@ func failedTests(tests map[string]string) []string {
 //	run=baseline repetition=1 exitCode=1 output="[ERROR] ...\n..."
 //	run=cross repetition=1 exitCode=1 failed="<digest> <digest>"
 //	run=cross repetition=1 exitCode=1 failed="<16 digests> (+N more)"
+//	run=cross repetition=1 exitCode=2 failed="<digest>" collectionErrors=1
 //
 // The excerpt and the digest list are Go-quoted, so each stays on one line
 // and cannot forge another log record. Any other error
@@ -461,8 +467,14 @@ func OperatorDiagnostics(err error) []string {
 				suffix = " (+" + strconv.Itoa(len(listed)-maxListedFailures) + " more)"
 				listed = listed[:maxListedFailures]
 			}
-			lines = append(lines, "run="+d.Run+" repetition="+strconv.Itoa(d.Repetition)+" exitCode="+strconv.Itoa(d.ExitCode)+
-				" failed="+strconv.Quote(strings.Join(listed, " ")+suffix))
+			line := "run=" + d.Run + " repetition=" + strconv.Itoa(d.Repetition) + " exitCode=" + strconv.Itoa(d.ExitCode) +
+				" failed=" + strconv.Quote(strings.Join(listed, " ")+suffix)
+			if d.CollectionErrors > 0 {
+				// Issue #1870: which failures are test modules that did
+				// not import on the base code, by count.
+				line += " collectionErrors=" + strconv.Itoa(d.CollectionErrors)
+			}
+			lines = append(lines, line)
 			continue
 		}
 		lines = append(lines, "run="+d.Run+" repetition="+strconv.Itoa(d.Repetition)+" exitCode="+strconv.Itoa(d.ExitCode)+

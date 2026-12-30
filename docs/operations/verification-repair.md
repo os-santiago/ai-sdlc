@@ -145,8 +145,7 @@ capacity.
 `no-test-change` (the candidate changed no test file) and `no-failing-test`
 (no candidate test was shown to fail on the base code, which also covers
 timeouts, skipped tests and new tests missing from the cross report) mean
-the same thing:
-the change may be right, but its tests do not demonstrate it. A generation
+the same thing: the change may be right, but its tests do not demonstrate it. A generation
 that ran out of steps before writing its tests ends this way. The fix is
 clear and needs nothing from the candidate, so with verification repair
 enabled these refusals are repairable too, through exactly the same route:
@@ -179,6 +178,25 @@ enabled these refusals are repairable too, through exactly the same route:
   the [acceptance-criteria coverage](#acceptance-criteria-coverage) note
   after the first rule. No candidate-derived text, no fence and no context
   pack focus are added.
+
+  The `no-failing-test` text also names the cause of issue #1870, worded
+  for every language: when a test file cannot even be loaded on the base
+  code (for example, a Python test module that imports a name only the
+  change adds), only its new tests count, and only when every test file that
+  fails to load is one the change adds or modifies. A sentence marked for
+  pytest says that only module-level test functions count, not tests inside
+  a class or existing tests of that module, and referring to the new code
+  inside the test makes the test fail on the base code on its own. Like the rest
+  of the feedback, this text is fixed. It names the cause in every
+  `no-failing-test` repair, because the refusal carries no candidate-derived
+  detail to the child.
+
+**Tests that do not load on the base code.** Since `decide/v14`, new
+module functions of a Python test module that did not import on the base
+code count as failing there, under the
+[collection-failure rule](../architecture/generic-inner-loop.md#verification-with-the-repositorys-own-tests-repository-testsv1).
+Before, they were missing from the cross report and the candidate was
+refused `no-failing-test` (issue #1870).
 
 **Trade-off.** A refusal that only means "missing tests" now costs one more
 model round, from the same work item budget (the repair reserve and the
