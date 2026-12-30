@@ -131,6 +131,37 @@ type Assignment struct {
 	// never issue or model text; omitted (no manifest, or a command that
 	// excludes no tests) keeps the original assignment bytes and prompt.
 	TestExclusions []string `json:"testExclusions,omitempty"`
+	// Analysis is the reviewed manifest's static analysis commands
+	// (verification.analysis), which verification runs on the candidate
+	// and whose new failure refuses it as "candidate-analysis" (issue
+	// #1872). The generation prompt lists them, and a candidate-analysis
+	// repair names the failed one. Installation-controlled, never issue or
+	// model text; omitted (no manifest or no analysis) keeps the original
+	// assignment bytes and prompt.
+	Analysis *Analysis `json:"analysis,omitempty"`
+}
+
+// Analysis is installation-controlled assignment context, never issue or
+// model text: verification.analysis.commands and verification.workingDir
+// from the repository's reviewed project manifest. It only informs the
+// prompt.
+type Analysis struct {
+	Commands   [][]string `json:"commands"`
+	WorkingDir string     `json:"workingDir,omitempty"`
+}
+
+// valid applies the manifest's own command rules to every command, within
+// the manifest's command count.
+func (a Analysis) valid() bool {
+	if len(a.Commands) < 1 || len(a.Commands) > project.MaxAnalysisCommands {
+		return false
+	}
+	for _, command := range a.Commands {
+		if !project.ValidCommand(command, a.WorkingDir) {
+			return false
+		}
+	}
+	return true
 }
 
 // testExclusions are the assignment's TestExclusions with their patterns, or
@@ -203,8 +234,8 @@ type Profile struct {
 	// docs/operations/review-model-guard.md). Reviewer profiles only; omitted
 	// keeps the original fail-closed policy and identical profile digests.
 	VerdictReask bool `json:"verdictReask,omitempty"`
-	// VerificationRepair lets a "candidate-failed", missing-tests
-	// ("no-test-change", "no-failing-test") or publication scope
+	// VerificationRepair lets a "candidate-failed", "candidate-analysis",
+	// missing-tests ("no-test-change", "no-failing-test") or publication scope
 	// ("out-of-publication-scope", "delta-too-large") verification refusal of a
 	// generation derive its one repair (docs/operations/verification-repair.md).
 	// Generation profiles only, present only as true and only with
@@ -465,6 +496,9 @@ func ParseAssignment(raw []byte, expected string, now time.Time) (Assignment, er
 	if fields["testExclusions"] != nil {
 		keys = append(keys, "testExclusions")
 	}
+	if fields["analysis"] != nil {
+		keys = append(keys, "analysis")
+	}
 	room := reviewItemsBytes(fields["externalReviewItems"]) + memberRoom(fields["contextPack"], "contextPack", MaxContextPackBytes)
 	if strictBound(raw, expected, MaxWireAssignmentBytes, keys, &a) != nil || len(raw) > MaxAssignmentBytes+room || a.Version != AssignmentVersion || !uuidPattern.MatchString(a.WorkItemID) || a.Attempt < 1 || a.Attempt > 16 || len(a.Repository) > 256 || !repoPattern.MatchString(a.Repository) || !workspacebundle.ValidSourceSHA(a.SourceSHA) || !workspacebundle.ValidDigest(a.TreeSHA256) || !workspacebundle.ValidDigest(a.ProfileSHA256) || !workspacebundle.ValidDigest(a.AuthorityRevision) {
 		return Assignment{}, ErrInvalid
@@ -502,6 +536,9 @@ func ParseAssignment(raw []byte, expected string, now time.Time) (Assignment, er
 		return Assignment{}, ErrInvalid
 	}
 	if fields["testExclusions"] != nil && testExclusions(a.TestExclusions) == nil {
+		return Assignment{}, ErrInvalid
+	}
+	if fields["analysis"] != nil && (a.Analysis == nil || !a.Analysis.valid()) {
 		return Assignment{}, ErrInvalid
 	}
 	for _, part := range strings.Split(a.Repository, "/") {

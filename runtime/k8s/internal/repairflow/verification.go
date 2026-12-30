@@ -225,20 +225,20 @@ func verificationStopHandoff(ctx context.Context, db *store.DB, load Loader, in 
 // rewriting). The result is the refusal's reason and the canonical summary
 // the child reads: for a missing-tests refusal, exactly the empty summary
 // (ParseFailureRecord refuses any other), so its child gets only the fixed
-// feedback its reason selects.
+// feedback its reason selects; for a candidate-analysis refusal, its
+// analysis summary (repair.SummaryShape, issue #1872).
 func verificationSummary(ctx context.Context, tx *sql.Tx, id, payloadDigest, failureDigest string, v project.Verification) (string, []byte, error) {
 	record, digest, e := store.ReadVerificationFailureTx(ctx, tx, id, payloadDigest)
 	if e != nil || digest != failureDigest {
 		return "", nil, repair.ErrRepair
 	}
 	parsed, e := verificationflow.ParseFailureRecord(record, id, payloadDigest)
-	if e != nil || (parsed.Reason != store.VerificationFailureReason && !repair.FixedFeedbackRefusal(parsed.Reason)) {
+	if e != nil || (!repair.SummaryRefusal(parsed.Reason) && !repair.FixedFeedbackRefusal(parsed.Reason)) {
 		return "", nil, repair.ErrRepair
 	}
 	summary := repositorytests.FilterFailureSummary(parsed.Summary, repositorytests.SecretLiterals(v.Env))
 	raw, e := json.Marshal(summary)
-	if e != nil || !failuresummary.Valid(summary) || len(raw) > store.MaxVerificationRepairSummaryBytes ||
-		(repair.FixedFeedbackRefusal(parsed.Reason) && !failuresummary.IsEmpty(summary)) {
+	if e != nil || !failuresummary.Valid(summary) || len(raw) > store.MaxVerificationRepairSummaryBytes || !repair.SummaryShape(parsed.Reason, summary) {
 		return "", nil, repair.ErrRepair
 	}
 	return parsed.Reason, raw, nil

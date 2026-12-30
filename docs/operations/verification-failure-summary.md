@@ -94,7 +94,11 @@ key is omitted when empty, so rows stored before messages decode strictly,
 validate and re-encode byte for byte (the canonical check in
 `ReadVerificationRepairPreparation`).
 
-Only a `candidate-failed` refusal records a summary. Decide reaches that
+A `candidate-analysis` refusal records an **analysis summary**, only with
+[verification repair](verification-repair.md#analysis-refusals) enabled
+(issue #1872): record version `v4`, see [below](#analysis-summary).
+
+Only a `candidate-failed` refusal records a test summary. Decide reaches that
 reason only when every candidate repetition agreed on the exit code and the
 test statuses (otherwise it is `uncertain`); the summary itself is taken from
 the first candidate repetition. Other refusal reasons (`regression`,
@@ -103,6 +107,63 @@ the first candidate repetition. Other refusal reasons (`regression`,
 a `no-test-change` or `no-failing-test` refusal records a record with the
 canonical empty summary, so its repair can be derived; it holds nothing read
 from the runs.
+
+## Analysis summary
+
+A `candidate-analysis` refusal (an analysis command passed on the baseline
+and failed on the candidate) records a `v4` record whose summary has the
+canonical empty fields and `analysisFailures` only:
+
+```json
+{"failingTests":[],"compilerErrors":[],"missingDependencies":false,"truncated":true,
+ "analysisFailures":[{"command":0,"exitCode":1,"findings":[{"path":"src/words.py","line":1,"column":8,"code":"F401"}]}]}
+```
+
+- **`command` and `exitCode`**: each analysis command Decide counted as a new
+  failure, by its index in `verification.analysis.commands` and its exit
+  code on the candidate, taken from the result lines Decide read (never from
+  command output).
+- **`findings`**: at most 8 together. With `summarize`, the candidate runner
+  keeps a failing command's output in the same bounded line reader (1 KiB a
+  line) and, for a **known tool** identified from the reviewed argv only,
+  reads its own location lines: `ruff check` (`path:line:col: CODE`, and the
+  0.12+ form `CODE ...` then ` --> path:line:col`; code
+  `^[A-Z]{1,5}[0-9]{1,4}$`), `ruff format --check` (`Would reformat: path`,
+  or the full form's fixed header `unformatted: File would be reformatted`
+  directly followed by ` --> path:line:col`; a whole-file finding with
+  line 0 and no code), `go vet`
+  (`path.go:line[:col]:`, no code) and `golangci-lint run`
+  (`path:line[:col]: ... (linter)`, code `^[a-z][a-z0-9]{1,31}$`). Only the
+  path, positions and code are kept, never the message. A path must be
+  inside the analysed workspace and a clean relative path; the verifier then
+  keeps it only when **the candidate changed it** (a change that is not a
+  deletion) and it holds no secret.
+- **`truncated`**: a location was dropped: a cut or malformed line, a
+  ruff header not directly followed by its arrow line (or an arrow without
+  its header), a code
+  outside the tool's pattern, a path outside the workspace, not changed by
+  the candidate or credential-shaped, or the cap.
+- A command whose tool is unknown, or whose output could not be read, has
+  `findings: []`: its repair names only the command.
+
+The result line carries the runner's part as `analysisFindings` (omitted
+otherwise; `ParseRun` requires each entry to be a failing command with the
+same exit code). The `ResultReserveBytes` of a result line is 20 KiB since
+then. A record whose reason is `candidate-analysis` must hold this shape and
+nothing else, and a `candidate-failed` record may not hold
+`analysisFailures` (`repair.SummaryShape`, checked by the verifier, the
+orchestrator, the store and the worker). An orchestrator that predates `v4`
+refuses the record and derives no repair; an older verifier refuses a result
+line with `analysisFindings` (the verification stops uncertain). Upgrade the
+mailbox, verifier, orchestrator and worker images together.
+
+**Trust.** Analysis output is written by a tool reading the candidate's
+code, so a candidate can shape it, even forge a whole location line (for
+example in a multi-line string the tool quotes). The worst it can add is a
+strictly-shaped location and code in a file it changed itself; no message
+text is kept, and a code-shaped word inside a message is never read. The
+summary is never evidence, never logged, and its repaired candidate passes
+full verification and review.
 
 ## Trust boundary
 
@@ -296,10 +357,10 @@ Still open from #837:
 1. **Test failure text.** Compiler messages are kept (#969); test failure
    messages and assertion lines are not (#837 option (b)). Adding the first
    assertion line (option (a)) would need its own trust review.
-2. **Other refusal reasons.** Only `candidate-failed` records a summary;
-   `no-test-change` and `no-failing-test` are repairable with fixed feedback
-   and an empty summary (#975); `regression` and `candidate-analysis` would
-   each need their own safe summary.
+2. **Other refusal reasons.** `candidate-failed` records a test summary
+   and `candidate-analysis` an analysis summary (#1872); `no-test-change`
+   and `no-failing-test` are repairable with fixed feedback and an empty
+   summary (#975); `regression` would need its own safe summary.
 3. **Composition fixture.** A kind/SCC composition run (like
    `tools/verify_review_repair_composition.py`) of refusal, repair,
    verification and review.

@@ -129,7 +129,8 @@ class in a file named otherwise never map, and are refused as before. The
 keys are digests, so class names never leave the runner. The result line
 bound is derived from the case bound (issue #1868): `MaxTests` (8192) times
 160 bytes (a test's 64-hex identity and status, and its class key) plus a
-16 KiB reserve for every other field, about 1.27 MiB. A tests pod's log of at
+20 KiB reserve for every other field (16 KiB before the analysis findings
+of issue #1872), about 1.27 MiB. A tests pod's log of at
 most three such lines (about 3.8 MiB) stays below the kubelet's default
 10 MiB log rotation size, so rotation cannot cut a result set. The identity
 and the encoding did not change: no digest was shortened, and a controller

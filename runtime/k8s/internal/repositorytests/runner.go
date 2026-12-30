@@ -211,22 +211,12 @@ func (r Runner) Run(ctx context.Context) (Run, error) {
 
 // Analyze executes each reviewed analysis command once, in order, each with
 // the analysis timeout, and returns their exit codes (124 for a timeout, 125
-// for a command that could not run). Their output is discarded, and a
-// failing command is a result, not an error.
+// for a command that could not run). Their output is discarded (unless the
+// runner is given Summarize: AnalyzeWithFindings), and a failing command is a
+// result, not an error.
 func (r Runner) Analyze(ctx context.Context) ([]int, error) {
-	a := r.Verification.Analysis
-	if a == nil || len(a.Commands) == 0 {
-		return nil, refuse(RunnerFailureSetup)
-	}
-	codes := make([]int, 0, len(a.Commands))
-	for _, command := range a.Commands {
-		code, _, _, err := r.execute(ctx, command, time.Duration(a.TimeoutSeconds)*time.Second, nil)
-		if err != nil {
-			return nil, err
-		}
-		codes = append(codes, code)
-	}
-	return codes, nil
+	codes, _, err := r.AnalyzeWithFindings(ctx)
+	return codes, err
 }
 
 // FormatNotFoundExitCode is Format's exit code for a formatter whose bare

@@ -164,6 +164,16 @@ not match the test sources.
   Exit codes cannot tell new findings from old ones. A repository whose
   analysis already fails should fix it, or scope the command to a passing
   subset, to get a signal.
+- **Repair and diagnostics (issue #1872).** The stop line of a
+  `candidate-analysis` refusal names each new failure's command index and
+  exit code (`refused-candidate-analysis analysis=commands[0]:exit=1`). With
+  verification repair enabled, the refusal is repairable once with an
+  analysis summary: the command index and exit code and, for ruff, go vet
+  and golangci-lint, the locations and rule codes the tool reported in files
+  the candidate changed, never a message
+  ([verification-repair](../operations/verification-repair.md#analysis-refusals)).
+  The generation prompt lists the analysis commands, so the generator knows
+  the candidate must pass them.
 - **Missing or extra evidence.** Analysis results that do not match the
   settings refuse with `incomplete-evidence`. This covers a missing code,
   codes on the cross run or a repetition, and codes without settings.

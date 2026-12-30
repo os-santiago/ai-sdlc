@@ -249,8 +249,9 @@ func prepare(ctx context.Context, db *store.DB, load PreparationLoader, claim st
 	}
 	// Reject unsupported issue shape before any network acquisition. The temporary
 	// tree placeholder is replaced by the verified source identity below.
-	initial, _ := json.Marshal(assignment)
-	if _, err = executor.ParseAssignment(initial, workspacebundle.Digest(initial), time.Now()); err != nil {
+	// The analysis commands are dropped here already when they alone would
+	// refuse the assignment (encodeAssignment).
+	if _, err = encodeAssignment(&assignment, time.Now()); err != nil {
 		return Prepared{}, ErrAuthority
 	}
 	bundle, err := fetch(ctx, c.Repository, c.SourceSHA)
@@ -298,15 +299,12 @@ func prepare(ctx context.Context, db *store.DB, load PreparationLoader, claim st
 		(c.ExternalReview != nil && assignment.TreeSHA256 != c.ExternalReview.StartTreeSHA256) {
 		return Prepared{}, ErrAuthority
 	}
-	raw, err := json.Marshal(assignment)
-	if err != nil {
-		return Prepared{}, ErrAuthority
-	}
 	current, _, after, err := preparationProof(ctx, db, load, claim)
 	if err != nil || current.ID() != c.ID() || !bytes.Equal(after.Profile, in.Profile) || !bytes.Equal(after.ADev, in.ADev) {
 		return Prepared{}, ErrAuthority
 	}
-	if _, err = executor.ParseAssignment(raw, workspacebundle.Digest(raw), time.Now()); err != nil || ctx.Err() != nil {
+	raw, err := encodeAssignment(&assignment, time.Now())
+	if err != nil || ctx.Err() != nil {
 		return Prepared{}, ErrAuthority
 	}
 	return Prepared{assignment: raw, source: source, originalSource: originalSource, profile: in.Profile, adev: in.ADev, claim: claim, projectSHA256: in.Policy.ProjectSHA256}, nil
@@ -314,8 +312,8 @@ func prepare(ctx context.Context, db *store.DB, load PreparationLoader, claim st
 
 // addRepositoryContext adds the reviewed manifest's workspace context to a
 // generation assignment: the workspace mark, the toolchain, only without a
-// toolchain (which already carries it) the verification command, and the
-// publication scope. The context
+// toolchain (which already carries it) the verification command, the
+// publication scope, the test exclusions and the analysis commands. The context
 // comes only from the manifest the authorizing policy binds (projectSHA256 is
 // that policy's ProjectSHA256): a concurrent reload that clears or replaces
 // the installed manifest refuses at "manifest" instead of preparing the
@@ -333,7 +331,46 @@ func addRepositoryContext(a *executor.Assignment, projectSHA256 string) error {
 	}
 	a.Publication = publicationOf(m)
 	a.TestExclusions = TestExclusionsOf(m)
+	a.Analysis = analysisOf(m)
 	return nil
+}
+
+// encodeAssignment encodes a prepared assignment and checks it as the worker
+// will (executor.ParseAssignment). The analysis commands are informative
+// context with no room of their own beyond MaxAssignmentBytes: when an
+// assignment that is valid without them is refused with them (only its size
+// can make that happen, since the reviewed manifest already validated each
+// command), they are dropped, so the context never stops a generation that
+// fitted before issue #1872. A repair without them names each failed command
+// by its index alone.
+func encodeAssignment(a *executor.Assignment, now time.Time) ([]byte, error) {
+	raw, err := json.Marshal(a)
+	if err != nil {
+		return nil, err
+	}
+	if _, err = executor.ParseAssignment(raw, workspacebundle.Digest(raw), now); err == nil || a.Analysis == nil {
+		return raw, err
+	}
+	a.Analysis = nil
+	if raw, err = json.Marshal(a); err != nil {
+		return nil, err
+	}
+	_, err = executor.ParseAssignment(raw, workspacebundle.Digest(raw), now)
+	return raw, err
+}
+
+// analysisOf is the static analysis a generation states (issue #1872): the
+// installed manifest's verification.analysis commands and working
+// directory, or nil without them, so other assignments are unchanged.
+func analysisOf(m project.Manifest) *executor.Analysis {
+	if m.Verification == nil || m.Verification.Analysis == nil || len(m.Verification.Analysis.Commands) == 0 {
+		return nil
+	}
+	commands := make([][]string, 0, len(m.Verification.Analysis.Commands))
+	for _, command := range m.Verification.Analysis.Commands {
+		commands = append(commands, append([]string(nil), command...))
+	}
+	return &executor.Analysis{Commands: commands, WorkingDir: m.Verification.WorkingDir}
 }
 
 // TestExclusionsOf returns the arguments of the manifest's verification

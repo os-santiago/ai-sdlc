@@ -92,6 +92,10 @@ type DecisionError struct {
 	// records them with the refusal (FailureRecord); never logged.
 	Failure               *repositorytests.FailureSummary
 	CandidateResultSHA256 string
+	// Analysis is set only on a "candidate-analysis" refusal: each new
+	// analysis failure's manifest index and exit code, from the evidence
+	// (repositorytests.AnalysisExits). Only logged (StopDetail, issue #1872).
+	Analysis []repositorytests.AnalysisExit
 }
 
 // Infrastructure reports whether the decision is an infrastructure outcome

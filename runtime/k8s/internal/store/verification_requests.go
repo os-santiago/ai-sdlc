@@ -370,10 +370,11 @@ func verificationStopReason(reason string) bool {
 	return false
 }
 
-// VerificationFailureReason is the only refusal whose failure summary
-// carries detail. A missing-tests or publication scope refusal
-// (repair.FixedFeedbackRefusal) records a failure record too, with an empty summary, but only on an
-// installation that enables verification repair
+// VerificationFailureReason is the refusal whose failure summary carries
+// test and compiler detail. A "candidate-analysis" refusal
+// (repair.AnalysisRefusal) records an analysis summary, and a missing-tests
+// or publication scope refusal (repair.FixedFeedbackRefusal) an empty one,
+// but only on an installation that enables verification repair
 // (StopVerificationWithRepairableFailure).
 const VerificationFailureReason = "candidate-failed"
 
@@ -381,7 +382,8 @@ const VerificationFailureReason = "candidate-failed"
 // "reason" member; verificationflow.FailureRecord owns the full shape and
 // its consumers parse it). The store stays agnostic of the rest: a record
 // that names no reason is a "candidate-failed" one, as before schema 55, and
-// only repairable admits the missing-tests reasons.
+// only repairable admits the fixed-feedback reasons and "candidate-analysis"
+// (schema 111, issue #1872).
 func failureRecordReason(record []byte, repairable bool) (string, bool) {
 	var r struct {
 		Reason *string `json:"reason"`
@@ -392,7 +394,7 @@ func failureRecordReason(record []byte, repairable bool) (string, bool) {
 	if r.Reason == nil {
 		return VerificationFailureReason, true
 	}
-	return *r.Reason, *r.Reason == VerificationFailureReason || (repairable && repair.FixedFeedbackRefusal(*r.Reason))
+	return *r.Reason, *r.Reason == VerificationFailureReason || (repairable && (repair.FixedFeedbackRefusal(*r.Reason) || *r.Reason == repair.AnalysisRefusal))
 }
 
 // StopVerificationWithFailure records a refusal ("comparison-failed") and its
