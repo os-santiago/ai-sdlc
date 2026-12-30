@@ -40,7 +40,7 @@ E   ImportError: cannot import name 'new_thing' from 'pkg' (/w/src/pkg/__init__.
 )
 
 func pythonVerification() project.Verification {
-	return project.Verification{Repeat: 2, TestGlobs: []string{"tests/**", "lib/tests/**"}, HarnessGlobs: []string{"pyproject.toml", "tests/conftest.py"},
+	return project.Verification{Repeat: 2, TestGlobs: []string{"tests/**", "lib/tests/**", "svc/tests/**"}, HarnessGlobs: []string{"pyproject.toml", "tests/conftest.py"},
 		Result: project.Result{ExitCode: true, JUnitPath: "ai-sdlc-junit.xml"}}
 }
 
@@ -495,5 +495,131 @@ func TestPackageKeysApplyOnlyToPythonSources(t *testing.T) {
 	}
 	if len(trees.Changes) != 1 || trees.Changes[0].Path != java || len(trees.Changes[0].SharedClassKeys) != 0 {
 		t.Fatalf("java test file: %+v", trees.Changes)
+	}
+}
+
+// treeFile is one file of a test bundle.
+func treeFile(path, data string) workspacebundle.File {
+	return workspacebundle.File{Path: path, Mode: 0o644, Data: []byte(data)}
+}
+
+// pyTrees builds the trees of a delta from base to result files (any order)
+// under the Python test globs.
+func pyTrees(t *testing.T, baseFiles, resultFiles []workspacebundle.File) Trees {
+	t.Helper()
+	sorted := func(files []workspacebundle.File) workspacebundle.Bundle {
+		out := append([]workspacebundle.File{}, files...)
+		sort.Slice(out, func(i, j int) bool { return out[i].Path < out[j].Path })
+		return workspacebundle.Bundle{Version: workspacebundle.Version, SourceSHA: strings.Repeat("a", 40), Files: out}
+	}
+	base, result := sorted(baseFiles), sorted(resultFiles)
+	d, err := delta.Build(base, result)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := testPod().Verification
+	v.TestGlobs, v.HarnessGlobs = []string{"tests/**", "lib/tests/**", "svc/tests/**"}, []string{"pyproject.toml"}
+	trees, err := BuildTrees(base, d, v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return trees
+}
+
+func sharedOf(t *testing.T, trees Trees, path string) []string {
+	t.Helper()
+	for _, c := range trees.Changes {
+		if c.Path == path {
+			return c.SharedClassKeys
+		}
+	}
+	t.Fatalf("no change for %s: %+v", path, trees.Changes)
+	return nil
+}
+
+// decideModule decides a cross run whose only collection error is module,
+// and a candidate whose only test is a module function of it.
+func decideModule(changes []Change, module string) Decision {
+	errorID, testID := strings.Repeat("e", 64), strings.Repeat("f", 64)
+	cross := Run{ExitCode: 2, Tests: map[string]string{errorID: Fail}, CollectionErrorModules: map[string]string{errorID: ClassKey(module)}}
+	cand := Run{ExitCode: 0, Tests: map[string]string{testID: Pass}, Classes: map[string]string{testID: ClassKey(module)}}
+	pv := pythonVerification()
+	pv.Repeat = 1
+	return Decide(pv, Evidence{Baseline: Run{ExitCode: 0, Tests: map[string]string{}}, Cross: cross, Candidate: []Run{cand}, Changes: changes})
+}
+
+// pytest-datadir and pytest-regressions keep a data directory next to its
+// module (tests/test_foo/ beside tests/test_foo.py). It is no package, so
+// the module's collection error still counts (delta audit P2).
+func TestADataDirectoryBesideItsModuleSharesNoKey(t *testing.T) {
+	trees := pyTrees(t, []workspacebundle.File{treeFile(pyCode, "old"), treeFile("tests/test_foo/expected.yml", "a: 1\n")},
+		[]workspacebundle.File{treeFile(pyCode, "new"), treeFile("tests/test_foo/expected.yml", "a: 1\n"), treeFile("tests/test_foo.py", "from pkg import new_thing\n")})
+	if got := sharedOf(t, trees, "tests/test_foo.py"); len(got) != 0 {
+		t.Fatalf("data directory shares %v", got)
+	}
+	if d := decideModule(trees.Changes, "tests.test_foo"); !d.Passed || d.Summary.CollectionFailToPass != 1 {
+		t.Fatalf("data directory layout refused: %+v", d)
+	}
+	// An __init__.py in the directory makes no difference: pytest reports
+	// a raising __init__.py under each module, never the directory.
+	trees = pyTrees(t, []workspacebundle.File{treeFile(pyCode, "old"), treeFile("tests/test_foo/__init__.py", "")},
+		[]workspacebundle.File{treeFile(pyCode, "new"), treeFile("tests/test_foo/__init__.py", ""), treeFile("tests/test_foo.py", "from pkg import new_thing\n")})
+	if got := sharedOf(t, trees, "tests/test_foo.py"); len(got) != 0 {
+		t.Fatalf("package without conftest.py shares %v", got)
+	}
+}
+
+// The conftest directory check covers a modified module (B7), a working
+// directory below the repository root, whose rootdir-relative name is a
+// trailing part of the path (B8), and a conftest.py only the base tree
+// still has; the shared keys are sorted and unique.
+func TestConftestDirectoryKeysCoverEveryLayout(t *testing.T) {
+	conftest := treeFile("tests/sub/conftest.py", "import missing\n")
+	want := []string{ClassKey("tests.sub"), ClassKey("sub")}
+	sort.Strings(want)
+
+	// B7: a modified module file.
+	trees := pyTrees(t, []workspacebundle.File{treeFile(pyCode, "old"), conftest, treeFile("tests/sub.py", "def test_a(): pass\n")},
+		[]workspacebundle.File{treeFile(pyCode, "new"), conftest, treeFile("tests/sub.py", "def test_a(): pass\nfrom pkg import new_thing\ndef test_b(): pass\n")})
+	if got := sharedOf(t, trees, "tests/sub.py"); !reflect.DeepEqual(got, want) {
+		t.Fatalf("modified module: %v", got)
+	}
+	if d := decideModule(trees.Changes, "tests.sub"); d.Passed {
+		t.Fatalf("modified module attributed: %+v", d)
+	}
+
+	// B8: the project lives in svc/, pytest's rootdir, so the error is
+	// named "tests.sub" while the files are under svc/tests/.
+	trees = pyTrees(t, []workspacebundle.File{treeFile(pyCode, "old"), treeFile("svc/tests/sub/conftest.py", "import missing\n")},
+		[]workspacebundle.File{treeFile(pyCode, "new"), treeFile("svc/tests/sub/conftest.py", "import missing\n"), treeFile("svc/tests/sub.py", "from pkg import new_thing\n")})
+	if d := decideModule(trees.Changes, "tests.sub"); d.Passed || d.Reason != "no-failing-test" {
+		t.Fatalf("working directory below the root: %+v", d)
+	}
+	trees = pyTrees(t, []workspacebundle.File{treeFile(pyCode, "old")},
+		[]workspacebundle.File{treeFile(pyCode, "new"), treeFile("svc/tests/sub.py", "from pkg import new_thing\n")})
+	if d := decideModule(trees.Changes, "tests.sub"); !d.Passed || d.Summary.CollectionFailToPass != 1 {
+		t.Fatalf("working directory below the root, positive twin: %+v", d)
+	}
+
+	// A conftest.py the candidate deleted is still in the cross tree.
+	trees = pyTrees(t, []workspacebundle.File{treeFile(pyCode, "old"), conftest},
+		[]workspacebundle.File{treeFile(pyCode, "new"), treeFile("tests/sub.py", "from pkg import new_thing\n")})
+	if got := sharedOf(t, trees, "tests/sub.py"); !reflect.DeepEqual(got, want) {
+		t.Fatalf("deleted conftest.py: %v", got)
+	}
+
+	// Sorted and unique, also when a file shares the same keys: map order
+	// varies, so repeat.
+	for i := 0; i < 16; i++ {
+		trees = pyTrees(t, []workspacebundle.File{treeFile(pyCode, "old"), conftest, treeFile("lib/tests/sub.py", "x\n")},
+			[]workspacebundle.File{treeFile(pyCode, "new"), conftest, treeFile("lib/tests/sub.py", "x\n"), treeFile("tests/sub.py", "from pkg import new_thing\n")})
+		if got := sharedOf(t, trees, "tests/sub.py"); !reflect.DeepEqual(got, want) {
+			t.Fatalf("shared with a file and a directory: %v", got)
+		}
+		trees = pyTrees(t, []workspacebundle.File{treeFile(pyCode, "old"), conftest},
+			[]workspacebundle.File{treeFile(pyCode, "new"), conftest, treeFile("tests/sub.py", "from pkg import new_thing\n")})
+		if got := sharedOf(t, trees, "tests/sub.py"); !reflect.DeepEqual(got, want) {
+			t.Fatalf("shared with a directory only: %v", got)
+		}
 	}
 }

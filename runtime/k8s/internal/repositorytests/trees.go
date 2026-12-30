@@ -52,7 +52,9 @@ func BuildTreesWith(source workspacebundle.Bundle, d delta.Delta, v project.Veri
 	var dirKeys map[string]bool
 	shared := func(path string) []string {
 		if keyFiles == nil {
-			keyFiles, dirKeys = classKeyFiles(result), directoryKeys(result)
+			// The base tree too: a conftest.py the candidate deleted is
+			// still in the cross run's tree.
+			keyFiles, dirKeys = classKeyFiles(result), directoryKeys(source, result)
 		}
 		return withPackageKeys(path, sharedClassKeys(path, keyFiles), dirKeys)
 	}
@@ -120,20 +122,28 @@ func classKeyFiles(tree workspacebundle.Bundle) map[string]int {
 	return counts
 }
 
-// directoryKeys returns the class keys of every directory of tree: the key
-// of every trailing part of every directory path, so "tests/sub/x.py" adds
-// the keys of "tests", "sub" and "tests/sub". pytest names a collection
-// error in a package (an import error in tests/sub/conftest.py or
-// tests/sub/__init__.py) after the package's dotted path, "tests.sub",
-// whose key a module file "tests/sub.py" also has (issue #1870 audit).
-func directoryKeys(tree workspacebundle.Bundle) map[string]bool {
+// directoryKeys returns the class keys of every directory of the trees
+// that directly holds a conftest.py: the key of every trailing part of the
+// directory path, so "svc/tests/sub/conftest.py" adds the keys of "sub",
+// "tests/sub" and "svc/tests/sub" (pytest names paths from its rootdir,
+// which may be below the repository root). pytest 9 names an import error
+// in a conftest.py after its directory's dotted path, "tests.sub", whose
+// key a module file "tests/sub.py" also has (issue #1870 audit). Any other
+// directory is no package name: an __init__.py that raises is reported
+// under each module it holds, and a data directory next to its module
+// (pytest-datadir's tests/test_foo/ beside tests/test_foo.py) is never
+// collected.
+func directoryKeys(trees ...workspacebundle.Bundle) map[string]bool {
 	out := map[string]bool{}
-	for _, f := range tree.Files {
-		parts := strings.Split(f.Path, "/")
-		dirs := parts[:len(parts)-1]
-		for end := 1; end <= len(dirs); end++ {
-			for start := 0; start < end; start++ {
-				out[classKey(strings.Join(dirs[start:end], "/"))] = true
+	for _, tree := range trees {
+		for _, f := range tree.Files {
+			parts := strings.Split(f.Path, "/")
+			if len(parts) < 2 || parts[len(parts)-1] != "conftest.py" {
+				continue
+			}
+			dirs := parts[:len(parts)-1]
+			for start := range dirs {
+				out[classKey(strings.Join(dirs[start:], "/"))] = true
 			}
 		}
 	}
@@ -141,9 +151,10 @@ func directoryKeys(tree workspacebundle.Bundle) map[string]bool {
 }
 
 // withPackageKeys adds to the shared keys of a Python source file (".py")
-// those of its keys that a directory of the tree also has (directoryKeys):
-// a collection error named after a package cannot be told apart from one
-// named after the module, so neither is attributed to the file. Any other
+// those of its keys that a conftest.py directory of the trees also has
+// (directoryKeys): a collection error named after that directory cannot be
+// told apart from one named after the module, so neither is attributed to
+// the file. Any other
 // file's shared keys are returned unchanged.
 func withPackageKeys(file string, shared []string, dirKeys map[string]bool) []string {
 	if !strings.HasSuffix(file, ".py") {
