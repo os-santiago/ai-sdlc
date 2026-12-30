@@ -198,6 +198,69 @@ reviewer and publication controllers) must come from the same revision. An
 old runner refuses the unknown `locate` argument, so a verifier newer than
 its runner fails every verification closed.
 
+**Collection-failure rule (#1870).** This is the compile-failure rule for
+pytest. The most direct failing test of a Python change is a new test module
+that imports a name only the change adds. On the base code that module does
+not import, so pytest writes one error case named after the module
+(`<testcase classname="" name="tests.test_autoupdate"><error message="collection failure">`)
+instead of the module's tests, and stops the session with exit code 2. Before
+`decide/v14` the module's tests were therefore missing from the cross report,
+not failing, and the candidate was refused `no-failing-test`. Run 12 of
+context-peer#47 was refused this way twice: the cross run's only failed
+digest was this error case. With a report, such a test now counts as failing
+to pass when all of these hold:
+
+| Condition | Why |
+|---|---|
+| The test passes on the candidate (every repetition agrees) and is in neither the baseline nor the cross report | Only new tests count. An existing test of a modified module is missing only because the module did not import, which makes it collateral, not evidence |
+| The cross run exited non-zero, not 124 or 125, and its runner recorded at least one collection error | An infrastructure failure is not an import failure |
+| Every collection error belongs to exactly one changed test file, which is a `.py` file, whose module key no other file of the candidate tree, and no directory holding a `conftest.py`, has (`SharedClassKeys`, now also computed for added test files) | An unchanged test file, helper or module that does not import means something other than the new tests failed. A key two files share cannot be attributed, and neither can the key of a directory that holds a `conftest.py`: pytest names an import error in `tests/sub/conftest.py` after the directory, `tests.sub`, which `tests/sub.py` would otherwise claim. An `__init__.py` that raises is reported under each module, and a data directory such as pytest-datadir's `tests/test_foo/` next to `tests/test_foo.py` shares nothing |
+| The error is not in the baseline report | A module the base code cannot import with its own tests was broken already |
+| The test's class is the module key of an attributed error | Only module functions of that module (classname `tests.test_autoupdate`) map. A pytest class method (`tests.test_autoupdate.TestX`) or a report with a classname prefix never maps, and is refused as before |
+
+A harness file is never evidence: a candidate that changes one is refused
+`harness-changed` before any rule reads the runs.
+
+*Runner.* With `locate`, a failed cross run's result line carries
+`collectionErrorModules`: the identity of each case with an empty classname whose
+first failure element is `<error message="collection failure">`, mapped to
+the 16-hex key of its name read as a path (`tests.test_autoupdate` keys
+`tests/test_autoupdate`, which `tests/test_autoupdate.py` has). These are
+digests only, like `classes`. `ParseRun` accepts the field only on a failed
+run, only for failing tests, and only for identities that are not in
+`classes`. So each test still adds at most 160 bytes to a line, and the
+result line bound is unchanged.
+
+*Summary and review.* The tests are counted in `failToPass` and in
+`collectionFailToPass`, and their files are listed in `collectionErrorFiles`.
+Both fields are omitted otherwise, so other summaries and their digests are
+unchanged. The reviewer is told that these tests count only because their
+module could not be imported on the base code. This is file-level evidence
+that the module depends on the change, not that any test checks the
+requested behavior. The cross run's operator log line adds
+`collectionErrors=N` (a count) when the run had collection errors.
+
+*Gaming.* As with the compile-failure rule, a candidate gains nothing it
+could not get from an explicit failure. The candidate's test code runs in the
+cross run, so it can forge an error case, rewrite the report or fail to
+import on purpose. But a module that imports on the candidate and not on the
+base code observes the candidate's non-test change, and a test can already
+observe that change explicitly (by importing the new name inside the test,
+or by reading a changed file). A module whose tests assert nothing passes
+this rule the same way those tests would pass the explicit one. The rules
+never judge what a test asserts, which is why the reviewer is told the
+evidence is file-level. The conditions guard against misattribution: an
+unchanged file, a shared key, a base that was already broken, and collateral
+existing tests.
+
+*Upgrade.* The rule changes the decision rules, so `RulesVersion` is now
+`decide/v14`: commands signed under `decide/v13` no longer verify. Drain the
+inner loop first, or re-label the affected work, as for every rules version.
+An older runner never records collection errors, so the rule does not
+apply. An older verifier refuses a result line that carries them (strict
+decoding), so it fails closed. Every component must come from the same
+revision.
+
 ### Dependency version updates
 
 Issue #1036, step 3 of epic #1035. A vulnerability fix often only moves a

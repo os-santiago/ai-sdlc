@@ -176,17 +176,22 @@ func (r Runner) Run(ctx context.Context) (Run, error) {
 		if code != 0 && r.Summarize {
 			failing = failure.failingCase
 		}
-		var classes map[string]string
+		var classes, collections map[string]string
 		if r.Locate {
-			classes = map[string]string{}
+			classes, collections = map[string]string{}, map[string]string{}
 		}
-		tests, err := readReportClasses(r.Workspace, v.Result.JUnitPath, failing, classes)
+		tests, err := readReportClasses(r.Workspace, v.Result.JUnitPath, failing, classes, collections)
 		if err != nil {
 			return Run{}, err
 		}
 		result.Tests = tests
 		if len(classes) > 0 {
 			result.Classes = classes
+		}
+		// Only a failed run explains itself (issue #1870): a pytest
+		// collection error interrupts the session, so pytest exits 2.
+		if code != 0 && len(collections) > 0 {
+			result.CollectionErrorModules = collections
 		}
 	}
 	if code != 0 && failure != nil {
@@ -383,13 +388,14 @@ func noSymlinks(root, rel string) error {
 // enforces again on the bytes it reads. A missing report yields no tests.
 // Each refusal carries its enumerated reason (report-*).
 func readReport(workspace, rel string, failing func(classname, name string)) (map[string]string, error) {
-	return readReportClasses(workspace, rel, withoutFailure(failing), nil)
+	return readReportClasses(workspace, rel, withoutFailure(failing), nil, nil)
 }
 
 // readReportClasses is readReport that also records each case's ClassKey in
-// classes, when set (see Run.Classes), and reports each failing case's
-// caseFailure.
-func readReportClasses(workspace, rel string, failing func(classname, name string, failure caseFailure), classes map[string]string) (map[string]string, error) {
+// classes, when set (see Run.Classes), each pytest collection error's
+// module key in collections, when set (see Run.CollectionErrorModules), and
+// reports each failing case's caseFailure.
+func readReportClasses(workspace, rel string, failing func(classname, name string, failure caseFailure), classes, collections map[string]string) (map[string]string, error) {
 	if project.CleanPath(rel) != nil {
 		return nil, refuse(RunnerFailureReportPath)
 	}
@@ -431,7 +437,7 @@ func readReportClasses(workspace, rel string, failing func(classname, name strin
 	case info.Size() > MaxReportStreamBytes:
 		return nil, refuse(RunnerFailureReportTooLarge)
 	}
-	return parseJUnitClasses(f, failing, classes)
+	return parseJUnitReport(f, neutralizeChunk, failing, classes, collections)
 }
 
 // illegalPlaceholder replaces a character XML 1.0 does not allow.
@@ -993,12 +999,32 @@ func parseJUnitClasses(r io.Reader, failing func(classname, name string, failure
 // parseJUnitClassesChunk is parseJUnitClasses that reads the report in
 // chunks of chunk bytes.
 func parseJUnitClassesChunk(r io.Reader, chunk int, failing func(classname, name string, failure caseFailure), classes map[string]string) (map[string]string, error) {
+	return parseJUnitReport(r, chunk, failing, classes, nil)
+}
+
+// CollectionFailureMessage is the message attribute of the error element
+// pytest's junitxml plugin writes for a module it could not collect
+// (_NodeReporter.append_collect_error), for example a test module whose
+// import fails on the base code. The case has an empty classname and the
+// module's dotted path as its name ("tests.test_autoupdate" for
+// tests/test_autoupdate.py, relative to pytest's rootdir).
+const CollectionFailureMessage = "collection failure"
+
+// parseJUnitReport is parseJUnitClassesChunk that also records, when
+// collections is set, each pytest collection error (issue #1870) by its
+// identity: a case with an empty classname whose first failure or error
+// element is an error with the message CollectionFailureMessage, keyed to
+// the ClassKey of its name (the module path with '.' read as '/', so
+// "tests.test_autoupdate" has the key of "tests/test_autoupdate"). Like
+// classes it is filled only from cases that passed every bound, and is
+// meaningful only when the parse succeeds.
+func parseJUnitReport(r io.Reader, chunk int, failing func(classname, name string, failure caseFailure), classes, collections map[string]string) (map[string]string, error) {
 	limited := &io.LimitedReader{R: r, N: MaxReportStreamBytes + 1}
 	clean := &neutralizingReader{src: limited, chunk: chunk}
 	decoder := xml.NewDecoder(clean)
 	decoder.Strict = true
 	decoder.Entity = map[string]string{}
-	stream := junitStream{failing: failing, out: map[string]string{}, classes: classes}
+	stream := junitStream{failing: failing, out: map[string]string{}, classes: classes, collections: collections}
 	syntaxErr := stream.decode(decoder)
 	// The rest is read, not parsed, as before: it still counts toward the
 	// byte bound and its replacements toward the name rule.
@@ -1029,6 +1055,9 @@ type junitFrame struct {
 	scope           [32]byte
 	classname, name string
 	fail, skip      bool
+	// collection: the case's first failure or error element is a pytest
+	// collection error (CollectionFailureMessage).
+	collection bool
 	// failure and body capture the case's first failure or error element,
 	// only with a failing callback.
 	failure caseFailure
@@ -1041,6 +1070,7 @@ type junitStream struct {
 	capturing       bool // inside a case's first failure or error element
 	out             map[string]string
 	classes         map[string]string // ClassKey by identity, when set
+	collections     map[string]string // collection error module key by identity, when set
 	frames          []junitFrame      // open suites, then at most one case
 	cases           int
 	placeholderName bool  // a name contains illegalPlaceholder
@@ -1134,6 +1164,9 @@ func (s *junitStream) start(t xml.StartElement) bool {
 	if !top.suite {
 		switch t.Name.Local {
 		case "failure", "error":
+			if !top.fail {
+				top.collection = t.Name.Local == "error" && attribute(t, "message") == CollectionFailureMessage
+			}
 			if !top.fail && s.failing != nil {
 				kind, kindCut := cutCapture(attribute(t, "type"))
 				message, messageCut := cutCapture(attribute(t, "message"))
@@ -1214,6 +1247,13 @@ func (s *junitStream) end() {
 	if s.classes != nil {
 		if class := ClassKey(c.classname); class != "" {
 			s.classes[key] = class
+		}
+	}
+	// A collection error has no class, so its identity is never in
+	// classes: the two maps stay disjoint.
+	if s.collections != nil && c.collection && c.classname == "" {
+		if module := ClassKey(c.name); module != "" {
+			s.collections[key] = module
 		}
 	}
 }
