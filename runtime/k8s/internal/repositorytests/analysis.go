@@ -197,6 +197,10 @@ func (c *analysisCollector) line(text string, cut bool) {
 	switch c.tool {
 	case analysisRuffCheck:
 		if m := ruffLocated.FindStringSubmatch(text); m != nil {
+			if pendingOK {
+				// A header not followed directly by its arrow line.
+				c.truncated = true
+			}
 			c.add(m[1], m[2], m[3], m[4], ruffCode)
 			return
 		}
@@ -219,6 +223,10 @@ func (c *analysisCollector) line(text string, cut bool) {
 		}
 	case analysisRuffFormat:
 		if m := ruffReformat.FindStringSubmatch(text); m != nil {
+			if pendingOK {
+				// A header not followed directly by its arrow line.
+				c.truncated = true
+			}
 			c.add(m[1], "", "", "", nil)
 			return
 		}

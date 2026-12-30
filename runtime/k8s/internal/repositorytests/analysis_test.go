@@ -130,6 +130,14 @@ func TestAnalysisCollectorKeepsOnlyKnownToolLocations(t *testing.T) {
 			"unformatted: File would be reformatted",
 			"Would reformat: src/other.py",
 		}, []failuresummary.AnalysisFinding{{Path: "src/other.py"}}, true},
+		"ruff format header then a legacy line": {analysisRuffFormat, []string{
+			"unformatted: File would be reformatted",
+			"Would reformat: src/other.py",
+		}, []failuresummary.AnalysisFinding{{Path: "src/other.py"}}, true},
+		"ruff check header then a concise line": {analysisRuffCheck, []string{
+			"F401 [*] `os` imported but unused",
+			"src/other.py:2:1: E501 Line too long",
+		}, []failuresummary.AnalysisFinding{{Path: "src/other.py", Line: 2, Column: 1, Code: "E501"}}, true},
 		"go vet": {analysisGoVet, []string{
 			"# example.com/project/words",
 			"./words/count.go:12:2: fmt.Printf format %d has arg x of wrong type string",
