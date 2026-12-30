@@ -413,12 +413,20 @@ func TestFilterFailureSummaryKeepsAnalysisCommandsAndDropsSecretPaths(t *testing
 }
 
 // The largest result line, now with every analysis finding as well, still
-// fits one result line.
+// fits one result line. A candidate run both analyzes and locates, so its
+// line may also carry pytest collection errors (issue #1870): half the
+// tests here are collection errors instead of classed cases, which costs
+// the same per test plus the member's key.
 func TestWorstCaseResultLineWithAnalysisFindingsFitsTheBound(t *testing.T) {
-	r := Run{ExitCode: 255, Tests: map[string]string{}, Classes: map[string]string{}, Analysis: make([]int, project.MaxAnalysisCommands), MissingDependencies: true}
+	r := Run{ExitCode: 255, Tests: map[string]string{}, Classes: map[string]string{}, CollectionErrorModules: map[string]string{}, Analysis: make([]int, project.MaxAnalysisCommands), MissingDependencies: true}
 	for i := 0; i < MaxTests; i++ {
 		id := fmt.Sprintf("%064x", i)
-		r.Tests[id], r.Classes[id] = Fail, fmt.Sprintf("%016x", i)
+		r.Tests[id] = Fail
+		if i%2 == 0 {
+			r.Classes[id] = fmt.Sprintf("%016x", i)
+		} else {
+			r.CollectionErrorModules[id] = fmt.Sprintf("%016x", i)
+		}
 	}
 	var d strings.Builder
 	for d.Len()+maxDiagnosticLine+1 <= MaxDiagnosticBytes {
