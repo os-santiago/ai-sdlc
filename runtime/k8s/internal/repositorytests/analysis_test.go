@@ -35,6 +35,15 @@ func TestAnalysisToolIsReadFromTheReviewedArgv(t *testing.T) {
 		{[]string{"python3", "-m", "ruff", "check", "."}, analysisRuffCheck},
 		{[]string{"ruff", "format", "--check", "--no-cache", "."}, analysisRuffFormat},
 		{[]string{"ruff", "format", "."}, ""},
+		// ruff's value-taking global option --config: its value is not
+		// the subcommand (audit LOW-1).
+		{[]string{"ruff", "--config", "ruff.toml", "format", "--check", "."}, analysisRuffFormat},
+		{[]string{"ruff", "--config", "pyproject.toml", "check", "."}, analysisRuffCheck},
+		{[]string{"ruff", "--config=ruff.toml", "format", "--check", "."}, analysisRuffFormat},
+		{[]string{"ruff", "--config", "ruff.toml", "."}, analysisRuffCheck},
+		// An unknown value-taking option before a subcommand is ambiguous.
+		{[]string{"ruff", "--unknown", "cfg.toml", "format", "--check", "."}, ""},
+		{[]string{"ruff", "--unknown", "cfg.toml", "check", "."}, ""},
 		{[]string{"ruff", "rule", "F401"}, ""},
 		{[]string{"ruff"}, ""},
 		{[]string{"go", "vet", "./..."}, analysisGoVet},

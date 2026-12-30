@@ -4,6 +4,7 @@ import (
 	"context"
 	"path"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -57,10 +58,16 @@ func analysisTool(argv []string) string {
 	}
 	switch program {
 	case "ruff":
+		// The subcommand is the first word that is neither an option nor
+		// the value of ruff's one value-taking global option, --config.
 		sub := ""
-		for _, arg := range args {
-			if !strings.HasPrefix(arg, "-") {
-				sub = arg
+		for i := 0; i < len(args); i++ {
+			if args[i] == "--config" {
+				i++
+				continue
+			}
+			if !strings.HasPrefix(args[i], "-") {
+				sub = args[i]
 				break
 			}
 		}
@@ -79,7 +86,10 @@ func analysisTool(argv []string) string {
 		}
 		// "ruff PATH" is the implicit check of older ruff releases; any
 		// other subcommand (rule, version, server, ...) is unknown.
-		if strings.ContainsAny(sub, "./") {
+		// An argv that also names a subcommand after the word read as
+		// the path (an option value this reader does not know) is
+		// ambiguous: unknown, so its repair names only the command.
+		if strings.ContainsAny(sub, "./") && !slices.Contains(args, "check") && !slices.Contains(args, "format") {
 			return analysisRuffCheck
 		}
 		return ""

@@ -46,6 +46,8 @@ type VerificationRepairOptionsForTest struct {
 	// "candidate-analysis" and Summary, the refusal records that analysis
 	// summary (issue #1872).
 	Analysis bool
+	// AnalysisCommands, with Analysis, replaces the two ruff commands.
+	AnalysisCommands [][]string
 }
 
 // NewVerificationRepairFixtureForTest refuses a captured original candidate
@@ -65,6 +67,9 @@ func NewVerificationRepairFixtureForTest(t *testing.T, o VerificationRepairOptio
 		}
 		if o.Analysis {
 			m.Verification.Analysis = &project.Analysis{Commands: [][]string{{"ruff", "check", "--no-cache", "."}, {"ruff", "format", "--check", "--no-cache", "."}}, TimeoutSeconds: 60}
+			if o.AnalysisCommands != nil {
+				m.Verification.Analysis.Commands = o.AnalysisCommands
+			}
 		}
 		if o.Tools && !o.NoRepositoryTools {
 			m.Tekton = &project.Tekton{Modules: map[string]project.TektonModule{"src": {Services: []string{}}},
@@ -123,6 +128,14 @@ func RefuseRepairableForTest(t *testing.T, f RepairFixtureForTest, id string) {
 func RefuseMissingTestsForTest(t *testing.T, f RepairFixtureForTest, id, reason string) {
 	t.Helper()
 	refuseRepairable(t, f.Admin, f.Verifier, id, reason, failuresummary.Empty())
+}
+
+// RefuseAnalysisForTest refuses a queued verification "candidate-analysis"
+// with its analysis summary's record and refusal fact, through the verifier
+// role.
+func RefuseAnalysisForTest(t *testing.T, f RepairFixtureForTest, id string, summary failuresummary.Summary) {
+	t.Helper()
+	refuseRepairable(t, f.Admin, f.Verifier, id, repair.AnalysisRefusal, summary)
 }
 
 // failureRecord is verificationflow.FailureRecord (that package imports this

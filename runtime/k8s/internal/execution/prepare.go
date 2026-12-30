@@ -249,8 +249,9 @@ func prepare(ctx context.Context, db *store.DB, load PreparationLoader, claim st
 	}
 	// Reject unsupported issue shape before any network acquisition. The temporary
 	// tree placeholder is replaced by the verified source identity below.
-	initial, _ := json.Marshal(assignment)
-	if _, err = executor.ParseAssignment(initial, workspacebundle.Digest(initial), time.Now()); err != nil {
+	// The analysis commands are dropped here already when they alone would
+	// refuse the assignment (encodeAssignment).
+	if _, err = encodeAssignment(&assignment, time.Now()); err != nil {
 		return Prepared{}, ErrAuthority
 	}
 	bundle, err := fetch(ctx, c.Repository, c.SourceSHA)
