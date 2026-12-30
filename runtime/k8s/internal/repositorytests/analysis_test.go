@@ -402,7 +402,8 @@ func TestFilterFailureSummaryKeepsAnalysisCommandsAndDropsSecretPaths(t *testing
 	s := failuresummary.Empty()
 	s.AnalysisFailures = []failuresummary.AnalysisFailure{{Command: 1, ExitCode: 1, Findings: []failuresummary.AnalysisFinding{{Path: "a.py", Line: 1, Code: "F401"}, {Path: "topsecret.py", Line: 2, Code: "F401"}}}}
 	got := FilterFailureSummary(s, []string{"topsecret"})
-	if !got.Truncated || len(got.AnalysisFailures) != 1 || got.AnalysisFailures[0].Command != 1 || len(got.AnalysisFailures[0].Findings) != 1 || !failuresummary.Valid(got) {
+	want := []failuresummary.AnalysisFailure{{Command: 1, ExitCode: 1, Findings: []failuresummary.AnalysisFinding{{Path: "a.py", Line: 1, Code: "F401"}}}}
+	if !got.Truncated || !reflect.DeepEqual(got.AnalysisFailures, want) || !failuresummary.Valid(got) {
 		t.Fatalf("filtered %+v", got)
 	}
 	// Every other summary filters exactly as before (no analysis key).
