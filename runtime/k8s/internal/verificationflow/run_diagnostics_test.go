@@ -120,7 +120,7 @@ func TestTheCrossRunsCollectionErrorsAreCounted(t *testing.T) {
 	results := map[string][]repositorytests.Run{
 		repositorytests.RunBaseline: {{ExitCode: 0, Tests: map[string]string{other: repositorytests.Pass}}},
 		repositorytests.RunCross: {{ExitCode: 2, Tests: map[string]string{module: repositorytests.Fail},
-			CollectionErrors: map[string]string{module: strings.Repeat("1", 16)}}},
+			CollectionErrorModules: map[string]string{module: strings.Repeat("1", 16)}}},
 		repositorytests.RunCandidate: {{ExitCode: 0, Tests: map[string]string{other: repositorytests.Pass}}},
 	}
 	got := runDiagnostics(v, results)
@@ -131,7 +131,7 @@ func TestTheCrossRunsCollectionErrorsAreCounted(t *testing.T) {
 	if len(lines) != 1 || lines[0] != `run=cross repetition=1 exitCode=2 failed="`+module+`" collectionErrors=1` {
 		t.Fatalf("lines = %q", lines)
 	}
-	results[repositorytests.RunCross][0].CollectionErrors = nil
+	results[repositorytests.RunCross][0].CollectionErrorModules = nil
 	if lines := OperatorDiagnostics(decisionRefusal("no-failing-test", v, results)); len(lines) != 1 || lines[0] != `run=cross repetition=1 exitCode=2 failed="`+module+`"` {
 		t.Fatalf("lines = %q", lines)
 	}

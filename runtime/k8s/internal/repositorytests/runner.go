@@ -191,7 +191,7 @@ func (r Runner) Run(ctx context.Context) (Run, error) {
 		// Only a failed run explains itself (issue #1870): a pytest
 		// collection error interrupts the session, so pytest exits 2.
 		if code != 0 && len(collections) > 0 {
-			result.CollectionErrors = collections
+			result.CollectionErrorModules = collections
 		}
 	}
 	if code != 0 && failure != nil {
@@ -403,7 +403,7 @@ func readReport(workspace, rel string, failing func(classname, name string)) (ma
 
 // readReportClasses is readReport that also records each case's ClassKey in
 // classes, when set (see Run.Classes), each pytest collection error's
-// module key in collections, when set (see Run.CollectionErrors), and
+// module key in collections, when set (see Run.CollectionErrorModules), and
 // reports each failing case's caseFailure.
 func readReportClasses(workspace, rel string, failing func(classname, name string, failure caseFailure), classes, collections map[string]string) (map[string]string, error) {
 	if project.CleanPath(rel) != nil {

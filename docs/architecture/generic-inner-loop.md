@@ -221,7 +221,7 @@ A harness file is never evidence: a candidate that changes one is refused
 `harness-changed` before any rule reads the runs.
 
 *Runner.* With `locate`, a failed cross run's result line carries
-`collectionErrors`: the identity of each case with an empty classname whose
+`collectionErrorModules`: the identity of each case with an empty classname whose
 first failure element is `<error message="collection failure">`, mapped to
 the 16-hex key of its name read as a path (`tests.test_autoupdate` keys
 `tests/test_autoupdate`, which `tests/test_autoupdate.py` has). These are

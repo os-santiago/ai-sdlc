@@ -166,7 +166,7 @@ func writeTerminationCode(path string, err error) {
 // With the locate argument (the cross run) a failed run's result line also
 // carries repositorytests.CompileErrors: the repository files the compiler
 // reported errors in, which the compile-failure rule of the decision reads,
-// and repositorytests.Run.CollectionErrors: the report's pytest collection
+// and repositorytests.Run.CollectionErrorModules: the report's pytest collection
 // errors by module key, which the collection-failure rule reads (issue
 // #1870).
 //

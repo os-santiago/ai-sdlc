@@ -84,7 +84,7 @@ var pyChanges = []Change{{Path: pyCode}, {Path: pyNewTest, Added: true, AddsLine
 func TestPytestCollectionErrorOnTheBaseIsFileLevelEvidence(t *testing.T) {
 	p := realPytestEvidence(t)
 	module := ClassKey("tests.test_autoupdate")
-	if !reflect.DeepEqual(p.cross.CollectionErrors, map[string]string{run12CollectionError: module}) ||
+	if !reflect.DeepEqual(p.cross.CollectionErrorModules, map[string]string{run12CollectionError: module}) ||
 		!reflect.DeepEqual(p.cross.Tests, map[string]string{run12CollectionError: Fail}) || len(p.cross.Classes) != 0 {
 		t.Fatalf("cross run: %+v", p.cross)
 	}
@@ -101,7 +101,7 @@ func TestPytestCollectionErrorOnTheBaseIsFileLevelEvidence(t *testing.T) {
 	// Without the runner's record (an older runner, or a run without
 	// locate) the decision is the refusal of run 12.
 	plain := p
-	plain.cross.CollectionErrors = nil
+	plain.cross.CollectionErrorModules = nil
 	if d := plain.decide(pyChanges); d.Passed || d.Reason != "no-failing-test" || d.Summary.CollectionFailToPass != 0 || d.Summary.CollectionErrorFiles != nil {
 		t.Fatalf("without collection errors: %+v", d)
 	}
@@ -110,12 +110,12 @@ func TestPytestCollectionErrorOnTheBaseIsFileLevelEvidence(t *testing.T) {
 // The runner records only a pytest collection error, only with locate and
 // only on a failed run.
 func TestTheRunnerRecordsOnlyPytestCollectionErrors(t *testing.T) {
-	if got := pytestRun(t, pytestCross, 2, false); got.CollectionErrors != nil {
-		t.Fatal("without locate", got.CollectionErrors)
+	if got := pytestRun(t, pytestCross, 2, false); got.CollectionErrorModules != nil {
+		t.Fatal("without locate", got.CollectionErrorModules)
 	}
 	// A passing run explains nothing (and ParseRun refuses one that does).
-	if got := pytestRun(t, pytestCross, 0, true); got.CollectionErrors != nil {
-		t.Fatal("passing run", got.CollectionErrors)
+	if got := pytestRun(t, pytestCross, 0, true); got.CollectionErrorModules != nil {
+		t.Fatal("passing run", got.CollectionErrorModules)
 	}
 	suite := func(cases string) string {
 		return `<testsuites name="pytest tests"><testsuite name="pytest">` + cases + `</testsuite></testsuites>`
@@ -129,16 +129,16 @@ func TestTheRunnerRecordsOnlyPytestCollectionErrors(t *testing.T) {
 		"a message in another case":     `<testcase classname="" name="tests.test_x"><error message="boom"/></testcase><testcase classname="" name="tests.test_y"/>`,
 		"a passing case of that module": `<testcase classname="" name="tests.test_x"/>`,
 	} {
-		if got := pytestRun(t, suite(c), 2, true); got.CollectionErrors != nil {
-			t.Fatalf("%s: recorded %v", name, got.CollectionErrors)
+		if got := pytestRun(t, suite(c), 2, true); got.CollectionErrorModules != nil {
+			t.Fatalf("%s: recorded %v", name, got.CollectionErrorModules)
 		}
 	}
 	// Positive twin: the same shape with the collection error recorded.
 	got := pytestRun(t, suite(`<testcase classname="" name="tests.test_x"><error message="collection failure"/></testcase>`), 2, true)
-	if len(got.CollectionErrors) != 1 {
+	if len(got.CollectionErrorModules) != 1 {
 		t.Fatal("positive twin", got)
 	}
-	for id, module := range got.CollectionErrors {
+	for id, module := range got.CollectionErrorModules {
 		if got.Tests[id] != Fail || module != ClassKey("tests.test_x") {
 			t.Fatal("positive twin", got)
 		}
@@ -151,12 +151,12 @@ func TestCollectionErrorsThatAreNotTheCandidatesNewModuleAreNoEvidence(t *testin
 	otherError := strings.Repeat("e", 64)
 	withCross := func(mutate func(*Run)) pytestEvidence {
 		q := p
-		q.cross.Tests, q.cross.CollectionErrors = map[string]string{}, map[string]string{}
+		q.cross.Tests, q.cross.CollectionErrorModules = map[string]string{}, map[string]string{}
 		for id, status := range p.cross.Tests {
 			q.cross.Tests[id] = status
 		}
-		for id, module := range p.cross.CollectionErrors {
-			q.cross.CollectionErrors[id] = module
+		for id, module := range p.cross.CollectionErrorModules {
+			q.cross.CollectionErrorModules[id] = module
 		}
 		mutate(&q.cross)
 		return q
@@ -168,10 +168,10 @@ func TestCollectionErrorsThatAreNotTheCandidatesNewModuleAreNoEvidence(t *testin
 	}{
 		"module of an unchanged test file": {p, []Change{{Path: pyCode}, {Path: "tests/test_other.py", Added: true}}, "no-failing-test"},
 		"a second, unchanged module that does not import": {withCross(func(r *Run) {
-			r.Tests[otherError], r.CollectionErrors[otherError] = Fail, ClassKey("tests.test_old")
+			r.Tests[otherError], r.CollectionErrorModules[otherError] = Fail, ClassKey("tests.test_old")
 		}), pyChanges, "no-failing-test"},
 		"a module the candidate did not change": {withCross(func(r *Run) {
-			r.Tests[otherError], r.CollectionErrors[otherError] = Fail, ClassKey("tests.helpers")
+			r.Tests[otherError], r.CollectionErrorModules[otherError] = Fail, ClassKey("tests.helpers")
 		}), pyChanges, "no-failing-test"},
 		"the base code could not import it either": {func() pytestEvidence {
 			q := p
@@ -244,22 +244,22 @@ func TestParseRunBoundsCollectionErrors(t *testing.T) {
 	test, other := strings.Repeat("a", 64), strings.Repeat("b", 64)
 	module := ClassKey("tests.test_x")
 	valid := Run{ExitCode: 2, Tests: map[string]string{test: Fail, other: Pass}, Classes: map[string]string{other: ClassKey("tests.test_y")},
-		CollectionErrors: map[string]string{test: module}}
-	if got, err := ParseRun(valid.Encode()); err != nil || !reflect.DeepEqual(got.CollectionErrors, valid.CollectionErrors) {
+		CollectionErrorModules: map[string]string{test: module}}
+	if got, err := ParseRun(valid.Encode()); err != nil || !reflect.DeepEqual(got.CollectionErrorModules, valid.CollectionErrorModules) {
 		t.Fatal("valid", got, err)
 	}
 	for name, mutate := range map[string]func(*Run){
 		"a passing run": func(r *Run) { r.ExitCode = 0 },
-		"not a test":    func(r *Run) { r.CollectionErrors = map[string]string{strings.Repeat("c", 64): module} },
+		"not a test":    func(r *Run) { r.CollectionErrorModules = map[string]string{strings.Repeat("c", 64): module} },
 		"a passing test": func(r *Run) {
-			r.Classes, r.CollectionErrors = map[string]string{}, map[string]string{other: module}
+			r.Classes, r.CollectionErrorModules = map[string]string{}, map[string]string{other: module}
 		},
 		"a skipped test":     func(r *Run) { r.Tests[test] = Skip },
 		"a classed test":     func(r *Run) { r.Classes[test] = module },
-		"a malformed module": func(r *Run) { r.CollectionErrors[test] = "tests.test_x" },
+		"a malformed module": func(r *Run) { r.CollectionErrorModules[test] = "tests.test_x" },
 	} {
 		r := valid
-		r.Tests, r.Classes, r.CollectionErrors = map[string]string{test: Fail, other: Pass}, map[string]string{other: ClassKey("tests.test_y")}, map[string]string{test: module}
+		r.Tests, r.Classes, r.CollectionErrorModules = map[string]string{test: Fail, other: Pass}, map[string]string{other: ClassKey("tests.test_y")}, map[string]string{test: module}
 		mutate(&r)
 		raw := r.Encode()
 		if _, err := ParseRun(raw); err == nil {
@@ -272,23 +272,23 @@ func TestParseRunBoundsCollectionErrors(t *testing.T) {
 // each test still adds at most ResultBytesPerTest and a line at MaxTests
 // fits MaxResultBytes.
 func TestACollectionErrorAddsNoMoreThanAClass(t *testing.T) {
-	r := Run{ExitCode: 2, Tests: map[string]string{}, Classes: map[string]string{}, CollectionErrors: map[string]string{}}
+	r := Run{ExitCode: 2, Tests: map[string]string{}, Classes: map[string]string{}, CollectionErrorModules: map[string]string{}}
 	for i := 0; i < 2; i++ {
-		r.Tests[fmt.Sprintf("%064x", i)], r.CollectionErrors[fmt.Sprintf("%064x", i)] = Fail, fmt.Sprintf("%016x", i)
+		r.Tests[fmt.Sprintf("%064x", i)], r.CollectionErrorModules[fmt.Sprintf("%064x", i)] = Fail, fmt.Sprintf("%016x", i)
 	}
 	before := len(r.Encode())
-	r.Tests[fmt.Sprintf("%064x", 2)], r.CollectionErrors[fmt.Sprintf("%064x", 2)] = Fail, fmt.Sprintf("%016x", 2)
+	r.Tests[fmt.Sprintf("%064x", 2)], r.CollectionErrorModules[fmt.Sprintf("%064x", 2)] = Fail, fmt.Sprintf("%016x", 2)
 	if grew := len(r.Encode()) - before; grew > ResultBytesPerTest {
 		t.Fatalf("a collection error test adds %d bytes, ResultBytesPerTest is %d", grew, ResultBytesPerTest)
 	}
-	full := Run{ExitCode: 2, Tests: map[string]string{}, Classes: map[string]string{}, CollectionErrors: map[string]string{}}
+	full := Run{ExitCode: 2, Tests: map[string]string{}, Classes: map[string]string{}, CollectionErrorModules: map[string]string{}}
 	for i := 0; i < MaxTests; i++ {
 		id := fmt.Sprintf("%064x", i)
 		full.Tests[id] = Fail
 		if i%2 == 0 {
 			full.Classes[id] = fmt.Sprintf("%016x", i)
 		} else {
-			full.CollectionErrors[id] = fmt.Sprintf("%016x", i)
+			full.CollectionErrorModules[id] = fmt.Sprintf("%016x", i)
 		}
 	}
 	if raw := full.Encode(); len(raw) > MaxResultBytes {

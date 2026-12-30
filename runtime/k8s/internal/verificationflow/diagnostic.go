@@ -296,7 +296,7 @@ type RunDiagnostic struct {
 	Text       string   // the output excerpt
 	Failed     []string // the cross run's failed test digests, sorted
 	// CollectionErrors is how many of Failed are pytest collection errors
-	// (repositorytests.Run.CollectionErrors, issue #1870): a test module
+	// (repositorytests.Run.CollectionErrorModules, issue #1870): a test module
 	// that did not import on the base code. A count, never a name.
 	CollectionErrors int
 }
@@ -411,7 +411,7 @@ func runDiagnostics(v project.Verification, results map[string][]repositorytests
 			for i, run := range results[name] {
 				if failed := failedTests(run.Tests); len(failed) > 0 && len(out) < maxRunDiagnostics {
 					out = append(out, RunDiagnostic{Run: name, Repetition: i + 1, ExitCode: run.ExitCode, Failed: failed,
-						CollectionErrors: len(run.CollectionErrors)})
+						CollectionErrors: len(run.CollectionErrorModules)})
 				}
 			}
 			continue

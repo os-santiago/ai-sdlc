@@ -72,7 +72,7 @@ const Recipe = "repository-tests/v1"
 // advised dependency override (issue #1531, BuildTreesWith): for an issue
 // whose marker names it, one BOM import added ahead of every import of the
 // named pom.xml, which is never an upgrade for the maintenance rule; v14
-// adds the collection-failure rule (issue #1870, see CollectionErrors): a
+// adds the collection-failure rule (issue #1870, see CollectionErrorModules): a
 // new test of a changed Python test file whose module could not be
 // collected on the base code (a pytest collection error in the cross run)
 // counts as failing on the base code.
@@ -224,7 +224,7 @@ type Run struct {
 	// report has a case with a class: each such case's ClassKey by its test
 	// identity. The compile-failure rule reads the candidate's.
 	Classes map[string]string `json:"classes,omitempty"`
-	// CollectionErrors is set only on a failed run of a runner given
+	// CollectionErrorModules is set only on a failed run of a runner given
 	// LocateArgument (the cross run) whose report has a pytest collection
 	// error (issue #1870, CollectionFailureMessage): each such case's test
 	// identity, a failing test of Tests, keyed to the ClassKey of the
@@ -232,7 +232,7 @@ type Run struct {
 	// no class), so a test adds at most one 16-hex entry to either map and
 	// a line still fits MaxResultBytes. Like CompileErrors it is evidence
 	// read from untrusted output: see the collection-failure rule in Decide.
-	CollectionErrors map[string]string `json:"collectionErrors,omitempty"`
+	CollectionErrorModules map[string]string `json:"collectionErrorModules,omitempty"`
 	// MissingDependencies is set only on a failed run of a runner given
 	// LocateArgument whose output named an artifact missing from the
 	// offline cache (MissingDependencyMarkers) on a line the capture kept
@@ -444,10 +444,10 @@ func ParseRun(raw []byte) (Run, error) {
 	}
 	// A collection error is a failing case of a failed run, without a
 	// class: a subset of Tests disjoint from Classes, so within MaxTests.
-	if len(r.CollectionErrors) > 0 && r.ExitCode == 0 {
+	if len(r.CollectionErrorModules) > 0 && r.ExitCode == 0 {
 		return Run{}, ErrResult
 	}
-	for id, module := range r.CollectionErrors {
+	for id, module := range r.CollectionErrorModules {
 		_, classed := r.Classes[id]
 		if r.Tests[id] != Fail || classed || !classKeyPattern.MatchString(module) {
 			return Run{}, ErrResult
@@ -707,7 +707,7 @@ const (
 //
 //   - the cross run exited non-zero, not by a timeout (124) or a command
 //     that could not run (125), and its runner recorded at least one
-//     collection error (Run.CollectionErrors);
+//     collection error (Run.CollectionErrorModules);
 //   - every collection error is attributable (collectionFailure): its
 //     module key belongs to exactly one changed test file, a ".py" file
 //     (never a harness file: a candidate that changes one is refused
@@ -1477,7 +1477,7 @@ func compileFailure(cross Run, tests map[string]bool) []string {
 // something other than the candidate's new tests failed.
 func collectionFailure(e Evidence, tests map[string]bool) map[string]string {
 	cross := e.Cross
-	if cross.ExitCode == 0 || cross.ExitCode == 124 || cross.ExitCode == 125 || len(cross.CollectionErrors) == 0 {
+	if cross.ExitCode == 0 || cross.ExitCode == 124 || cross.ExitCode == 125 || len(cross.CollectionErrorModules) == 0 {
 		return nil
 	}
 	shared := map[string]map[string]bool{}
@@ -1501,7 +1501,7 @@ func collectionFailure(e Evidence, tests map[string]bool) map[string]string {
 		}
 	}
 	out := map[string]string{}
-	for id, module := range cross.CollectionErrors {
+	for id, module := range cross.CollectionErrorModules {
 		files := owners[module]
 		if len(files) != 1 {
 			return nil
