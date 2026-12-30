@@ -106,6 +106,8 @@ edits:
 | `... at least N test cases ...` | The case count is near or over the report bound; see [step 3](#3-make-verification-match-ci), item 5. |
 | `PostgreSQL sidecar ...` | Check the database name and that the schema is created at startup. Spring Boot gets a sidecar only when its default profile sets a PostgreSQL URL. |
 | `No JUnit report is configured` | Configure a reporter that writes one file and set `verification.result.junitPath`. Without a report, decisions are weak and the reviewer judges them. |
+| `Verification repair is disabled: verification.result.junitPath is not set ...` | Without `junitPath`, verification repair does not run at all, not only that decisions are weak: a candidate whose test fails ends the flow as `no-test-report` after a full generation, even when the failure names one test. Have the command write one JUnit report (for pytest, `--junitxml=ai-sdlc-junit.xml`) and set `verification.result.junitPath`. The installer (`plan`, `local`) and `install.sh doctor --project-manifest` name it too. |
+| `WARNING: the repository uses pytest, which is not in the pinned Python image` | Replace `verification.image` with an image pinned by digest that has pytest and the test dependencies. The proposed command already writes `ai-sdlc-junit.xml`, named by `junitPath`. |
 | `Check publication.allow` | Narrow or widen the source directories a candidate may change; see [scope limits](#scope-limits). |
 
 The full field reference is in
@@ -176,10 +178,14 @@ Open the workflow of the required check and compare it with
    `@ParameterizedTest`, `@RepeatedTest`, `@TestFactory`, `@TestTemplate`,
    plus the tests a class inherits from a test class of its module, without
    the integration tests its Docker handling skips or excludes) and
-   notes a count above 6144; above 8192 the note is a `WARNING`. For Python,
-   it always notes a static count of `def test` functions in `test_*.py` and
-   `*_test.py` files (pytest's default discovery), with a `WARNING` above
-   8192; compare it with `pytest --collect-only -q`. The Maven count is
+   notes a count above 6144; above 8192 the note is a `WARNING`. For a pytest
+   proposal, it notes a static count of `def test` functions in `test_*.py`
+   and `*_test.py` files (pytest's default discovery) whenever it finds any,
+   with a `WARNING` above 8192; compare it with `pytest --collect-only -q`.
+   That count is an estimate, not a bound: a parametrized test reports one
+   case per parameter set (context-peer counts about 620 statically and
+   reports about 880), and files over 256 KiB or more than four directories
+   deep are not fully counted. The Maven count is
    a lower bound, because a parameterized or dynamic test reports one case
    per invocation: for quarkus-super-heroes it gives 303 for rest-villains
    and rest-heroes, which report 319 cases, and 518 for all eight of the
@@ -520,8 +526,9 @@ JUnit report, and its install failed offline (`ENOTCACHED`).
 - The dependency cache is automated for Maven only; npm is filled by hand;
   Gradle, Go and Python dependencies must be in the image. pnpm and Yarn need
   a custom image.
-- JUnit is proposed for Maven, Gradle and Vitest. Jest (jest-junit), Mocha,
-  `node --test`, Go and unittest need a reporter you configure.
+- JUnit is proposed for Maven, Gradle, Vitest and pytest. Jest (jest-junit),
+  Mocha, `node --test`, Go and unittest need a reporter you configure; until
+  then verification repair does not run for them (`no-test-report`).
 - The workflow scan reads plain job definitions with an indentation scan.
   Reusable workflows (job-level `uses:`, whose checks GitHub reports as
   `<caller> / <called job>`), computed matrices, `include`/`exclude`,

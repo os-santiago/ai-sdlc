@@ -1,0 +1,102 @@
+{
+  "version": "ai-sdlc.project/v1",
+  "repository": "os-santiago/context-peer",
+  "baseBranch": "main",
+  "verification": {
+    "image": "ghcr.io/os-santiago/context-peer-verify@sha256:c9f7123c3b0201a2139a3e9568d37724a11038e32ffc656a9e4929b762b808c2",
+    "command": [
+      "/bin/sh",
+      "-c",
+      "set -eu; venv=$(mktemp -d \"${TMPDIR:-/tmp}/cpeer-venv.XXXXXX\"); /usr/local/bin/python3 -I -m venv --system-site-packages --without-pip \"$venv\"; site=$(\"$venv/bin/python\" -I -c 'import sysconfig; print(sysconfig.get_path(\"purelib\"))'); printf 'import sys; sys.dont_write_bytecode = True\\n%s\\n' \"$PWD/src\" > \"$site/context-peer-src.pth\"; exec \"$venv/bin/python\" -I -B -m pytest -q -p no:cacheprovider -m \"not integration\" --junitxml=ai-sdlc-junit.xml"
+    ],
+    "timeoutSeconds": 600,
+    "cpu": "2",
+    "memory": "1Gi",
+    "ephemeralStorage": "1Gi",
+    "network": "none",
+    "result": {
+      "exitCode": true,
+      "junitPath": "ai-sdlc-junit.xml"
+    },
+    "repeat": 2,
+    "testGlobs": [
+      "tests/test_*.py"
+    ],
+    "harnessGlobs": [
+      "pyproject.toml",
+      "tests/__init__.py",
+      "tests/conftest.py",
+      "tests/gatewayhub.py",
+      "tests/pki.py",
+      "tests/data/**",
+      "verify/**",
+      ".github/**",
+      "tests/test_verify_image.py"
+    ],
+    "analysis": {
+      "commands": [
+        [
+          "ruff",
+          "check",
+          "--no-cache",
+          "."
+        ],
+        [
+          "ruff",
+          "format",
+          "--check",
+          "--no-cache",
+          "."
+        ]
+      ],
+      "timeoutSeconds": 120
+    },
+    "format": {
+      "command": [
+        "ruff",
+        "format",
+        "--no-cache"
+      ],
+      "timeoutSeconds": 60,
+      "paths": [
+        "src/context_peer/**/*.py",
+        "tests/test_*.py"
+      ]
+    }
+  },
+  "publication": {
+    "allow": [
+      "src/context_peer/**/*.py",
+      "tests/test_*.py",
+      "README.md",
+      "docs/**/*.md"
+    ],
+    "maxChangedFiles": 8,
+    "maxChangedBytes": 524288,
+    "maxFileBytes": 131072
+  },
+  "merge": {
+    "rulesetID": 1,
+    "required": [
+      {
+        "context": "lint",
+        "appID": 15368
+      },
+      {
+        "context": "unit (3.11)",
+        "appID": 15368
+      },
+      {
+        "context": "unit (3.13)",
+        "appID": 15368
+      },
+      {
+        "context": "integration",
+        "appID": 15368
+      }
+    ],
+    "strictChecks": true,
+    "resolveThreads": true,
+    "humanApprovals": 0
+  }
+}

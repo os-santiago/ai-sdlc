@@ -982,6 +982,8 @@ def diagnose(cluster, state, cache, run=install.run, manifest=None, observe=host
                 cluster_mib = install.cluster_memory(provider, binaries['kind'], cluster, env, guarded)
         return resources_check(record, observe({'containerStorage': storage, 'state': state}), cluster_mib)
     checks.append(attempt('host-resources', host))
+    if manifest is not None:
+        checks.append(verification_repair_check(manifest, record))
 
     if (record or {}).get('platform', 'kind') != 'kind':
         checks.append(check('kind-cluster', 'warn', 'platform-not-supported',
@@ -1030,6 +1032,21 @@ def diagnose(cluster, state, cache, run=install.run, manifest=None, observe=host
     checks.append(attempt('repository-readiness', repository_readiness_check, guarded, kubectl, deployments,
                           kubeconfig, 'kind-' + cluster))
     return report(cluster, checks)
+
+
+def verification_repair_check(manifest, record):
+    """Whether verification repair can run for the installed project
+    manifest: it needs verification.result.junitPath, or every failing
+    candidate ends as no-test-report (#1867). Read from the manifest alone."""
+    detail = {'verificationRepairEnabled': bool((record or {}).get('verificationRepairEnabled'))}
+    warning = project_install.repair_disabled(manifest)
+    if warning:
+        return check('verification-repair', 'warn', 'verification-repair-no-test-report',
+                     dict(detail, reason=warning),
+                     'set verification.result.junitPath in the project manifest and reinstall it through reviewed '
+                     'configuration')
+    return check('verification-repair', 'ok', 'verification-repair-test-report',
+                 dict(detail, junitPath=manifest['verification']['result']['junitPath']))
 
 
 def cluster_check(run, binaries, provider, runtime_ready, cluster, kubeconfig, kubectl, ownership, env):
@@ -1085,7 +1102,8 @@ def main(argv):
     parser = argparse.ArgumentParser(prog='install.sh doctor', description=__doc__.splitlines()[0])
     parser.add_argument('--cluster', default='ai-sdlc', help='The installed cluster to inspect (default ai-sdlc)')
     parser.add_argument('--project-manifest', type=Path,
-                        help='The installed project manifest, to tell whether a missing production link can be derived')
+                        help='The installed project manifest, to tell whether a missing production link can be derived '
+                             'and whether verification repair has the JUnit report it needs')
     parser.add_argument('--repository', help='The manifest repository (default: the installation report\'s)')
     parser.add_argument('--probe-model-upstream', action='store_true',
                         help='Also send one bounded completion request from this host to the model upstream the '

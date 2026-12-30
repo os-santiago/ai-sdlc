@@ -116,6 +116,13 @@ FIXTURES = {
         'tally/__init__.py': '',
         'tests/test_tally.py': 'import unittest\n',
     },
+    # No pytest anywhere: the stdlib runner, which writes no JUnit report.
+    'python-unittest': {
+        'pyproject.toml': '[project]\nname = "tally"\n',
+        'tally/__init__.py': '',
+        'tests/__init__.py': '',
+        'tests/test_tally.py': 'import unittest\n',
+    },
     'go': {
         'go.mod': 'module example.com/sample\n\ngo 1.26\n\nrequire golang.org/x/text v0.20.0\n',
         'main.go': 'package main\n',
@@ -2210,7 +2217,8 @@ class ReportCaseBoundTests(unittest.TestCase):
     def test_python_proposals_report_the_case_count_against_the_bound(self):
         def notes_for(count):
             body = ''.join('def test_%d():\n    pass\n' % i for i in range(count))
-            files = {'pyproject.toml': '[project]\nname = "big"\n', 'tests/__init__.py': '', 'tests/test_big.py': body}
+            files = {'pyproject.toml': '[project]\nname = "big"\n[tool.pytest.ini_options]\n',
+                     'tests/__init__.py': '', 'tests/test_big.py': body}
             with tempfile.TemporaryDirectory() as directory:
                 return [n for n in init.propose_manifest('example/big', materialize(files, directory))[1]
                         if 'test functions' in n]
@@ -2234,6 +2242,87 @@ class ReportCaseBoundTests(unittest.TestCase):
     def test_bound_matches_the_runner(self):
         decide = GOLDEN.parent.parent.parent / 'repositorytests' / 'decide.go'
         self.assertRegex(decide.read_text(), r'\n\s*MaxTests\s*=\s*%d\n' % init.MAX_REPORT_CASES)
+
+
+class PytestJunitTests(unittest.TestCase):
+    """#1867: a pytest proposal writes one JUnit report and names it, so
+    verification repair can run; a proposal without one says that repair is
+    disabled (no-test-report)."""
+
+    def propose(self, files, **options):
+        with tempfile.TemporaryDirectory() as directory:
+            return init.propose_manifest('example/py', materialize(files, directory), **options)
+
+    def repair_notes(self, notes):
+        return [n for n in notes if 'no-test-report' in n]
+
+    def test_pytest_proposals_write_and_name_a_junit_report(self):
+        for marker in ({'pyproject.toml': '[project]\nname = "x"\n[tool.pytest.ini_options]\n'},
+                       {'requirements.txt': 'pytest==8.3.4\n'},
+                       {'setup.cfg': '[tool:pytest]\n', 'setup.py': ''},
+                       {'pyproject.toml': '[project]\nname = "x"\n', 'conftest.py': ''},
+                       {'pyproject.toml': '[project]\nname = "x"\n', 'pytest.ini': '[pytest]\n'}):
+            with self.subTest(marker=sorted(marker)):
+                files = dict(marker, **{'x/__init__.py': '', 'tests/test_x.py': 'def test_one():\n    pass\n'})
+                manifest, notes = self.propose(files)
+                verification = manifest['verification']
+                self.assertEqual(verification['command'], ['python3', '-I', '-B', '-m', 'pytest', '-p',
+                                                           'no:cacheprovider', '--junitxml=ai-sdlc-junit.xml'])
+                self.assertEqual(verification['result'], {'exitCode': True, 'junitPath': 'ai-sdlc-junit.xml'})
+                self.assertEqual(verification['testGlobs'], ['**/test_*.py', '**/*_test.py'])
+                self.assertEqual(self.repair_notes(notes), [])
+                self.assertTrue(any(n.startswith('WARNING: the repository uses pytest, which is not in the pinned '
+                                                 'Python image') for n in notes))
+                self.assertTrue(any('verification repair reads the failing test names' in n for n in notes))
+                # The written manifest validates with its report path.
+                init.validate_manifest(manifest)
+
+    def test_pytest_runs_tests_outside_packages_and_star_test_files(self):
+        _, notes = self.propose({'pytest.ini': '', 'tests/test_math.py': '', 'pkg/math_test.py': ''})
+        self.assertFalse(any('unittest discovery' in n for n in notes))
+        self.assertFalse(any('*_test.py' in n for n in notes))
+
+    def test_unittest_proposals_say_that_repair_is_disabled(self):
+        manifest, notes = self.propose({'pyproject.toml': '[project]\nname = "x"\n', 'x/__init__.py': '',
+                                        'tests/__init__.py': '', 'tests/test_x.py': 'def test_one(): pass\n'})
+        self.assertEqual(manifest['verification']['result'], {'exitCode': True})
+        self.assertIn('unittest', manifest['verification']['command'])
+        repair = self.repair_notes(notes)
+        self.assertEqual(len(repair), 1)
+        self.assertTrue(repair[0].startswith('Verification repair is disabled: verification.result.junitPath is '
+                                             'not set'))
+        self.assertIn('--junitxml=ai-sdlc-junit.xml', repair[0])
+        # No case-bound note where no JUnit report is written (#1823).
+        self.assertFalse(any('test functions' in n for n in notes))
+        self.assertTrue(any('unittest output is not JUnit' in n and '--junitxml=ai-sdlc-junit.xml' in n
+                            for n in notes))
+
+    def test_every_ecosystem_without_a_report_names_the_disabled_repair(self):
+        cases = {
+            'go': ({'go.mod': 'module x\n', 'a_test.go': ''}, True),
+            'npm-jest': ({'package.json': json.dumps({'name': 'x', 'scripts': {'test': 'jest'}}),
+                          'package-lock.json': '{"lockfileVersion":3}', 'a.test.js': ''}, True),
+            'npm-vitest': (FIXTURES['npm-vitest'], False),
+            'maven': (FIXTURES['maven-single'], False),
+            'python': (FIXTURES['python'], False),
+            'python-unittest': (FIXTURES['python-unittest'], True),
+        }
+        for name, (files, disabled) in cases.items():
+            with self.subTest(name=name):
+                manifest, notes = self.propose(files)
+                self.assertEqual(len(self.repair_notes(notes)), 1 if disabled else 0)
+                self.assertEqual('junitPath' not in manifest['verification']['result'], disabled)
+
+    def test_case_note_states_its_limits(self):
+        files = {'pytest.ini': '', 'tests/test_a.py': 'def test_one(): pass\n'}
+        _, notes = self.propose(files)
+        count = [n for n in notes if 'test functions' in n]
+        self.assertEqual(len(count), 1)
+        for phrase in ('one case per parameter set', '%d KiB' % (init.MAX_READ // 1024),
+                       '%d directories deep' % init.MAX_DEPTH):
+            self.assertIn(phrase, count[0])
+        _, notes = self.propose({'pytest.ini': '', 'tests/test_a.py': ''})
+        self.assertFalse(any('test functions' in n for n in notes))
 
 
 class ValidationTests(unittest.TestCase):
