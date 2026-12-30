@@ -129,14 +129,18 @@ canonical empty fields and `analysisFailures` only:
   reads its own location lines: `ruff check` (`path:line:col: CODE`, and the
   0.12+ form `CODE ...` then ` --> path:line:col`; code
   `^[A-Z]{1,5}[0-9]{1,4}$`), `ruff format --check` (`Would reformat: path`,
-  a whole-file finding with line 0 and no code), `go vet`
+  or the full form's fixed header `unformatted: File would be reformatted`
+  directly followed by ` --> path:line:col`; a whole-file finding with
+  line 0 and no code), `go vet`
   (`path.go:line[:col]:`, no code) and `golangci-lint run`
   (`path:line[:col]: ... (linter)`, code `^[a-z][a-z0-9]{1,31}$`). Only the
   path, positions and code are kept, never the message. A path must be
   inside the analysed workspace and a clean relative path; the verifier then
   keeps it only when **the candidate changed it** (a change that is not a
   deletion) and it holds no secret.
-- **`truncated`**: a location was dropped: a cut or malformed line, a code
+- **`truncated`**: a location was dropped: a cut or malformed line, a
+  ruff header not directly followed by its arrow line (or an arrow without
+  its header), a code
   outside the tool's pattern, a path outside the workspace, not changed by
   the candidate or credential-shaped, or the cap.
 - A command whose tool is unknown, or whose output could not be read, has

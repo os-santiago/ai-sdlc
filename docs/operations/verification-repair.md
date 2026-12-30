@@ -424,7 +424,11 @@ repairable once (issue #1872), through the same route as `candidate-failed`:
 
 **Prevention.** Every generation assignment of a repository with analysis
 carries its commands (`analysis`, omitted otherwise), and the prompt lists
-them as commands verification runs on the candidate. With the repository's
+them as commands verification runs on the candidate. The commands have no
+size room of their own: when they alone would push an assignment over
+`MaxAssignmentBytes`, preparation drops them (the assignment is otherwise
+unchanged) and a repair then names each failed command by its index only.
+With the repository's
 toolchain the generator is told to run them once with `run_shell`; otherwise
 to follow their configuration. Running them in a separate pod after
 generation (like the format step) is not done.

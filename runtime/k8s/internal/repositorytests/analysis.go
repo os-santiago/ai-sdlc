@@ -106,8 +106,12 @@ var (
 	ruffHeader = regexp.MustCompile(`^(\S+) `)
 	ruffArrow  = regexp.MustCompile(`^ *--> ([^\s:]+):([0-9]{1,8}):([0-9]{1,6})$`)
 	ruffCode   = regexp.MustCompile(`^[A-Z]{1,5}[0-9]{1,4}$`)
-	// ruff format --check: one "Would reformat: path" line per file.
-	ruffReformat = regexp.MustCompile(`^Would reformat: (\S+)$`)
+	// ruff format --check: one "Would reformat: path" line per file, or,
+	// in the full output form of recent releases, the fixed header
+	// ruffUnformatted followed by a ruffArrow line (a whole-file finding:
+	// its line and column are dropped with the header).
+	ruffReformat    = regexp.MustCompile(`^Would reformat: (\S+)$`)
+	ruffUnformatted = "unformatted: File would be reformatted"
 	// go vet: "path.go:line[:col]: message", with "vet: " before a type
 	// checking error. Text output names no analyzer, so there is no code.
 	goVetLocated = regexp.MustCompile(`^(?:vet: )?([^\s:]+\.go):([0-9]{1,8})(?::([0-9]{1,6}))?: \S`)
@@ -196,8 +200,8 @@ func (c *analysisCollector) line(text string, cut bool) {
 			c.add(m[1], m[2], m[3], pending, ruffCode)
 			return
 		}
-		if pendingOK && strings.TrimSpace(text) != "" {
-			// A header must be followed by its arrow line.
+		if pendingOK {
+			// A header must be followed directly by its arrow line.
 			c.truncated = true
 		}
 		if m := ruffHeader.FindStringSubmatch(text); m != nil && ruffCode.MatchString(m[1]) {
@@ -206,6 +210,23 @@ func (c *analysisCollector) line(text string, cut bool) {
 	case analysisRuffFormat:
 		if m := ruffReformat.FindStringSubmatch(text); m != nil {
 			c.add(m[1], "", "", "", nil)
+			return
+		}
+		if m := ruffArrow.FindStringSubmatch(text); m != nil {
+			if !pendingOK {
+				// An arrow without the fixed header.
+				c.truncated = true
+				return
+			}
+			c.add(m[1], "", "", "", nil)
+			return
+		}
+		if pendingOK {
+			// The header must be followed directly by its arrow line.
+			c.truncated = true
+		}
+		if text == ruffUnformatted {
+			c.pending, c.pendingOK = "", true
 		}
 	case analysisGoVet:
 		if m := goVetLocated.FindStringSubmatch(text); m != nil {
@@ -291,7 +312,9 @@ func (r Runner) AnalyzeWithFindings(ctx context.Context) ([]int, *AnalysisFindin
 			output.flush()
 			entry.Findings = append(entry.Findings, collector.findings...)
 			room -= len(collector.findings)
-			found.Truncated = found.Truncated || collector.truncated
+			// A header still awaiting its arrow line at the end of the
+			// output is a location the reader lost.
+			found.Truncated = found.Truncated || collector.truncated || collector.pendingOK
 		}
 		found.Commands = append(found.Commands, entry)
 	}

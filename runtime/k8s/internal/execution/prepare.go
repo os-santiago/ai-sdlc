@@ -298,15 +298,12 @@ func prepare(ctx context.Context, db *store.DB, load PreparationLoader, claim st
 		(c.ExternalReview != nil && assignment.TreeSHA256 != c.ExternalReview.StartTreeSHA256) {
 		return Prepared{}, ErrAuthority
 	}
-	raw, err := json.Marshal(assignment)
-	if err != nil {
-		return Prepared{}, ErrAuthority
-	}
 	current, _, after, err := preparationProof(ctx, db, load, claim)
 	if err != nil || current.ID() != c.ID() || !bytes.Equal(after.Profile, in.Profile) || !bytes.Equal(after.ADev, in.ADev) {
 		return Prepared{}, ErrAuthority
 	}
-	if _, err = executor.ParseAssignment(raw, workspacebundle.Digest(raw), time.Now()); err != nil || ctx.Err() != nil {
+	raw, err := encodeAssignment(&assignment, time.Now())
+	if err != nil || ctx.Err() != nil {
 		return Prepared{}, ErrAuthority
 	}
 	return Prepared{assignment: raw, source: source, originalSource: originalSource, profile: in.Profile, adev: in.ADev, claim: claim, projectSHA256: in.Policy.ProjectSHA256}, nil
@@ -335,6 +332,30 @@ func addRepositoryContext(a *executor.Assignment, projectSHA256 string) error {
 	a.TestExclusions = TestExclusionsOf(m)
 	a.Analysis = analysisOf(m)
 	return nil
+}
+
+// encodeAssignment encodes a prepared assignment and checks it as the worker
+// will (executor.ParseAssignment). The analysis commands are informative
+// context with no room of their own beyond MaxAssignmentBytes: when an
+// assignment that is valid without them is refused with them (only its size
+// can make that happen, since the reviewed manifest already validated each
+// command), they are dropped, so the context never stops a generation that
+// fitted before issue #1872. A repair without them names each failed command
+// by its index alone.
+func encodeAssignment(a *executor.Assignment, now time.Time) ([]byte, error) {
+	raw, err := json.Marshal(a)
+	if err != nil {
+		return nil, err
+	}
+	if _, err = executor.ParseAssignment(raw, workspacebundle.Digest(raw), now); err == nil || a.Analysis == nil {
+		return raw, err
+	}
+	a.Analysis = nil
+	if raw, err = json.Marshal(a); err != nil {
+		return nil, err
+	}
+	_, err = executor.ParseAssignment(raw, workspacebundle.Digest(raw), now)
+	return raw, err
 }
 
 // analysisOf is the static analysis a generation states (issue #1872): the

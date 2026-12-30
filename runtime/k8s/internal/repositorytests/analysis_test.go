@@ -107,6 +107,20 @@ func TestAnalysisCollectorKeepsOnlyKnownToolLocations(t *testing.T) {
 			"Would reformat: " + ws + "/tests/test_words.py",
 			"2 files would be reformatted, 9 files already formatted",
 		}, []failuresummary.AnalysisFinding{{Path: "src/words.py"}, {Path: "tests/test_words.py"}}, false},
+		"ruff format check full output": {analysisRuffFormat, []string{
+			"unformatted: File would be reformatted",
+			" --> src/words.py:1:1",
+			"",
+			"unformatted: File would be reformatted",
+			" --> " + ws + "/tests/test_words.py:3:1",
+			"2 files would be reformatted, 9 files already formatted",
+		}, []failuresummary.AnalysisFinding{{Path: "src/words.py"}, {Path: "tests/test_words.py"}}, false},
+		"ruff format arrow without its header": {analysisRuffFormat, []string{
+			"F401 something",
+			" --> src/words.py:1:1",
+			"unformatted: File would be reformatted",
+			"Would reformat: src/other.py",
+		}, []failuresummary.AnalysisFinding{{Path: "src/other.py"}}, true},
 		"go vet": {analysisGoVet, []string{
 			"# example.com/project/words",
 			"./words/count.go:12:2: fmt.Printf format %d has arg x of wrong type string",
@@ -243,6 +257,24 @@ func TestRunnerAnalyzeWithFindingsReadsFailingKnownTools(t *testing.T) {
 	}
 	if _, err := ParseRun(Run{Analysis: codes, AnalysisFindings: found}.Encode()); err != nil {
 		t.Fatal("capped findings must parse", err)
+	}
+	// ruff format's full output: the fixed header and its arrow line give a
+	// whole-file finding; a header left without its arrow at the end of the
+	// output is a lost location, so the findings are truncated.
+	full := fakeTool(t, "ruff", "unformatted: File would be reformatted\n --> src/words.py:1:1", 1)
+	cut := fakeTool(t, "ruff", "unformatted: File would be reformatted\n --> src/words.py:1:1\nunformatted: File would be reformatted", 1)
+	for name, c := range map[string]struct {
+		tool      string
+		truncated bool
+	}{"full": {full, false}, "header left at the end": {cut, true}} {
+		r.Verification.Analysis = &project.Analysis{Commands: [][]string{{c.tool, "format", "--check", "."}}, TimeoutSeconds: 30}
+		_, found, err = r.AnalyzeWithFindings(context.Background())
+		want := &AnalysisFindings{Commands: []failuresummary.AnalysisFailure{
+			{Command: 0, ExitCode: 1, Findings: []failuresummary.AnalysisFinding{{Path: "src/words.py"}}},
+		}, Truncated: c.truncated}
+		if err != nil || !reflect.DeepEqual(found, want) {
+			t.Fatalf("%s: %+v %v", name, found, err)
+		}
 	}
 }
 
