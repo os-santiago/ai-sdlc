@@ -91,3 +91,13 @@ func ApproveRepairReviewForTest(t *testing.T, f RepairFixtureForTest, id string)
 	}
 	return passed
 }
+
+// An external review repair child follows the published candidate, which is
+// attempt 3 after two repairs (issue #1876), for at most three rounds: the
+// signed command, the reservation (store) and the table check (0112) all
+// admit attempt 6.
+func TestExternalReviewAttemptFollowsTwoRepairs(t *testing.T) {
+	if MaxRepairAttempt != 3 || MaxExternalReviewAttempt != 6 {
+		t.Fatal("attempt bounds", MaxRepairAttempt, MaxExternalReviewAttempt)
+	}
+}

@@ -288,8 +288,10 @@ each is omitted from the installer's argv when absent:
   installation gets `per-kind` and a later `up` keeps the recorded budget,
   so an existing installation's generation profile and digest never change
   silently. To switch an existing installation, add the field and run `up`
-  again: no `openshift down` or reinstallation is needed, and work already in
-  flight keeps the budget it was signed under.
+  again: no `openshift down` or reinstallation is needed. The switch is not
+  retroactive: a repair that work already in flight still needs is not
+  derived after it (the work stops safely, `stale`), so switch when no work
+  is in flight.
 - Sizes, waits, quotas and pins keep the installer's defaults when absent.
   Each requires the feature it refines, and its range is checked before
   anything runs:

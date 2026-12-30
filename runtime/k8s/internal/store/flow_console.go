@@ -281,6 +281,11 @@ type FlowRepairDecision struct {
 	VerificationID string
 	Outcome        string
 	CreatedAt      time.Time
+	// RepairedKind is the repair kind the refused candidate was itself
+	// derived by ("verification" or "review"), or "" for an original
+	// (execution_repairs of the candidate, read with the decision, so a
+	// lineage row older than the read window still counts; issue #1876).
+	RepairedKind string
 }
 
 // FlowReviewRepairDecision is one review repair decision (0112, issue
@@ -291,6 +296,8 @@ type FlowReviewRepairDecision struct {
 	ReviewID  string
 	Outcome   string
 	CreatedAt time.Time
+	// RepairedKind is as in FlowRepairDecision.
+	RepairedKind string
 }
 
 type FlowEffect struct {
@@ -548,11 +555,15 @@ func ReadFlowJournal(ctx context.Context, db *DB, since time.Time, limit int) (F
 	if readable["execution_repairs"] {
 		r.repairs(&j)
 	}
+	repaired := repairedKindNone
+	if readable["execution_repairs"] {
+		repaired = repairedKindOf
+	}
 	if readable["verification_repair_handoffs"] {
-		r.repairDecisions(&j)
+		r.repairDecisions(&j, repaired)
 	}
 	if readable["review_repair_handoffs"] {
-		r.reviewRepairDecisions(&j)
+		r.reviewRepairDecisions(&j, repaired)
 	}
 	if readable["verification_stops"] {
 		r.verificationStops(&j)
@@ -999,12 +1010,21 @@ func (r *flowReader) repairs(j *FlowJournal) {
 	})
 }
 
-func (r *flowReader) repairDecisions(j *FlowJournal) {
-	r.query(`SELECT r.work_item_uuid::text,r.attempt,r.repository,h.verification_id,h.outcome,h.created_at
+// repairedKindOf is the repair kind of the refused candidate (alias r) from
+// its own lineage row, whatever its age; repairedKindNone stands in when the
+// console cannot read execution_repairs.
+const (
+	repairedKindOf = `COALESCE((SELECT CASE WHEN x.parent_verification_id IS NULL THEN 'review' ELSE 'verification' END
+ FROM execution_repairs x WHERE x.child_request_id=r.id),'')`
+	repairedKindNone = `''`
+)
+
+func (r *flowReader) repairDecisions(j *FlowJournal, repaired string) {
+	r.query(`SELECT r.work_item_uuid::text,r.attempt,r.repository,h.verification_id,h.outcome,h.created_at,`+repaired+`
  FROM verification_repair_handoffs h JOIN verification_requests v ON v.id=h.verification_id JOIN execution_requests r ON r.id=v.candidate_id
  WHERE h.created_at>=$1 ORDER BY h.created_at DESC LIMIT $2`, func(rows *sql.Rows) error {
 		var v FlowRepairDecision
-		if err := rows.Scan(&v.WorkItem, &v.Attempt, &v.Repository, &v.VerificationID, &v.Outcome, &v.CreatedAt); err != nil {
+		if err := rows.Scan(&v.WorkItem, &v.Attempt, &v.Repository, &v.VerificationID, &v.Outcome, &v.CreatedAt, &v.RepairedKind); err != nil {
 			return err
 		}
 		j.RepairDecisions = append(j.RepairDecisions, v)
@@ -1012,12 +1032,12 @@ func (r *flowReader) repairDecisions(j *FlowJournal) {
 	})
 }
 
-func (r *flowReader) reviewRepairDecisions(j *FlowJournal) {
-	r.query(`SELECT r.work_item_uuid::text,r.attempt,r.repository,h.review_id,h.outcome,h.created_at
+func (r *flowReader) reviewRepairDecisions(j *FlowJournal, repaired string) {
+	r.query(`SELECT r.work_item_uuid::text,r.attempt,r.repository,h.review_id,h.outcome,h.created_at,`+repaired+`
  FROM review_repair_handoffs h JOIN review_runs v ON v.id=h.review_id JOIN execution_requests r ON r.id=v.candidate_id
  WHERE h.created_at>=$1 ORDER BY h.created_at DESC LIMIT $2`, func(rows *sql.Rows) error {
 		var v FlowReviewRepairDecision
-		if err := rows.Scan(&v.WorkItem, &v.Attempt, &v.Repository, &v.ReviewID, &v.Outcome, &v.CreatedAt); err != nil {
+		if err := rows.Scan(&v.WorkItem, &v.Attempt, &v.Repository, &v.ReviewID, &v.Outcome, &v.CreatedAt, &v.RepairedKind); err != nil {
 			return err
 		}
 		j.ReviewRepairDecisions = append(j.ReviewRepairDecisions, v)

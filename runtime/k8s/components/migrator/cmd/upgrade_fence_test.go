@@ -75,6 +75,7 @@ func upgradeProtocolFixture(t *testing.T, schema ...int) (*store.DB, string, str
 		// allowance keys, 0044's external attempt check, and the observer's
 		// review repair hand-off policy).
 		if _, err = db.Pool.ExecContext(ctx, `DROP POLICY flow_console_reader ON public.review_repair_handoffs;
+DROP POLICY stop_feedback_reader ON public.review_repair_handoffs;
 ALTER TABLE public.external_repair_executions DROP CONSTRAINT external_repair_executions_attempt_check;
 ALTER TABLE public.external_repair_executions ADD CONSTRAINT external_repair_executions_attempt_check CHECK (attempt BETWEEN 2 AND 5);
 DROP INDEX public.execution_repairs_one_review;

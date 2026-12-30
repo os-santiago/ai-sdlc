@@ -252,6 +252,7 @@ var stopFeedbackCandidateQuery = `WITH stops AS (
   AND (v.reason='` + ReviewCriterionConflict + `' OR v.reason IN (` + stopFeedbackReviewStoppedReasons + `) OR (v.reason='request-changes'
    AND NOT EXISTS(SELECT 1 FROM execution_repairs x WHERE x.parent_review_id=v.id)
    AND (` + stopFeedbackSpentChild("x.parent_review_id") + `
+    OR ` + stopFeedbackPerKindReviewDecided + `
     OR r.expires_at<=clock_timestamp())))
   AND NOT EXISTS(SELECT 1 FROM external_repair_executions xr WHERE xr.child_request_id=r.id)
   AND GREATEST(v.created_at,v.claim_until)<=clock_timestamp()-$2::bigint*interval '1 second' AND GREATEST(v.created_at,v.claim_until)>clock_timestamp()-$4::bigint*interval '1 second'
@@ -275,6 +276,15 @@ var stopFeedbackReviewStoppedReasons = "'" + strings.Join(ReviewStoppedReasons, 
 // 0049).
 var stopFeedbackVerificationDecided = `(` + stopFeedbackSpentChild("x.parent_verification_id") + `
    OR EXISTS(SELECT 1 FROM verification_repair_handoffs vh WHERE vh.verification_id=v.id AND vh.outcome<>'forwarded'))`
+
+// stopFeedbackPerKindReviewDecided holds for a request for changes (alias
+// v) of a per-kind first repair's candidate (alias r, a budget-2 child that
+// could still get the review repair) once the verifier recorded a terminal
+// outcome for its review repair hand-off (issue #1876), as
+// stopFeedbackVerificationDecided does for verification. An original's or
+// a shared-budget child's request for changes is decided as before.
+const stopFeedbackPerKindReviewDecided = `(EXISTS(SELECT 1 FROM execution_repairs x WHERE x.child_request_id=r.id AND x.repair_budget=2)
+     AND EXISTS(SELECT 1 FROM review_repair_handoffs rh WHERE rh.review_id=v.id AND rh.outcome<>'forwarded'))`
 
 // stopFeedbackSpentChild holds when the candidate (alias r) is a repair child
 // that no repair of the refusal's kind can follow: it was derived under the

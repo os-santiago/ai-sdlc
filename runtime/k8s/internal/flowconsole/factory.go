@@ -1773,10 +1773,18 @@ func reviewFindingsOf(f FactoryFlow, lane []flowevent.Event) *FactoryReviewFindi
 	if f.Station == "repair" && f.Decided.Stage == "review" && f.Decided.Step == "repair" {
 		// A review refusal whose repair budget was spent (issue #1876)
 		// ends at its repair decision; the findings are the failed review
-		// verdict of the same attempt it follows.
+		// verdict of the same work item and attempt it follows (another
+		// work item of the issue may share the attempt number).
 		decided = ""
+		item := ""
 		for _, e := range lane {
-			if e.Stage == "review" && e.Step == "verdict" && e.Kind == flowevent.KindFailed && e.Attempt == f.Decided.Attempt && !e.Time.After(f.Decided.Time) {
+			if e.ID == f.Decided.ID {
+				item = e.WorkItem
+			}
+		}
+		for _, e := range lane {
+			if item != "" && e.WorkItem == item && e.Stage == "review" && e.Step == "verdict" && e.Kind == flowevent.KindFailed &&
+				e.Attempt == f.Decided.Attempt && !e.Time.After(f.Decided.Time) {
 				decided = e.ID
 			}
 		}

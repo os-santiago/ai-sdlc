@@ -330,7 +330,7 @@ func TestUpgradeObservationDetectsPartialMigrationWithoutClaimingRollback(t *tes
  AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='verification_repair_feedback_missing_tests_empty') LIKE '%candidate-analysis%'
  AND EXISTS(SELECT 1 FROM pg_constraint WHERE conname='execution_repairs_pkey')
  AND NOT EXISTS(SELECT 1 FROM information_schema.columns WHERE table_name='execution_repairs' AND column_name='repair_budget')
- AND NOT EXISTS(SELECT 1 FROM pg_policy WHERE polname='flow_console_reader' AND polrelid='public.review_repair_handoffs'::regclass)`).Scan(&finalFileAbsent); err != nil || !finalFileAbsent {
+ AND NOT EXISTS(SELECT 1 FROM pg_policy WHERE polname IN ('flow_console_reader','stop_feedback_reader') AND polrelid='public.review_repair_handoffs'::regclass)`).Scan(&finalFileAbsent); err != nil || !finalFileAbsent {
 		t.Fatal("failed file DDL did not roll back", err)
 	}
 	// Exercise the committed 0082 checks, which 0083 validated.

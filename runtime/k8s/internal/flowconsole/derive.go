@@ -79,9 +79,6 @@ type deriver struct {
 	out    []flowevent.Event
 	// cleared maps a quarantined delivery run to its operator clear (0064).
 	cleared map[string]time.Time
-	// chains maps a work item to its repair children's kinds by attempt
-	// (issue #1876), to name the repairs a refusal's budget was spent on.
-	chains map[string]map[int]string
 }
 
 // Derive maps one journal read to flow events. It is pure and deterministic:
@@ -97,7 +94,6 @@ func Derive(j store.FlowJournal, options DeriveOptions) []flowevent.Event {
 	d.intake(j.Intake)
 	d.intakeHolds(j.IntakeHolds)
 	d.workItems(j.WorkItems)
-	d.chains = repairChains(j.Executions, repairKinds(j.Repairs))
 	d.executions(j.Executions, group(j.ExecutionEffects), groupCalls(j.ModelCalls), groupTools(j.ToolCalls), repairKinds(j.Repairs))
 	d.verdicts("verification", j.Verifications, group(j.VerificationEffects), nil, successors(j.Reviews))
 	d.repairDecisions(j.RepairDecisions)
@@ -614,40 +610,25 @@ func repairKinds(rows []store.FlowRepair) map[string]string {
 	return out
 }
 
-// repairChains maps each work item to the kind of each of its repair child
-// generations by attempt (2, and 3 under the per-kind repair budget).
-func repairChains(rows []store.FlowExecution, kinds map[string]string) map[string]map[int]string {
-	out := map[string]map[int]string{}
-	for _, r := range rows {
-		kind, ok := kinds[r.ID]
-		if !ok || r.Attempt < 2 {
-			continue
-		}
-		if out[r.WorkItem] == nil {
-			out[r.WorkItem] = map[int]string{}
-		}
-		out[r.WorkItem][r.Attempt] = kind
-	}
-	return out
-}
-
 // spentRepairs names the repairs that spent the repair budget of a refused
-// attempt: the kinds of its work item's repair children up to that attempt,
-// in attempt order and joined by ":" (verification, review, or
-// verification:review after two repairs). It is "" when the attempt is no
-// repair child.
-func (d *deriver) spentRepairs(workItem string, attempt int) string {
-	chain := d.chains[workItem]
-	if chain[attempt] == "" {
+// candidate (issue #1876) from the candidate's own repair kind (repaired,
+// "" for an original) and attempt, in attempt order and joined by ":": a
+// first repair (attempt 2) spent its own kind; a second repair (attempt 3)
+// always follows a repair of the other kind (the database admits no other
+// chain, 0112), so it spent both, the other kind first. It is "" for an
+// original, whose refusal spent nothing.
+func spentRepairs(repaired string, attempt int) string {
+	switch {
+	case repaired != "verification" && repaired != "review":
 		return ""
+	case attempt == 3 && repaired == "review":
+		return "verification:review"
+	case attempt == 3:
+		return "review:verification"
+	case attempt == 2:
+		return repaired
 	}
-	var kinds []string
-	for a := 2; a <= attempt; a++ {
-		if chain[a] != "" {
-			kinds = append(kinds, chain[a])
-		}
-	}
-	return strings.Join(kinds, ":")
+	return ""
 }
 
 // repairDecision renders one terminal or forwarded repair decision on the
@@ -658,7 +639,7 @@ func (d *deriver) spentRepairs(workItem string, attempt int) string {
 // refusal of a repaired candidate is named repair-budget-spent, with the
 // repairs that spent the budget (attribute spent), when the refused attempt
 // is a repair child (issue #1876); the status attribute keeps the outcome.
-func (d *deriver) repairDecision(l link, stage, outcome string, at time.Time, key string) {
+func (d *deriver) repairDecision(l link, stage, outcome, repaired string, at time.Time, key string) {
 	kind, diagnostic := flowevent.KindStoppedSafely, outcome
 	var extra []string
 	switch outcome {
@@ -666,7 +647,7 @@ func (d *deriver) repairDecision(l link, stage, outcome string, at time.Time, ke
 		kind, diagnostic = flowevent.KindProgressed, ""
 	case "terminal-rejection":
 		kind = flowevent.KindFailed
-		if spent := d.spentRepairs(l.workItem, l.attempt); spent != "" {
+		if spent := spentRepairs(repaired, l.attempt); spent != "" {
 			diagnostic = RepairBudgetSpent
 			extra = []string{"spent", spent}
 		}
@@ -854,7 +835,7 @@ func traceAttribute(stored string) string {
 // stale).
 func (d *deriver) repairDecisions(rows []store.FlowRepairDecision) {
 	for _, r := range rows {
-		d.repairDecision(d.link(r.FlowLink), "verification", r.Outcome, r.CreatedAt, r.VerificationID)
+		d.repairDecision(d.link(r.FlowLink), "verification", r.Outcome, r.RepairedKind, r.CreatedAt, r.VerificationID)
 	}
 }
 
@@ -867,10 +848,10 @@ func (d *deriver) repairDecisions(rows []store.FlowRepairDecision) {
 func (d *deriver) reviewRepairDecisions(rows []store.FlowReviewRepairDecision) {
 	for _, r := range rows {
 		l := d.link(r.FlowLink)
-		if r.Outcome != "terminal-rejection" || d.spentRepairs(l.workItem, l.attempt) == "" {
+		if r.Outcome != "terminal-rejection" || spentRepairs(r.RepairedKind, l.attempt) == "" {
 			continue
 		}
-		d.repairDecision(l, "review", r.Outcome, r.CreatedAt, r.ReviewID)
+		d.repairDecision(l, "review", r.Outcome, r.RepairedKind, r.CreatedAt, r.ReviewID)
 	}
 }
 

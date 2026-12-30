@@ -26,9 +26,10 @@
 -- External review repair rounds start one attempt later after two repairs:
 -- their attempt check admits 6 (3 plus the unchanged 3 rounds).
 --
--- The flow console observer gains an inert SELECT policy on the review
--- repair hand-offs, so it can name a review refusal whose repair budget was
--- spent; role provisioning grants its columns.
+-- The flow console observer and the stop feedback sender (release manager)
+-- gain inert SELECT policies on the review repair hand-offs, so they can
+-- name a review refusal whose repair budget was spent and recognize a
+-- terminal one; role provisioning grants their columns.
 ALTER TABLE repair_model_budgets DROP CONSTRAINT repair_model_budgets_work_item_uuid_fkey;
 ALTER TABLE repair_model_budgets DROP CONSTRAINT repair_model_budgets_pkey;
 ALTER TABLE repair_model_budgets ALTER COLUMN work_item_uuid SET NOT NULL;
@@ -58,3 +59,11 @@ ALTER TABLE external_repair_executions DROP CONSTRAINT external_repair_execution
 ALTER TABLE external_repair_executions ADD CONSTRAINT external_repair_executions_attempt_check CHECK (attempt BETWEEN 2 AND 6);
 
 CREATE POLICY flow_console_reader ON review_repair_handoffs FOR SELECT USING (current_user = 'aisdlc_flow_console');
+
+-- Stop feedback recognizes a terminal review repair hand-off of a per-kind
+-- first repair's candidate at once, as 0088 does for verification: such a
+-- candidate can still get the review repair, so only the verifier's terminal
+-- decision (or the candidate's expiry) makes its review refusal final. The
+-- policy is SELECT-only and grants nothing by itself: role provisioning
+-- grants only review_id and outcome, never the hand-off's payload.
+CREATE POLICY stop_feedback_reader ON review_repair_handoffs FOR SELECT USING (current_user = 'aisdlc_release_manager');

@@ -85,10 +85,15 @@ configuration) selects how many repairs an issue gets. It requires
   `"repairBudget": "per-kind"` in `install`) once with
   `--repair-budget per-kind`; `shared` switches back. The generation profile
   and its digest change in place, the components reload it, and no
-  reinstallation is needed. The change is **not retroactive**: a work item
-  keeps the budget of the profile its original generation was signed under,
-  so work in flight keeps the shared budget and new work gets the per-kind
-  one. Schema 112 (`0112_per_kind_repair_budget.sql`) and matching images are
+  reinstallation is needed. The change is **not retroactive** and does not
+  carry the old budget over: a repair derives only under the profile its
+  original generation was signed under, so a repair that work in flight
+  would still need after the switch is not derived: its hand-off is
+  recorded `stale` (`terminal-rejection` when the new budget no longer
+  allows that repair at all), and the work stops safely without a repair,
+  failing closed.
+  Switch when no work is in flight (let active work finish first); new work
+  gets the new budget. Schema 112 (`0112_per_kind_repair_budget.sql`) and matching images are
   required; an upgrade applies the migration before the profile can be
   switched (an older image refuses a `maxRepairs: 2` profile, failing closed).
 - **Bounds.** Each bound of a single repair still holds for each repair:
@@ -109,8 +114,8 @@ configuration) selects how many repairs an issue gets. It requires
   `terminal-rejection`, and the orchestrator closes the work through the
   signed stop, as before. The flow console names that stop
   `repair-budget-spent`, with the repairs that spent the budget in the
-  attribute `spent` (`verification`, `review`, or `verification:review` in
-  attempt order), on the verification or review stage that refused it
+  attribute `spent` (`verification`, `review`, `verification:review` or
+  `review:verification`, in attempt order), on the verification or review stage that refused it
   ([flow console](#flow-console)).
 - **Model upstream runtime transition.** The reviewed transition
   (`tools/model_upstream_runtime_upgrade.py`) still requires `maxRepairs: 1`
@@ -1526,8 +1531,8 @@ A repair child that ended without a change stops with diagnostic
 When a repaired candidate is refused and the [repair budget](#repair-budgets)
 is spent, the decision is named `repair-budget-spent` (status
 `terminal-rejection`) with the attribute `spent` (the repairs that spent the
-budget, in attempt order: `verification`, `review` or
-`verification:review`); a review refusal whose budget is spent shows the same
+budget, in attempt order: `verification`, `review`, `verification:review`
+or `review:verification`); a review refusal whose budget is spent shows the same
 `review` event with step `repair`. The flow ends at the repair station with
 that cause, and its trigger is that latest refusal (the child's own decide
 reason, or the review's verdict), not the refusal that started the repair.

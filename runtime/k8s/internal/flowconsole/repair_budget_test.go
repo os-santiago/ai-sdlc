@@ -11,6 +11,20 @@ import (
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/store"
 )
 
+// spentRepairs is the attempt order of the kinds that spent the budget.
+func TestSpentRepairsIsTheChainInAttemptOrder(t *testing.T) {
+	for _, c := range []struct {
+		repaired string
+		attempt  int
+		want     string
+	}{{"", 1, ""}, {"", 3, ""}, {"verification", 2, "verification"}, {"review", 2, "review"},
+		{"review", 3, "verification:review"}, {"verification", 3, "review:verification"}, {"review", 4, ""}, {"other", 2, ""}} {
+		if got := spentRepairs(c.repaired, c.attempt); got != c.want {
+			t.Fatalf("spentRepairs(%q, %d) = %q, want %q", c.repaired, c.attempt, got, c.want)
+		}
+	}
+}
+
 // repairBudgetJournal is a work item whose original candidate was refused
 // by verification and repaired (attempt 2), whose repair was refused by
 // review and repaired again (attempt 3, per-kind budget, issue #1876), and
@@ -48,8 +62,8 @@ func repairBudgetJournal() (store.FlowJournal, time.Time) {
 		RepairDecisions:     []store.FlowRepairDecision{{FlowLink: link(1), VerificationID: "verification-1", Outcome: "forwarded", CreatedAt: at(4)}},
 		Reviews:             []store.FlowVerdict{verdict("review-2", "execution-2", 2, "failed", "request-changes", 10), third},
 		ReviewRepairDecisions: []store.FlowReviewRepairDecision{
-			{FlowLink: link(2), ReviewID: "review-2", Outcome: "forwarded", CreatedAt: at(12)},
-			{FlowLink: link(3), ReviewID: "review-3", Outcome: "terminal-rejection", CreatedAt: at(24)},
+			{FlowLink: link(2), ReviewID: "review-2", Outcome: "forwarded", CreatedAt: at(12), RepairedKind: "verification"},
+			{FlowLink: link(3), ReviewID: "review-3", Outcome: "terminal-rejection", CreatedAt: at(24), RepairedKind: "review"},
 		},
 	}, base
 }
@@ -102,12 +116,37 @@ func TestSpentRepairBudgetIsNamed(t *testing.T) {
 	if f.ReviewFindings == nil || len(f.ReviewFindings.Findings) != 1 || f.ReviewFindings.Findings[0] != (FactoryFinding{"missing-test", "major"}) {
 		t.Fatalf("findings %+v", f.ReviewFindings)
 	}
+	// Findings come from the decision's own work item: a replaced work item
+	// of the issue whose late verdict at the same attempt falls between the
+	// verdict and the decision is not read.
+	other := j
+	otherLink := store.FlowLink{WorkItem: "8f9a2c1e-3b4d-4e5f-8a6b-7c8d9e0f1a91", Attempt: 3, Repository: "example/app"}
+	late := store.FlowVerdict{ID: "review-other", FlowLink: otherLink, State: "failed", Reason: "request-changes", Cleanup: "complete",
+		CreatedAt: base.Add(23 * time.Minute), ExpiresAt: base.Add(53 * time.Minute), Candidate: "execution-other",
+		Findings: []reviewresult.Finding{{Criterion: 0, Category: "regression", Severity: "blocking"}}}
+	other.Reviews = append(append([]store.FlowVerdict(nil), j.Reviews...), late)
+	other.WorkItems = []store.FlowWorkItem{
+		{UUID: otherLink.WorkItem, Repository: "example/app", Issues: []int{7}, Status: "failed", CreatedAt: base.Add(-time.Hour), UpdatedAt: base.Add(-time.Hour)},
+		{UUID: j.Executions[0].WorkItem, Repository: "example/app", Issues: []int{7}, Status: "running", CreatedAt: base, UpdatedAt: base},
+	}
+	if f := failedFlow(t, Factory(Derive(other, DeriveOptions{}), Status{}, base.Add(time.Hour))); f.ReviewFindings == nil ||
+		len(f.ReviewFindings.Findings) != 1 || f.ReviewFindings.Findings[0] != (FactoryFinding{"missing-test", "major"}) {
+		t.Fatalf("findings from another work item %+v", f.ReviewFindings)
+	}
+	// The decision names the spent chain from its own candidate's lineage,
+	// even when the earlier attempts' executions and repair rows fall
+	// outside the read window.
+	windowed := j
+	windowed.Executions, windowed.Repairs = j.Executions[2:], nil
+	if review := repairEvents(Derive(windowed, DeriveOptions{}), "review"); len(review) != 1 || review[0].Attributes["spent"] != "verification:review" {
+		t.Fatalf("windowed decision %+v", review)
+	}
 	// A verification refusal of the second repair names the same spent
 	// chain.
 	j.Reviews, j.ReviewRepairDecisions = j.Reviews[:1], j.ReviewRepairDecisions[:1]
 	j.Verifications[2].State, j.Verifications[2].Reason = "failed", "candidate-failed"
 	j.RepairDecisions = append(j.RepairDecisions, store.FlowRepairDecision{FlowLink: j.Verifications[2].FlowLink, VerificationID: "verification-3",
-		Outcome: "terminal-rejection", CreatedAt: base.Add(20 * time.Minute)})
+		Outcome: "terminal-rejection", CreatedAt: base.Add(20 * time.Minute), RepairedKind: "review"})
 	verification := repairEvents(Derive(j, DeriveOptions{}), "verification")
 	if len(verification) != 2 || verification[1].Diagnostic != RepairBudgetSpent || verification[1].Attributes["spent"] != "verification:review" ||
 		verification[0].Kind != flowevent.KindProgressed || verification[0].Diagnostic != "" {
@@ -124,7 +163,8 @@ func TestSharedRepairBudgetSpentAndOtherOutcomes(t *testing.T) {
 	j.Executions, j.Repairs = j.Executions[:2], j.Repairs[:1]
 	j.Verifications = j.Verifications[:2]
 	j.Reviews = j.Reviews[:1]
-	j.ReviewRepairDecisions = []store.FlowReviewRepairDecision{{FlowLink: j.Reviews[0].FlowLink, ReviewID: "review-2", Outcome: "terminal-rejection", CreatedAt: j.Reviews[0].CreatedAt.Add(time.Minute)}}
+	j.ReviewRepairDecisions = []store.FlowReviewRepairDecision{{FlowLink: j.Reviews[0].FlowLink, ReviewID: "review-2", Outcome: "terminal-rejection",
+		CreatedAt: j.Reviews[0].CreatedAt.Add(time.Minute), RepairedKind: "verification"}}
 	review := repairEvents(Derive(j, DeriveOptions{}), "review")
 	if len(review) != 1 || review[0].Diagnostic != RepairBudgetSpent || review[0].Attributes["spent"] != "verification" {
 		t.Fatalf("shared budget spent %+v", review)
@@ -137,7 +177,7 @@ func TestSharedRepairBudgetSpentAndOtherOutcomes(t *testing.T) {
 	}
 	// An original's refusal is not a spent budget.
 	j.ReviewRepairDecisions[0].Outcome = "terminal-rejection"
-	j.ReviewRepairDecisions[0].FlowLink = j.Executions[0].FlowLink
+	j.ReviewRepairDecisions[0].FlowLink, j.ReviewRepairDecisions[0].RepairedKind = j.Executions[0].FlowLink, ""
 	if review := repairEvents(Derive(j, DeriveOptions{}), "review"); len(review) != 0 {
 		t.Fatalf("original shown %+v", review)
 	}
