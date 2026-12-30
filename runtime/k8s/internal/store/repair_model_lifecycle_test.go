@@ -122,9 +122,10 @@ func TestRepairRecoveryStopsOnlyItsOwnAttempt(t *testing.T) {
 		t.Fatal(err)
 	}
 	ref := modelReserve(t, worker, a, 1)
-	if err := worker.ExpireExecutionClaims(context.Background()); err != nil {
-		t.Fatal(err)
-	}
+	// No request of this test is due yet, so there is no handled signal:
+	// run every bounded pass so the check holds after recovery has reached
+	// all requests, not only the first 32 of the shared database.
+	expireExecutionClaimsUntil(t, worker, func() bool { return false })
 	var state, original string
 	if err := db.Pool.QueryRow(`SELECT state FROM model_calls WHERE allocation_id=$1 AND sequence=1`, ref.AllocationID).Scan(&state); err != nil || state != "reserved" {
 		t.Fatal("old parent recovery touched child call", err)
@@ -132,9 +133,13 @@ func TestRepairRecoveryStopsOnlyItsOwnAttempt(t *testing.T) {
 	if _, err := db.Pool.Exec(`UPDATE execution_requests SET claim_until=clock_timestamp()-interval '1 second' WHERE id=$1`, l.Claim.ID); err != nil {
 		t.Fatal(err)
 	}
-	if err := worker.ExpireExecutionClaims(context.Background()); err != nil {
-		t.Fatal(err)
-	}
+	expireExecutionClaimsUntil(t, worker, func() bool {
+		var request string
+		if err := db.Pool.QueryRow(`SELECT state FROM execution_requests WHERE id=$1`, l.Claim.ID).Scan(&request); err != nil {
+			t.Fatal(err)
+		}
+		return request != "claimed"
+	})
 	if err := db.Pool.QueryRow(`SELECT r.state,b.stop_reason FROM repair_model_budgets r JOIN model_budgets b USING(work_item_uuid) WHERE work_item_uuid=$1`, b.WorkItem).Scan(&state, &original); err != nil || state != "stopped" || original != "candidate-captured" {
 		t.Fatal("child recovery changed root or failed to stop", err)
 	}

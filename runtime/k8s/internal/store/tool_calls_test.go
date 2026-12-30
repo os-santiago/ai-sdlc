@@ -187,6 +187,23 @@ func TestToolCallRequiresALiveClaimedExecution(t *testing.T) {
 	}
 }
 
+// expireExecutionClaimsUntil runs recovery passes until handled reports the
+// caller's request done, as the reconciler drains its backlog over passes.
+// Recovery takes at most 32 requests per pass and the package's tests share
+// one database, so other tests' requests can fill a single pass. The callers
+// assert the outcome; a request still unhandled after the bound fails there.
+func expireExecutionClaimsUntil(t *testing.T, worker *DB, handled func() bool) {
+	t.Helper()
+	for pass := 0; pass < 20; pass++ {
+		if err := worker.ExpireExecutionClaims(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if handled() {
+			return
+		}
+	}
+}
+
 func TestExecutionRecoveryAbandonsStartedToolCalls(t *testing.T) {
 	for _, ending := range []string{
 		// The claim expired while the tool ran.
@@ -208,17 +225,10 @@ func TestExecutionRecoveryAbandonsStartedToolCalls(t *testing.T) {
 		if _, err := db.Pool.Exec(ending, request); err != nil {
 			t.Fatal(err)
 		}
-		// Recovery takes at most 32 requests per pass and the package's
-		// tests share one database, so other tests' stopped requests can
-		// fill a pass; the reconciler drains them over passes, as here.
-		for pass := 0; pass < 20; pass++ {
-			if err := worker.ExpireExecutionClaims(ctx); err != nil {
-				t.Fatal(err)
-			}
-			if state, _ := toolCallState(t, db, a.ID, 2); state != "started" {
-				break
-			}
-		}
+		expireExecutionClaimsUntil(t, worker, func() bool {
+			state, _ := toolCallState(t, db, a.ID, 2)
+			return state != "started"
+		})
 		if state, finished := toolCallState(t, db, a.ID, 2); state != "abandoned" || !finished {
 			t.Fatal("started tool call not abandoned", ending, state)
 		}
@@ -290,9 +300,10 @@ func TestToolCallObjectsAreRecordedOnceAndKept(t *testing.T) {
 	if _, err := db.Pool.Exec(`UPDATE execution_requests SET claim_until=clock_timestamp()-interval '1 second' WHERE id=$1`, request); err != nil {
 		t.Fatal(err)
 	}
-	if err := worker.ExpireExecutionClaims(ctx); err != nil {
-		t.Fatal(err)
-	}
+	expireExecutionClaimsUntil(t, worker, func() bool {
+		state, _ := toolCallState(t, db, a.ID, 1)
+		return state != "started"
+	})
 	var state, run, configMap string
 	if err := db.Pool.QueryRow(`SELECT state,pipeline_run,config_map FROM tool_calls WHERE allocation_id=$1 AND sequence=1`, a.ID).Scan(&state, &run, &configMap); err != nil ||
 		state != "abandoned" || run != "build-test-x1" || configMap != cm {
