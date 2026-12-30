@@ -135,7 +135,14 @@ without the change and pass with it; keep the existing change.`,
 	"no-failing-test": `Verification refused the candidate because none of its tests was shown
 to fail without the change ("no-failing-test"). Add or fix tests under the
 module's test roots that fail on the base code and pass with the change;
-keep the existing change.`,
+keep the existing change. A test that is missing from the run on the base
+code shows nothing. When a test module does not import on the base code
+(for example, it imports a name only the change adds), only its new
+module-level test functions count, and only when every test file that fails
+to import on the base code is one the change adds or modifies; tests inside
+a test class and existing tests of that module do not count. Importing the
+new name inside the test function instead makes the test itself fail on the
+base code.`,
 }
 
 // MissingTestsSection is the prompt section of a verification repair of a

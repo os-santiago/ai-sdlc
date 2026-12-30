@@ -72,6 +72,13 @@ func TestMissingTestsRepairGetsOnlyFixedFeedback(t *testing.T) {
 		!strings.Contains(text, "fail on the base code and pass with the change") || strings.Contains(text, "passed on the base code") {
 		t.Fatal("no-failing-test feedback", text)
 	}
+	// It names the cause of issue #1870: a test module that does not import
+	// on the base code, and what of it counts; no-test-change does not.
+	if text := strings.ReplaceAll(MissingTestsFeedback["no-failing-test"], "\n", " "); !strings.Contains(text, "When a test module does not import on the base code") ||
+		!strings.Contains(text, "only its new module-level test functions count") || !strings.Contains(text, "Importing the new name inside the test function") ||
+		strings.Contains(MissingTestsFeedback["no-test-change"], "import") {
+		t.Fatal("no-failing-test feedback does not name the import cause", text)
+	}
 	// A review repair never carries a refusal.
 	r := repairAssignment()
 	r.Refusal = "no-test-change"

@@ -47,7 +47,7 @@ func BuildTreesWith(source workspacebundle.Bundle, d delta.Delta, v project.Veri
 	}
 	changes := make([]Change, 0, len(d.Changes))
 	// keyFiles counts, per class key, the candidate files that have it; it
-	// is built once, and only when a modified test file needs it.
+	// is built once, and only when a modified or added test file needs it.
 	var keyFiles map[string]int
 	for _, c := range d.Changes {
 		change := Change{Path: c.Path, Deleted: c.After == nil, Added: c.Before == nil}
@@ -75,6 +75,15 @@ func BuildTreesWith(source workspacebundle.Bundle, d delta.Delta, v project.Veri
 				}
 				change.SharedClassKeys = sharedClassKeys(c.Path, keyFiles)
 			}
+		}
+		// An added test file gets its shared keys too, for the
+		// collection-failure rule (issue #1870): a module key another file
+		// of the candidate tree also has cannot be attributed to it.
+		if c.Before == nil && c.After != nil && v.MatchesTest(c.Path) {
+			if keyFiles == nil {
+				keyFiles = classKeyFiles(result)
+			}
+			change.SharedClassKeys = sharedClassKeys(c.Path, keyFiles)
 		}
 		changes = append(changes, change)
 		// A version update is not a test file (Decide), so the cross tree

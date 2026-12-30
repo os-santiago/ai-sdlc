@@ -442,6 +442,11 @@ func verificationSummary(b verificationflow.BehaviorProof) string {
 		text += fmt.Sprintf(" %d of the failing-to-passing tests count only because the base code could not compile the candidate's test files %s: this shows they depend on the change, not that they check the requested behaviour. Judge whether they do.",
 			s.CompileFailToPass, compiled)
 	}
+	if s.CollectionFailToPass > 0 {
+		collected, _ := json.Marshal(s.CollectionErrorFiles)
+		text += fmt.Sprintf(" %d of the failing-to-passing tests count only because their test modules %s could not be imported (collected) on the base code: this is file-level evidence that the modules depend on the change, not that any test checks the requested behaviour, and a module that fails to import for an unrelated reason or whose tests assert nothing would count the same way. Judge whether they do.",
+			s.CollectionFailToPass, collected)
+	}
 	if s.BaselineNoise > 0 || s.CrossNoise > 0 {
 		text += fmt.Sprintf(" Not counted as failing-to-passing: %d tests already failing in the baseline, and %d tests failing on the base code in test files the candidate did not change. They pass on the candidate, but their failure on the base code does not show that they check the change; the count above excludes them.",
 			s.BaselineNoise, s.CrossNoise)
