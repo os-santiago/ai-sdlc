@@ -74,9 +74,14 @@ func (c Collector) Poll(ctx context.Context, now time.Time) (int, error) {
 }
 
 // stopVerdict reports a verification refusal or stop, the events a stop
-// record (verification_stops) changes, and a failed review verdict, whose
-// enumerated findings (review_findings, issue #1504) a partial read lacked.
+// record (verification_stops) changes, a failed review verdict, whose
+// enumerated findings (review_findings, issue #1504) a partial read lacked,
+// and a failed repair decision, which a read without the repair lineage
+// (execution_repairs) could not name a spent repair budget (issue #1876).
 func stopVerdict(e flowevent.Event) bool {
+	if e.Step == "repair" && (e.Stage == "verification" || e.Stage == "review") {
+		return e.Kind == flowevent.KindFailed
+	}
 	if e.Stage == "review" {
 		return e.Step == "verdict" && e.Kind == flowevent.KindFailed
 	}

@@ -1,6 +1,7 @@
 package flowconsole
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"testing"
@@ -188,5 +189,62 @@ func TestSharedRepairBudgetSpentAndOtherOutcomes(t *testing.T) {
 	verification := repairEvents(Derive(j, DeriveOptions{}), "verification")
 	if len(verification) != 1 || verification[0].Diagnostic != "terminal-rejection" || verification[0].Attributes["spent"] != "" {
 		t.Fatalf("original verification refusal %+v", verification)
+	}
+}
+
+// A repair decision published from a partial read (no execution_repairs
+// grant yet) lacks the spent budget; the first complete read revises it in
+// place under the same id (Collector.Poll's stopVerdict), and a later
+// partial read never downgrades it.
+func TestCompleteReadRevisesTheSpentRepairBudget(t *testing.T) {
+	if !stopVerdict(flowevent.Event{Stage: "verification", Step: "repair", Kind: flowevent.KindFailed}) ||
+		!stopVerdict(flowevent.Event{Stage: "review", Step: "repair", Kind: flowevent.KindFailed}) ||
+		stopVerdict(flowevent.Event{Stage: "verification", Step: "repair", Kind: flowevent.KindProgressed}) {
+		t.Fatal("stopVerdict selection")
+	}
+	read := func(repaired string, partial bool) store.FlowJournal {
+		j, _ := repairBudgetJournal()
+		j.Executions, j.Repairs = j.Executions[:2], j.Repairs[:1]
+		j.Verifications = j.Verifications[:2]
+		j.Verifications[1].State, j.Verifications[1].Reason = "failed", "candidate-failed"
+		j.Reviews, j.ReviewEffects, j.ReviewRepairDecisions = nil, nil, nil
+		j.RepairDecisions = append(j.RepairDecisions, store.FlowRepairDecision{FlowLink: j.Verifications[1].FlowLink, VerificationID: "verification-2",
+			Outcome: "terminal-rejection", CreatedAt: j.Verifications[1].CreatedAt.Add(2 * time.Minute), RepairedKind: repaired})
+		if partial {
+			j.Repairs = nil
+		}
+		j.Partial = partial
+		return j
+	}
+	reads := []store.FlowJournal{read("", true), read("verification", false), read("", true)}
+	hub := NewHub(100, "journal")
+	c := Collector{Hub: hub, Window: 24 * time.Hour, Limit: 100, Read: func(context.Context, time.Time, int) (store.FlowJournal, error) {
+		j := reads[0]
+		reads = reads[1:]
+		return j, nil
+	}}
+	decision := func() flowevent.Event {
+		var got flowevent.Event
+		for _, e := range hub.Events() {
+			if e.Stage == "verification" && e.Step == "repair" && e.Attempt == 2 {
+				got = e
+			}
+		}
+		return got
+	}
+	at := read("", false).ObservedAt
+	if _, err := c.Poll(context.Background(), at); err != nil {
+		t.Fatal(err)
+	}
+	if got := decision(); got.Diagnostic != "terminal-rejection" || got.Attributes["spent"] != "" {
+		t.Fatalf("partial %+v", got)
+	}
+	for range 2 {
+		if _, err := c.Poll(context.Background(), at); err != nil {
+			t.Fatal(err)
+		}
+		if got := decision(); got.Diagnostic != RepairBudgetSpent || got.Attributes["spent"] != "verification" {
+			t.Fatalf("revised %+v", got)
+		}
 	}
 }
