@@ -14,7 +14,9 @@ import (
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/executor"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/intake"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/project"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/repositorytests"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/store"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/verification"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/workspacebundle"
 )
 
@@ -233,6 +235,19 @@ func CleanupRepairForTest(t *testing.T, f RepairFixtureForTest, l *Lifecycle, id
 func RejectRepairReviewForTest(t *testing.T, f RepairFixtureForTest, id string) store.ReviewRun {
 	t.Helper()
 	ctx := context.Background()
+	r := passRepairVerification(t, f, id)
+	claim, result := reviewFeedbackEffects(t, f.Admin, f.Verifier, r)
+	if e := f.Verifier.RejectReviewWithFeedback(ctx, claim, result); e != nil {
+		t.Fatal(e)
+	}
+	return r
+}
+
+// passRepairVerification passes verification id with a behavior proof and
+// queues its independent review under the installed review digests.
+func passRepairVerification(t *testing.T, f RepairFixtureForTest, id string) store.ReviewRun {
+	t.Helper()
+	ctx := context.Background()
 	v, e := f.Verifier.ReadVerification(ctx, id)
 	if e != nil {
 		t.Fatal(e)
@@ -241,8 +256,25 @@ func RejectRepairReviewForTest(t *testing.T, f RepairFixtureForTest, id string) 
 	if e != nil {
 		t.Fatal(e)
 	}
+	// The proof the command's recipe requires (verificationflow.
+	// ValidBehaviorProof), so a review repair of this candidate can be
+	// derived: v2 with a passed decision for repository-tests/v1, v1 (five
+	// resources) for the reference recipes.
+	var command verification.Command
+	if e = json.Unmarshal(v.Payload, &command); e != nil {
+		t.Fatal(e)
+	}
+	kinds := []string{"config", "baseline", "candidate", "reference", "tests"}
+	document := map[string]any{"version": "ai-sdlc.behavior-proof/v1"}
+	if command.Recipe == repositorytests.Recipe {
+		kinds = []string{"config", "baseline", "tests", "candidate"}
+		decision, _ := json.Marshal(repositorytests.Decision{Passed: true, Summary: repositorytests.Summary{CandidateRuns: 1, TestReport: true}})
+		document = map[string]any{"version": "ai-sdlc.behavior-proof/v2", "toolchainImage": "registry.example/toolchain@sha256:" + strings.Repeat("c", 64),
+			"baselineResultSHA256": strings.Repeat("a", 64), "crossResultSHA256": strings.Repeat("b", 64), "candidateResultSHA256": strings.Repeat("d", 64),
+			"decision": json.RawMessage(decision)}
+	}
 	resources := map[string]string{}
-	for _, kind := range []string{"config", "baseline", "candidate", "reference", "tests"} {
+	for _, kind := range kinds {
 		resources[kind] = store.NewID()
 		effect, e := f.Verifier.BeginVerificationEffect(ctx, c, kind)
 		if e != nil {
@@ -252,19 +284,16 @@ func RejectRepairReviewForTest(t *testing.T, f RepairFixtureForTest, id string) 
 			t.Fatal(e)
 		}
 	}
-	proof, _ := json.Marshal(map[string]any{"version": "ai-sdlc.behavior-proof/v1", "command": json.RawMessage(v.Payload), "resourceUIDs": resources, "behaviorVerified": true, "publicationAuthorized": false})
+	document["command"], document["resourceUIDs"], document["behaviorVerified"], document["publicationAuthorized"] = json.RawMessage(v.Payload), resources, true, false
+	proof, _ := json.Marshal(document)
 	if e = f.Verifier.ConfirmVerificationCleanup(ctx, c); e != nil {
 		t.Fatal(e)
 	}
-	if e = f.Verifier.FinishVerification(ctx, c, proof); e != nil {
+	if e = f.Verifier.FinishVerificationWith(ctx, c, proof, kinds); e != nil {
 		t.Fatal(e)
 	}
 	r, e := f.Verifier.QueueReview(ctx, id, authority.Digest(proof), f.Review.ProfileDigest, f.Review.ConfigurationDigest, f.Review.AssignmentDigest)
 	if e != nil {
-		t.Fatal(e)
-	}
-	claim, result := reviewFeedbackEffects(t, f.Admin, f.Verifier, r)
-	if e = f.Verifier.RejectReviewWithFeedback(ctx, claim, result); e != nil {
 		t.Fatal(e)
 	}
 	return r

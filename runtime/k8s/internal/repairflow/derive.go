@@ -33,7 +33,7 @@ type Loader func(context.Context) (Inputs, error)
 func validInputs(in Inputs, role string) bool {
 	profile, e := executor.ParseProfile(in.Profile, authority.Digest(in.Profile))
 	raw, _ := json.Marshal(in.Runtime.Profile)
-	return e == nil && profile.MaxRepairs == 1 && in.Identity.Role == role && in.Intake.Validate(in.Policy.Repository) == nil &&
+	return e == nil && profile.RepairAllowed() && in.Identity.Role == role && in.Intake.Validate(in.Policy.Repository) == nil &&
 		authority.Digest(raw) == authority.Digest(in.Profile) && authority.Digest([]byte(in.Runtime.ADev)) == profile.ADevSHA256
 }
 
@@ -97,8 +97,19 @@ func Effect(load Loader) delivery.Effect {
 			return nil, repair.ErrRepair
 		}
 		original, e := execution.Verify(in.Policy, signed, parent.Payload, time.Now())
-		if e != nil || original.Attempt != 1 || original.Repair != nil || original.ID() != c.Reference.ParentCandidateID ||
+		if e != nil || original.ID() != c.Reference.ParentCandidateID ||
 			original.WorkItemID != c.WorkItemID || parent.WorkItem != c.WorkItemID || original.ProfileSHA256 != authority.Digest(in.Profile) || c.ExpiresAt > original.ExpiresAt {
+			return nil, repair.ErrRepair
+		}
+		// The refused candidate is an original, or, under the per-kind
+		// budget, a verification repair's child (childChain). "original"
+		// below is that parent generation.
+		lineage, found, e := store.ReadRepairChildTx(ctx, tx, original.ID())
+		if e != nil {
+			return nil, e
+		}
+		chain, ok := childChain(in.Runtime.Profile, original, lineage, found, false)
+		if !ok {
 			return nil, repair.ErrRepair
 		}
 		v, e := store.ReadRepairVerification(ctx, tx, c.Reference.VerificationID)
@@ -120,7 +131,7 @@ func Effect(load Loader) delivery.Effect {
 			!verificationflow.ValidBehaviorProof(proof, verified) {
 			return nil, repair.ErrRepair
 		}
-		allowance, e := store.LockRepairParent(ctx, tx, c.WorkItemID, original.ID(), parent.Record.AllocationID)
+		allowance, e := store.LockRepairParent(ctx, tx, c.WorkItemID, original.ID(), parent.Record.AllocationID, original.Attempt)
 		if e != nil {
 			return nil, e
 		}
@@ -140,12 +151,12 @@ func Effect(load Loader) delivery.Effect {
 		// requires the original, its verification and this signed command to
 		// be valid now and after every wait below.
 		child := original
-		child.Attempt = 2
+		child.Attempt = chain.Attempt
 		child.Repair = &c.Reference
 		child.ExpiresAt = execution.RepairExpiryFor(time.Now(), c.Repository, in.Policy.ProjectSHA256, in.Runtime.Profile.MaxSeconds)
 		allowance.ExpiresAt = time.UnixMilli(child.ExpiresAt)
 		payload, _ := json.Marshal(child)
-		if e = store.InsertRepairReservation(ctx, tx, c.WorkItemID, c.Reference.ParentReviewID, original.ID(), parent.Record.AllocationID, child.ID(), store.NewID(), authority.Digest(raw), payload, allowance); e != nil {
+		if e = store.InsertRepairReservation(ctx, tx, c.WorkItemID, c.Reference.ParentReviewID, original.ID(), parent.Record.AllocationID, child.ID(), store.NewID(), authority.Digest(raw), payload, allowance, chain); e != nil {
 			return nil, e
 		}
 		latest, e := load(ctx)

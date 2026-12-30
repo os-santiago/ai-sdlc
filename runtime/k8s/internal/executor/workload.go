@@ -184,12 +184,13 @@ func CallLimit(a Assignment) int {
 }
 
 // RepairAllowed reports whether a repair assignment may run under a
-// generation profile: review repair's maxRepairs 1, plus the verificationRepair
-// opt-in and a fenceable failure summary for a verification repair. The
-// workload compiler and the launcher both apply it, so a verification repair
-// never starts without its prompt block.
+// generation profile: review repair's maxRepairs 1 (attempt 2 only) or the
+// per-kind budget's maxRepairs 2 (attempt 2 or 3), plus the
+// verificationRepair opt-in and a fenceable failure summary for a
+// verification repair. The workload compiler and the launcher both apply it,
+// so a verification repair never starts without its prompt block.
 func RepairAllowed(a Assignment, p Profile) bool {
-	if a.Repair == nil || p.Version != ProfileVersion || p.MaxRepairs != 1 {
+	if a.Repair == nil || p.Version != ProfileVersion || !p.RepairAllowed() || a.Attempt < 2 || a.Attempt > p.MaxRepairAttempt() {
 		return false
 	}
 	if !a.Repair.Reference.Verification() {

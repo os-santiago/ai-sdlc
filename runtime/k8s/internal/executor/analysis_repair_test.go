@@ -100,7 +100,7 @@ func TestRepairAllowedAdmitsAnalysisRepairs(t *testing.T) {
 	r := verificationRepairAssignment()
 	s := analysisSummary(failuresummary.AnalysisFinding{Path: "src/words.py", Line: 1, Column: 8, Code: "F401"})
 	r.VerificationFailure = &s
-	a := Assignment{Repair: r}
+	a := Assignment{Attempt: 2, Repair: r}
 	if RepairAllowed(a, p) {
 		t.Fatal("allowed without the verification repair opt-in")
 	}

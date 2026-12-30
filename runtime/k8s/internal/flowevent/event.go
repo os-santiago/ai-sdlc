@@ -185,6 +185,10 @@ var attributeKeys = map[string]bool{
 	// stop (issue #1865): its base name (a value, so never a directory) and its
 	// line. Neither carries source text or a parser message.
 	"syntaxFile": true, "syntaxLine": true,
+	// v3: the repairs a refusal's repair budget was spent on (issue #1876):
+	// the repair kinds of the refused attempt's chain, in attempt order and
+	// joined by ":" (verification, review or verification:review).
+	"spent": true,
 }
 
 // previousAttributeKeys are the attribute keys of PreviousVersion.

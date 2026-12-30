@@ -50,6 +50,7 @@ A new installer option is added here first; the tests then name every
 surface that must express it, or the reasoned allowlist entry it needs.
 """
 from collections import namedtuple
+import re
 
 FLAG, INT, STR, PATH, CHOICE, LIST = 'flag', 'int', 'str', 'path', 'choice', 'list'
 KINDS = (FLAG, INT, STR, PATH, CHOICE, LIST)
@@ -73,6 +74,14 @@ def _option(flag, kind, scope, default=None, local=None, openshift=None, generic
             bounds=None, quickstart=None, value=None):
     return Option(flag, kind, scope, default, local, openshift, generic, local_only, bounds, quickstart,
                   default if value is None else value)
+
+
+# --repair-budget (issue #1876): "shared" is one repair of either kind per
+# issue (generation profile maxRepairs 1); "per-kind" is one verification
+# repair and one review repair (maxRepairs 2). Requires --verification-repair.
+REPAIR_BUDGETS = ('shared', 'per-kind')
+REPAIR_BUDGET = re.compile('(shared|per-kind)')
+REPAIR_BUDGET_LENGTH = 8
 
 
 # In install.py's argparse order (console_route_options last).
@@ -121,6 +130,7 @@ OPTIONS = (
     _option('--external-review-resolve-not-applicable', FLAG, REPOSITORY, local='externalReviewResolveNotApplicable',
             openshift='install.externalReviewRepair.resolveNotApplicable'),
     _option('--verification-repair', FLAG, INSTALLATION, openshift='install.verificationRepair', generic=True),
+    _option('--repair-budget', STR, INSTALLATION, openshift='install.repairBudget', generic=True),
     _option('--admission-feedback', FLAG, INSTALLATION, openshift='install.admissionFeedback', generic=True,
             quickstart='admissionFeedback'),
     _option('--github-auth', CHOICE, INSTALLATION, default='none', openshift='install.githubAuth',

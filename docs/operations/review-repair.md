@@ -8,6 +8,16 @@ does not authorize repair of an old candidate. Schema 37 and matching component
 images are required; an existing schema-36 installation needs a separately
 reviewed upgrade procedure.
 
+With [verification repair](verification-repair.md) and the per-kind
+[repair budget](verification-repair.md#repair-budgets) (`maxRepairs: 2`, the
+default of a new installation with verification repair), an issue gets one
+review repair and one verification repair: a review refusal of a
+verification repair's candidate derives the review repair (attempt 3, from
+the remaining capacity after both earlier attempts), and a review refusal of
+a review repair's candidate, or of any third candidate, is terminal
+(`repair-budget-spent` on the flow console). Without it (`maxRepairs: 1`),
+the one repair is shared by both kinds.
+
 The verifier preserves the exact authenticated feedback privately, then sends
 only signed references to the orchestrator. The orchestrator repeats the original
 generation, behavior, review, current issue and policy checks. In one transaction
@@ -24,8 +34,9 @@ tool-enabled installation keeps the one-call floor.
 
 ### Repair reserve
 
-When the generation profile allows a repair (`maxRepairs: 1`, which review
-repair and verification repair both require), the first attempt never gets
+When the generation profile allows a repair (`maxRepairs: 1`, or 2 for the
+per-kind repair budget; review repair and verification repair both require
+it), the first attempt never gets
 the whole work item budget
 ([#955](https://github.com/os-santiago/ai-sdlc/issues/955)). Its model
 allocation is the budget minus a repair reserve (`store.RepairReserve`): a
@@ -37,7 +48,9 @@ the reserve can hold fewer responses than reserved calls, and a repair whose
 remaining output is below one response limit is still `exhausted`. A repair,
 review or verification, gets the budget's remaining capacity: the reserve plus
 whatever the first attempt left unused. Neither attempt can exceed the budget,
-and both together stay within it. An installation without review or
+and both together stay within it. Under the per-kind budget the second repair
+shares the same reserve: it gets the remaining capacity minus the first
+repair's allowance use, so all three attempts stay within the budget. An installation without review or
 verification repair keeps the whole budget for the first attempt, and an
 external review repair round has its own allowance and never uses the reserve.
 

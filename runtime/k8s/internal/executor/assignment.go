@@ -237,12 +237,45 @@ type Profile struct {
 	// VerificationRepair lets a "candidate-failed", "candidate-analysis",
 	// missing-tests ("no-test-change", "no-failing-test") or publication scope
 	// ("out-of-publication-scope", "delta-too-large") verification refusal of a
-	// generation derive its one repair (docs/operations/verification-repair.md).
+	// generation derive a repair (docs/operations/verification-repair.md).
 	// Generation profiles only, present only as true and only with
-	// maxRepairs 1. Bound into the original signed generation through the
+	// maxRepairs 1 (the shared budget) or 2 (MaxRepairsPerKind). Bound into the original signed generation through the
 	// profile digest, so enabling it later never authorizes repair of an
 	// earlier candidate; omitted keeps identical profile digests.
 	VerificationRepair bool `json:"verificationRepair,omitempty"`
+}
+
+// MaxRepairsPerKind is the per-kind repair budget (issue #1876): maxRepairs
+// 2 allows one verification repair and one review repair per issue, so at
+// most three attempts, and a repair never follows a repair of the same kind.
+// It is legal only in a generation profile with verificationRepair. A
+// profile with maxRepairs 1 keeps the shared budget (one repair of either
+// kind) and its exact bytes and digest.
+const MaxRepairsPerKind = 2
+
+// RepairAllowed reports whether the profile allows any repair (maxRepairs 1
+// or 2): the opt-in every repair path requires.
+func (p Profile) RepairAllowed() bool {
+	return p.MaxRepairs == 1 || p.MaxRepairs == MaxRepairsPerKind
+}
+
+// PerKindRepairs reports whether the profile has the per-kind repair budget,
+// so a repair of one kind may follow a repair of the other kind.
+func (p Profile) PerKindRepairs() bool {
+	return p.MaxRepairs == MaxRepairsPerKind && p.VerificationRepair && p.Version == ProfileVersion
+}
+
+// MaxRepairAttempt is the highest attempt a repair child can have under the
+// profile: 2 with the shared budget, 3 with the per-kind budget, and 1 (no
+// repair child) without repairs.
+func (p Profile) MaxRepairAttempt() int {
+	switch {
+	case p.PerKindRepairs():
+		return 3
+	case p.RepairAllowed():
+		return 2
+	}
+	return 1
 }
 
 // ToolProfile bounds the generator's tool calls: how many and how long each
@@ -414,7 +447,10 @@ func parseProfile(raw []byte, expected, version string) (Profile, error) {
 	if strictBound(raw, expected, MaxProfileBytes, keys, &p) != nil || p.Version != version || !modelPattern.MatchString(p.Model) || p.MaxSteps < 1 || p.MaxSteps > modelmailbox.MaxRequests || p.MaxSeconds < 1 || p.MaxSeconds > MaxGenerationSeconds || p.MaxTokens < 1 || p.MaxTokens > 8192 || !workspacebundle.ValidDigest(p.ADevSHA256) {
 		return Profile{}, ErrInvalid
 	}
-	if p.MaxRepairs < 0 || p.MaxRepairs > 1 {
+	// 1 is the shared repair budget; 2 is the per-kind budget (one
+	// verification repair and one review repair), which needs both kinds and
+	// so verificationRepair (checked below), in generation profiles only.
+	if p.MaxRepairs < 0 || p.MaxRepairs > MaxRepairsPerKind || (p.MaxRepairs == MaxRepairsPerKind && (version != ProfileVersion || !p.VerificationRepair)) {
 		return Profile{}, ErrInvalid
 	}
 	if window && (p.CallSeconds < DefaultCallSeconds || p.CallSeconds > MaxCallSeconds || p.CallSeconds > p.MaxSeconds) {
@@ -427,7 +463,7 @@ func parseProfile(raw []byte, expected, version string) (Profile, error) {
 	if reask && (version != ReviewProfileVersion || !p.VerdictReask) {
 		return Profile{}, ErrInvalid
 	}
-	if verificationRepair && (version != ProfileVersion || !p.VerificationRepair || p.MaxRepairs != 1) {
+	if verificationRepair && (version != ProfileVersion || !p.VerificationRepair || p.MaxRepairs < 1) {
 		return Profile{}, ErrInvalid
 	}
 	return p, nil
@@ -503,7 +539,7 @@ func ParseAssignment(raw []byte, expected string, now time.Time) (Assignment, er
 	if strictBound(raw, expected, MaxWireAssignmentBytes, keys, &a) != nil || len(raw) > MaxAssignmentBytes+room || a.Version != AssignmentVersion || !uuidPattern.MatchString(a.WorkItemID) || a.Attempt < 1 || a.Attempt > 16 || len(a.Repository) > 256 || !repoPattern.MatchString(a.Repository) || !workspacebundle.ValidSourceSHA(a.SourceSHA) || !workspacebundle.ValidDigest(a.TreeSHA256) || !workspacebundle.ValidDigest(a.ProfileSHA256) || !workspacebundle.ValidDigest(a.AuthorityRevision) {
 		return Assignment{}, ErrInvalid
 	}
-	if a.Repair != nil && (a.Attempt != 2 || !a.Repair.Valid() || a.TreeSHA256 != a.Repair.Reference.ParentTreeSHA256) {
+	if a.Repair != nil && (a.Attempt < 2 || a.Attempt > 3 || !a.Repair.Valid() || a.TreeSHA256 != a.Repair.Reference.ParentTreeSHA256) {
 		return Assignment{}, ErrInvalid
 	}
 	// An external review round is admitted only before its own deadline, not

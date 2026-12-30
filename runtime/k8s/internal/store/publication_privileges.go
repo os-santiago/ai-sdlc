@@ -76,6 +76,10 @@ var stopFeedbackSenderPrivileges = []string{
 	// SELECT-only policy, issue #1552); never the hand-off's payload. The
 	// failure summary (verification_failures) stays internal: no grant.
 	`GRANT SELECT(verification_id,outcome) ON verification_repair_handoffs TO aisdlc_release_manager`,
+	// A terminal review repair hand-off of a per-kind first repair's
+	// candidate makes its request for changes terminal at once (migration
+	// 0112's SELECT-only policy, issue #1876); never the hand-off's payload.
+	`GRANT SELECT(review_id,outcome) ON review_repair_handoffs TO aisdlc_release_manager`,
 }
 
 // Readiness feedback (issue #1339; only an installation that enables

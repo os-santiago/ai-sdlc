@@ -18,7 +18,8 @@ import (
 )
 
 // Handoff runs only in the verifier's bounded reconciler, after cleanup. A
-// second rejection and ineligible history are terminal, never review shopping.
+// rejection after the repair budget is spent and ineligible history are
+// terminal, never review shopping (childChain).
 func Handoff(ctx context.Context, db *store.DB, load Loader) (bool, error) {
 	if db == nil || load == nil {
 		return false, repair.ErrRepair
@@ -57,7 +58,7 @@ func Handoff(ctx context.Context, db *store.DB, load Loader) (bool, error) {
 	if e != nil {
 		return false, repair.ErrRepair
 	}
-	if profile.MaxRepairs != 1 {
+	if !profile.RepairAllowed() {
 		return terminal("not-authorized")
 	}
 	parent, e := db.ReadVerificationCandidate(ctx, f.Decision.CandidateID)
@@ -68,7 +69,14 @@ func Handoff(ctx context.Context, db *store.DB, load Loader) (bool, error) {
 	if authority.DecodeStrict(parent.Payload, &original) != nil {
 		return terminal("stale")
 	}
-	if original.Attempt != 1 || original.Repair != nil {
+	// An original derives a repair; under the per-kind budget a
+	// verification repair's child derives the review repair too. Any other
+	// refused candidate has spent its repair budget (childChain).
+	lineage, found, e := db.ReadRepairChild(ctx, parent.Record.RequestID)
+	if e != nil {
+		return false, e
+	}
+	if _, ok := childChain(profile, original, lineage, found, false); !ok || original.ID() != parent.Record.RequestID || original.WorkItemID != parent.WorkItem {
 		return terminal("terminal-rejection")
 	}
 	if !time.UnixMilli(original.ExpiresAt).After(time.Now()) {
@@ -94,7 +102,7 @@ func Handoff(ctx context.Context, db *store.DB, load Loader) (bool, error) {
 	if v.CandidateID != parent.Record.RequestID || record.Record != parent.Record || v.CandidateTreeSHA256 != f.Decision.CandidateTreeSHA256 {
 		return terminal("stale")
 	}
-	allowance, e := db.ReadRepairAllowance(ctx, original.WorkItemID, original.ID(), parent.Record.AllocationID)
+	allowance, e := db.ReadRepairAllowance(ctx, original.WorkItemID, original.ID(), parent.Record.AllocationID, original.Attempt)
 	if e != nil {
 		if errors.Is(e, store.ErrRepairExhausted) {
 			return terminal("exhausted")

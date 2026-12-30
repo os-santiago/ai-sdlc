@@ -528,7 +528,7 @@ func TestSenderPostsARepairRefusedStopWithIdentityAndOutcome(t *testing.T) {
 		"Stop: `verification-refused`.",
 		"Flow: work item `" + work + "`, attempt 2, issue revision 7, stopped at 2026-12-20T20:23:37Z.",
 		"it replaces any earlier ai-sdlc stop comment here",
-		"Outcome: verification decision `candidate-failed`; repair `terminal-rejection` (the one repair attempt was also refused).",
+		"Outcome: verification decision `candidate-failed`; repair `terminal-rejection` (the repaired change was also refused, so the repair budget is spent).",
 		"It contains no generated content.",
 	} {
 		if !strings.Contains(writer.body, want) {
@@ -555,7 +555,7 @@ func TestSenderPostsATerminalRejectionOutcomeFromClosedSetsOnly(t *testing.T) {
 		err     error
 		want    string
 	}{
-		"terminal-rejection": {terminalRejection, nil, "repair `terminal-rejection` (the one repair attempt was also refused)"},
+		"terminal-rejection": {terminalRejection, nil, "repair `terminal-rejection` (the repaired change was also refused, so the repair budget is spent)"},
 		"not-authorized":     {store.StopFeedbackOutcome{Decision: "regression", Repair: "not-authorized"}, nil, "Outcome: verification decision `regression`; repair `not-authorized` (verification repair is not enabled for this installation)."},
 		"exhausted":          {store.StopFeedbackOutcome{Repair: "exhausted"}, nil, "Outcome: repair `exhausted` (the repair budget was used up)."},
 		"no-test-report":     {store.StopFeedbackOutcome{Decision: "candidate-failed", Repair: "no-test-report"}, nil, "repair `no-test-report`"},

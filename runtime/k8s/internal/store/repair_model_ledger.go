@@ -36,24 +36,33 @@ func lockRepairModel(ctx context.Context, tx *sql.Tx, l *lockedModel) error {
 		return err
 	}
 	var linked bool
+	var others ModelLimits
+	// The child's attempt is its lineage row's (2, or 3 for a second repair
+	// under the per-kind budget, issue #1876). Its allowance, plus what every
+	// other repair allowance of the work item reserved (an earlier repair in
+	// the chain), stays within the original budget's remaining capacity.
 	err = tx.QueryRowContext(ctx, `SELECT b.state,b.stop_reason,
  r.work_item_uuid=$2::uuid AND c.allocation_id=r.parent_allocation_id AND e.work_item_uuid=r.work_item_uuid
- AND a.work_item_uuid=r.work_item_uuid AND a.attempt=2 AND a.response_limit=$3
- AND m.request_id=r.child_request_id AND r.expires_at=$4 AND pa.response_limit=$3
+ AND a.work_item_uuid=r.work_item_uuid AND a.attempt=r.attempt AND a.response_limit=$3
+ AND m.request_id=r.child_request_id AND r.expires_at=$4 AND pa.response_limit=$3,
+ COALESCE((SELECT sum(o.reserved_calls) FROM repair_model_budgets o WHERE o.work_item_uuid=r.work_item_uuid AND o.allocation_id<>r.child_allocation_id),0)::integer,
+ COALESCE((SELECT sum(o.reserved_input_bytes) FROM repair_model_budgets o WHERE o.work_item_uuid=r.work_item_uuid AND o.allocation_id<>r.child_allocation_id),0)::bigint,
+ COALESCE((SELECT sum(o.reserved_output_bytes) FROM repair_model_budgets o WHERE o.work_item_uuid=r.work_item_uuid AND o.allocation_id<>r.child_allocation_id),0)::bigint
  FROM execution_repairs r JOIN model_budgets b ON b.work_item_uuid=r.work_item_uuid
  JOIN execution_candidates c ON c.request_id=r.parent_candidate_id
  JOIN execution_requests e ON e.id=c.request_id
  JOIN model_allocations pa ON pa.id=r.parent_allocation_id
  JOIN model_allocations a ON a.id=r.child_allocation_id
  JOIN execution_models m ON m.allocation_id=a.id
- WHERE r.child_allocation_id=$1`, l.allocationID, l.workItem, responseLimit, expiry).Scan(&parentState, &parentReason, &linked)
+ WHERE r.child_allocation_id=$1`, l.allocationID, l.workItem, responseLimit, expiry).Scan(&parentState, &parentReason, &linked, &others.Calls, &others.InputBytes, &others.OutputBytes)
 	// No joined lineage row is a binding the policy refuses; any other
 	// error is the database's, never reported as a policy refusal.
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
 	if err != nil || !linked || work != l.workItem || parentState != "stopped" || parentReason != "candidate-captured" ||
-		child.budget.Calls > l.budget.Calls-l.budgetUsed.Calls || child.budget.InputBytes > l.budget.InputBytes-l.budgetUsed.InputBytes || child.budget.OutputBytes > l.budget.OutputBytes-l.budgetUsed.OutputBytes {
+		child.budget.Calls > l.budget.Calls-l.budgetUsed.Calls-others.Calls || child.budget.InputBytes > l.budget.InputBytes-l.budgetUsed.InputBytes-others.InputBytes ||
+		child.budget.OutputBytes > l.budget.OutputBytes-l.budgetUsed.OutputBytes-others.OutputBytes {
 		return errModelPolicy
 	}
 	l.derived = true

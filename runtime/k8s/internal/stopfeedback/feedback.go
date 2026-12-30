@@ -110,7 +110,7 @@ var templates = map[string]template{
 		"The independent review found that the acceptance criteria cannot all be met as written: two of them contradict each other, or one asks for something the project's verification cannot show, such as a test level it never runs or one that cannot observe the behavior. No repair was attempted, because no change could satisfy them.",
 		"Reconcile the acceptance criteria: remove or reword the conflicting ones so that each can be shown by a test the project's verification runs. Ask for a behavior and its observable result rather than a specific test level, unless that level matters."},
 	ReviewChangesRequested: {store.StopStageReview,
-		"The independent review found the proposed change incomplete or incorrect against the acceptance criteria, and no repair is left: the one repair attempt was already used, or its time ran out.",
+		"The independent review found the proposed change incomplete or incorrect against the acceptance criteria, and no repair is left: the repair budget was already used, or its time ran out.",
 		"Make the acceptance criteria cover the edge cases and error paths the change must handle, each as an input and the expected result a test can check, and keep the request within what one change can demonstrate. The installation's operator can see in the flow console which criteria the review found unmet and what kind of problems it found."},
 	ReviewStopped: {store.StopStageReview,
 		"The independent review of the verified change stopped before it reached a verdict, for example on its time or turn budget or an infrastructure stop. The change was neither approved nor rejected.",
@@ -293,7 +293,7 @@ func workItemPattern(s string) bool {
 // repairOutcomes explains each terminal verification repair hand-off
 // outcome (verification_repair_handoffs.outcome) in fixed words.
 var repairOutcomes = map[string]string{
-	"terminal-rejection": "the one repair attempt was also refused",
+	"terminal-rejection": "the repaired change was also refused, so the repair budget is spent",
 	"not-authorized":     "verification repair is not enabled for this installation",
 	"no-test-report":     "the project's verification has no per-test report, so no repair could be attempted",
 	"exhausted":          "the repair budget was used up",

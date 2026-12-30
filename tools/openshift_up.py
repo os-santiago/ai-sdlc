@@ -259,6 +259,7 @@ INTEGER_BOUNDS = install_options.integer_bounds()
 STRING_PATTERNS = {'dependencyOverlaySize': (dependency_overlay_install.SIZE, dependency_overlay_install.SIZE_LENGTH),
                    'dependencyCacheAutoSize': (dependency_cache_auto_install.SIZE,
                                                dependency_cache_auto_install.SIZE_LENGTH),
+                   'repairBudget': (install_options.REPAIR_BUDGET, install_options.REPAIR_BUDGET_LENGTH),
                    'tektonCIPipelinesOperatorUser': (tekton_ci_install.SERVICE_ACCOUNT_USER,
                                                      tekton_ci_install.SERVICE_ACCOUNT_USER_LENGTH)}
 MAX_TEKTON_CI_REPOSITORIES = 32
@@ -270,7 +271,8 @@ REFINES = {'dependencyOverlaySize': 'dependencyOverlay', 'dependencyOverlayWait'
            'dependencyCacheAutoSize': 'dependencyCacheAuto', 'dependencyCacheAutoWait': 'dependencyCacheAuto',
            'deliveryApprovalTimeoutHours': 'deliveryApproval', 'deliveryImages': 'delivery',
            'consoleImages': 'flowConsole', 'tektonCIPipelinesOperatorUser': 'tektonCI',
-           'tektonCIRepositories': 'tektonCI', 'tektonCICandidatePods': 'tektonCI', 'tektonCIFetchPods': 'tektonCI'}
+           'tektonCIRepositories': 'tektonCI', 'tektonCICandidatePods': 'tektonCI', 'tektonCIFetchPods': 'tektonCI',
+           'repairBudget': 'verificationRepair'}
 # install.dependencyProxy: the installer's --dependency-proxy values.
 DEPENDENCY_PROXY = tuple(','.join(e) for e in (('maven',), ('npm',), dependency_proxy_install.ECOSYSTEMS))
 REPOSITORY_MANAGER_MODES = ('nexus', 'external')

@@ -179,7 +179,7 @@ func TestModelFailureCandidateKeepsItsRepairAllowance(t *testing.T) {
 				}
 			}
 			verifier := repairRoles(t, db)["verifier"]
-			allowance, err := verifier.ReadRepairAllowance(context.Background(), a.WorkItem, l.Claim.ID, a.ID)
+			allowance, err := verifier.ReadRepairAllowance(context.Background(), a.WorkItem, l.Claim.ID, a.ID, 1)
 			if scenario != "model-failure" {
 				if !errors.Is(err, ErrObservationUnavailable) {
 					t.Fatal("repair allowance over an unproven call", scenario, allowance, err)
@@ -233,7 +233,7 @@ func TestModelFailureParentLocksItsRepairAllowance(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer tx.Rollback()
-			allowance, err := LockRepairParent(ctx, tx, a.WorkItem, l.Claim.ID, a.ID)
+			allowance, err := LockRepairParent(ctx, tx, a.WorkItem, l.Claim.ID, a.ID, 1)
 			if scenario != "model-failure" {
 				want := ErrObservationUnavailable
 				if scenario == "not-running" {

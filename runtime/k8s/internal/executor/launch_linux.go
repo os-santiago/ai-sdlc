@@ -961,7 +961,7 @@ func sccArguments(p Profile, prompt, stateDirectory string) []string {
 
 // launchProfile parses the projected profile for an assignment and refuses,
 // before any workspace effect, a repair the profile does not allow
-// (RepairAllowed: review repair's maxRepairs 1, and for a verification repair
+// (RepairAllowed: review repair's maxRepairs 1 or the per-kind 2, and for a verification repair
 // its own opt-in and a fenceable failure summary).
 func launchProfile(a Assignment, profileRaw []byte) (Profile, error) {
 	p, err := parseWorkloadProfile(profileRaw, a.ProfileSHA256)

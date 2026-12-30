@@ -95,12 +95,12 @@ func TestMissingTestsRepairGetsOnlyFixedFeedback(t *testing.T) {
 func TestRepairAllowedGuardsMissingTestsRepairs(t *testing.T) {
 	p := profileFixture()
 	p.MaxRepairs = 1
-	a := Assignment{Repair: missingTestsRepairAssignment("no-test-change")}
+	a := Assignment{Attempt: 2, Repair: missingTestsRepairAssignment("no-test-change")}
 	if RepairAllowed(a, p) {
 		t.Fatal("allowed without the verification repair opt-in")
 	}
 	p.VerificationRepair = true
-	if !RepairAllowed(a, p) || !RepairAllowed(Assignment{Repair: missingTestsRepairAssignment("no-failing-test")}, p) {
+	if !RepairAllowed(a, p) || !RepairAllowed(Assignment{Attempt: 2, Repair: missingTestsRepairAssignment("no-failing-test")}, p) {
 		t.Fatal("refused with the opt-in")
 	}
 	a.Repair.Refusal = "regression"

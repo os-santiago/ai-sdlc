@@ -44,10 +44,17 @@ type Command struct {
 	ExternalReview *externalreview.Reference `json:"externalReview,omitempty"`
 }
 
+// MaxRepairAttempt is the highest attempt a review or verification repair
+// child can have: 3, a repair of a repair child of the other kind under the
+// per-kind repair budget (executor.MaxRepairsPerKind, issue #1876).
+const MaxRepairAttempt = 3
+
 // MaxExternalReviewAttempt is the highest attempt an external review repair
-// child can have: one past an original (1) or review-repaired (2) candidate,
-// plus at most externalreview.MaxRoundsLimit chained rounds.
-const MaxExternalReviewAttempt = 2 + externalreview.MaxRoundsLimit
+// child can have: one past an original (1) or repaired (2, or 3 under the
+// per-kind repair budget) candidate, plus at most
+// externalreview.MaxRoundsLimit chained rounds. The round bound itself is
+// unchanged; only the attempt numbers start one higher after two repairs.
+const MaxExternalReviewAttempt = MaxRepairAttempt + externalreview.MaxRoundsLimit
 
 // BaseGenerationSeconds is the generation budget the original 20-minute
 // command lifetime was sized for: 600 s of generation inside the original
@@ -201,7 +208,10 @@ func Verify(p authority.Policy, receipt authority.Receipt, raw []byte, now time.
 		}
 		return c, nil
 	}
-	if (c.Repair == nil && c.Attempt != 1) || (c.Repair != nil && (c.Attempt != 2 || !c.Repair.Valid() || c.Repair.ParentCandidateID == c.ID())) {
+	// A repair child is attempt 2, or attempt 3 when it repairs a repair
+	// child of the other kind under the per-kind budget (issue #1876; its
+	// lineage and profile are checked where it is derived and prepared).
+	if (c.Repair == nil && c.Attempt != 1) || (c.Repair != nil && (c.Attempt < 2 || c.Attempt > MaxRepairAttempt || !c.Repair.Valid() || c.Repair.ParentCandidateID == c.ID())) {
 		return Command{}, ErrAuthority
 	}
 	return c, nil

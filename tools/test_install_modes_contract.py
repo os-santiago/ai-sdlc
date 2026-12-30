@@ -622,7 +622,7 @@ OPENSHIFT_INSTALL = {
     'repository': MANIFEST_REPOSITORY, 'environment': 'ai-sdlc-production', 'profile': 'verification',
     'images': 'images.lock.json', 'runtimeClass': 'kata', 'githubAuth': 'gh-cli',
     'independentReview': True, 'publication': True, 'merge': True, 'reviewRepair': True, 'reviewVerdictReask': True,
-    'verificationRepair': True, 'admissionFeedback': True, 'ciFailureRepair': True, 'skipModelProbe': True,
+    'verificationRepair': True, 'repairBudget': 'per-kind', 'admissionFeedback': True, 'ciFailureRepair': True, 'skipModelProbe': True,
     'tektonCI': True, 'delivery': True, 'deliveryApproval': True, 'flowConsole': True, 'dependencyOverlay': True,
     'dependencyCacheAuto': True, 'verificationDependencyMaintenance': True,
     'codexAuthFile': 'codex.json', 'modelUpstream': 'upstream.json', 'modelCredentialFile': 'token.txt', 'modelUpstreamCaFile': 'ca.pem',
@@ -726,7 +726,7 @@ LOCAL_FEATURE_GAPS = ('--admission-feedback', '--delivery-approval', '--delivery
                       '--dependency-proxy', '--flow-console', '--generation-tool-calls', '--generation-tool-seconds',
                       '--github-auth', '--model-upstream', '--model-upstream-ca-file', '--production-url', '--repository-manager',
                       '--repository-manager-accept-terms', '--repository-manager-egress-cidr', '--skip-model-probe',
-                      '--storage-class', '--tekton-ci', '--timeout', '--verification-dependency-maintenance',
+                      '--repair-budget', '--storage-class', '--tekton-ci', '--timeout', '--verification-dependency-maintenance',
                       '--verification-repair', '--vulnerability-intake', '--vulnerability-intake-login',
                       '--vulnerability-intake-policy')
 
@@ -993,7 +993,7 @@ class OptionRegistryTests(unittest.TestCase):
     def test_each_length_cap_is_the_longest_value_its_grammar_admits(self):
         # #1610 audit note c: a cap stricter (or looser) than the installer's
         # grammar refuses (or admits) what the installer would not.
-        longest = {'dependencyOverlaySize': '999Gi', 'dependencyCacheAutoSize': '999Gi',
+        longest = {'dependencyOverlaySize': '999Gi', 'dependencyCacheAutoSize': '999Gi', 'repairBudget': 'per-kind',
                    'tektonCIPipelinesOperatorUser': 'system:serviceaccount:' + 'n' * 63 + ':' + 's' * 253}
         for field, (pattern, cap) in openshift_up.STRING_PATTERNS.items():
             with self.subTest(field=field):

@@ -14,11 +14,11 @@ func TestLauncherRefusesAVerificationRepairWithoutItsOptIn(t *testing.T) {
 		p := profileFixture()
 		p.MaxRepairs, p.VerificationRepair = 1, opted
 		raw, _ := json.Marshal(p)
-		a := Assignment{Repair: verificationRepairAssignment(), ProfileSHA256: workspacebundle.Digest(raw)}
+		a := Assignment{Attempt: 2, Repair: verificationRepairAssignment(), ProfileSHA256: workspacebundle.Digest(raw)}
 		if _, err := launchProfile(a, raw); (err == nil) != opted {
 			t.Fatal("launcher verification repair", opted, err)
 		}
-		review := Assignment{Repair: repairAssignment(), ProfileSHA256: workspacebundle.Digest(raw)}
+		review := Assignment{Attempt: 2, Repair: repairAssignment(), ProfileSHA256: workspacebundle.Digest(raw)}
 		if _, err := launchProfile(review, raw); err != nil {
 			t.Fatal("launcher review repair", err)
 		}

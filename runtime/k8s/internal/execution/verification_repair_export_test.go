@@ -48,6 +48,12 @@ type VerificationRepairOptionsForTest struct {
 	Analysis bool
 	// AnalysisCommands, with Analysis, replaces the two ruff commands.
 	AnalysisCommands [][]string
+	// PerKind installs the per-kind repair budget (maxRepairs 2, issue
+	// #1876): one verification repair and one review repair per issue.
+	PerKind bool
+	// ReviewFirst leaves the original candidate's verification queued,
+	// unrefused, so a test can pass it and reject its review instead.
+	ReviewFirst bool
 }
 
 // NewVerificationRepairFixtureForTest refuses a captured original candidate
@@ -83,6 +89,9 @@ func NewVerificationRepairFixtureForTest(t *testing.T, o VerificationRepairOptio
 		f.Config.Repository = m.Repository
 		f.command.Repository = m.Repository
 		f.maxRepairs = 1
+		if o.PerKind {
+			f.maxRepairs = executor.MaxRepairsPerKind
+		}
 		f.verificationRepair = !o.Disabled
 		f.issueBodyPrefix = o.IssueBodyPrefix
 		if o.Tools {
@@ -107,7 +116,9 @@ func NewVerificationRepairFixtureForTest(t *testing.T, o VerificationRepairOptio
 	} else if o.Reason != "" {
 		reason, summary = o.Reason, failuresummary.Empty()
 	}
-	refuseRepairable(t, f.Admin, verifier, r.ID, reason, summary)
+	if !o.ReviewFirst {
+		refuseRepairable(t, f.Admin, verifier, r.ID, reason, summary)
+	}
 	// The installed independent review's public digests; a repaired
 	// candidate is reviewed under them.
 	review := store.ReviewRun{ProfileDigest: authority.Digest([]byte("review profile")), ConfigurationDigest: authority.Digest([]byte("review configuration")),
