@@ -502,7 +502,10 @@ type Change struct {
 	// (changedTestClassKeys) that another file of the candidate tree also
 	// has, for example an unchanged class with the same fully qualified name
 	// in another module. A report case with such a class cannot be
-	// attributed to this file.
+	// attributed to this file. For a Python source (".py") a key a
+	// directory of the candidate tree also has is shared too: pytest names
+	// a collection error in a package (tests/sub/conftest.py) "tests.sub",
+	// which a module file tests/sub.py would otherwise claim.
 	SharedClassKeys []string
 }
 

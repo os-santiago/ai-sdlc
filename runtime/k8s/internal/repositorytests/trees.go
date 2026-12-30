@@ -49,6 +49,13 @@ func BuildTreesWith(source workspacebundle.Bundle, d delta.Delta, v project.Veri
 	// keyFiles counts, per class key, the candidate files that have it; it
 	// is built once, and only when a modified or added test file needs it.
 	var keyFiles map[string]int
+	var dirKeys map[string]bool
+	shared := func(path string) []string {
+		if keyFiles == nil {
+			keyFiles, dirKeys = classKeyFiles(result), directoryKeys(result)
+		}
+		return withPackageKeys(path, sharedClassKeys(path, keyFiles), dirKeys)
+	}
 	for _, c := range d.Changes {
 		change := Change{Path: c.Path, Deleted: c.After == nil, Added: c.Before == nil}
 		if base, ok := files[c.Path]; ok && c.Before != nil && c.After != nil && v.VersionUpdatable(c.Path) {
@@ -70,20 +77,14 @@ func BuildTreesWith(source workspacebundle.Bundle, d delta.Delta, v project.Veri
 			if base, ok := files[c.Path]; ok {
 				change.RemovesLines = removesLines(base.Data, c.After.Data)
 				change.AddsLines = removesLines(c.After.Data, base.Data)
-				if keyFiles == nil {
-					keyFiles = classKeyFiles(result)
-				}
-				change.SharedClassKeys = sharedClassKeys(c.Path, keyFiles)
+				change.SharedClassKeys = shared(c.Path)
 			}
 		}
 		// An added test file gets its shared keys too, for the
 		// collection-failure rule (issue #1870): a module key another file
 		// of the candidate tree also has cannot be attributed to it.
 		if c.Before == nil && c.After != nil && v.MatchesTest(c.Path) {
-			if keyFiles == nil {
-				keyFiles = classKeyFiles(result)
-			}
-			change.SharedClassKeys = sharedClassKeys(c.Path, keyFiles)
+			change.SharedClassKeys = shared(c.Path)
 		}
 		changes = append(changes, change)
 		// A version update is not a test file (Decide), so the cross tree
@@ -117,6 +118,50 @@ func classKeyFiles(tree workspacebundle.Bundle) map[string]int {
 		}
 	}
 	return counts
+}
+
+// directoryKeys returns the class keys of every directory of tree: the key
+// of every trailing part of every directory path, so "tests/sub/x.py" adds
+// the keys of "tests", "sub" and "tests/sub". pytest names a collection
+// error in a package (an import error in tests/sub/conftest.py or
+// tests/sub/__init__.py) after the package's dotted path, "tests.sub",
+// whose key a module file "tests/sub.py" also has (issue #1870 audit).
+func directoryKeys(tree workspacebundle.Bundle) map[string]bool {
+	out := map[string]bool{}
+	for _, f := range tree.Files {
+		parts := strings.Split(f.Path, "/")
+		dirs := parts[:len(parts)-1]
+		for end := 1; end <= len(dirs); end++ {
+			for start := 0; start < end; start++ {
+				out[classKey(strings.Join(dirs[start:end], "/"))] = true
+			}
+		}
+	}
+	return out
+}
+
+// withPackageKeys adds to the shared keys of a Python source file (".py")
+// those of its keys that a directory of the tree also has (directoryKeys):
+// a collection error named after a package cannot be told apart from one
+// named after the module, so neither is attributed to the file. Any other
+// file's shared keys are returned unchanged.
+func withPackageKeys(file string, shared []string, dirKeys map[string]bool) []string {
+	if !strings.HasSuffix(file, ".py") {
+		return shared
+	}
+	keys := map[string]bool{}
+	changedTestClassKeys(file, keys)
+	seen := map[string]bool{}
+	for _, key := range shared {
+		seen[key] = true
+	}
+	for key := range keys {
+		if dirKeys[key] && !seen[key] {
+			shared = append(shared, key)
+		}
+	}
+	sort.Strings(shared)
+	return shared
 }
 
 // sharedClassKeys returns, sorted, the class keys of file

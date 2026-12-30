@@ -136,13 +136,14 @@ without the change and pass with it; keep the existing change.`,
 to fail without the change ("no-failing-test"). Add or fix tests under the
 module's test roots that fail on the base code and pass with the change;
 keep the existing change. A test that is missing from the run on the base
-code shows nothing. When a test module does not import on the base code
-(for example, it imports a name only the change adds), only its new
-module-level test functions count, and only when every test file that fails
-to import on the base code is one the change adds or modifies; tests inside
-a test class and existing tests of that module do not count. Importing the
-new name inside the test function instead makes the test itself fail on the
-base code.`,
+code shows nothing. When a test file cannot even be loaded on the base code
+(for example, a Python test module that imports a name only the change
+adds), only its new tests count, and only when every test file that fails
+to load on the base code is one the change adds or modifies. For pytest,
+only module-level test functions count, not tests inside a test class, and
+existing tests of that module do not count. Referring to the new code
+inside the test itself (for example, importing the new name inside the test
+function) makes the test fail on the base code on its own.`,
 }
 
 // MissingTestsSection is the prompt section of a verification repair of a

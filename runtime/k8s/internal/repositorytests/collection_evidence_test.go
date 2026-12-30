@@ -355,3 +355,117 @@ func TestTheCollectionFailureRuleMovesTheRulesVersion(t *testing.T) {
 		t.Fatal(RulesVersion)
 	}
 }
+
+// A test the cross run reports as passing never counts, even when its
+// module also has a collection error there (audit P2-a, probe P9).
+func TestATestThatRanOnTheBaseNeverCountsByItsModulesCollectionError(t *testing.T) {
+	v := pythonVerification()
+	base := pytestRun(t, `<testsuites name="pytest tests"><testsuite name="pytest"><testcase classname="tests.test_old" name="test_ok"/></testsuite></testsuites>`, 0, false)
+	cross := pytestRun(t, `<testsuites name="pytest tests"><testsuite name="pytest"><testcase classname="" name="tests.test_z"><error message="collection failure">x</error></testcase>`+
+		`<testcase classname="tests.test_z" name="t1"/></testsuite></testsuites>`, 2, true)
+	candidate := pytestRun(t, `<testsuites name="pytest tests"><testsuite name="pytest"><testcase classname="tests.test_z" name="t1"/><testcase classname="tests.test_old" name="test_ok"/></testsuite></testsuites>`, 0, true)
+	changes := []Change{{Path: pyCode}, {Path: "tests/test_z.py", Added: true}}
+	d := Decide(v, Evidence{Baseline: base, Cross: cross, Candidate: []Run{candidate, candidate}, Changes: changes})
+	if d.Passed || d.Reason != "no-failing-test" || d.Summary.FailToPass != 0 || d.Summary.CollectionFailToPass != 0 {
+		t.Fatalf("a test passing on the base counted: %+v", d)
+	}
+	// Positive twin: the same test missing from the cross report counts.
+	cross = pytestRun(t, `<testsuites name="pytest tests"><testsuite name="pytest"><testcase classname="" name="tests.test_z"><error message="collection failure">x</error></testcase></testsuite></testsuites>`, 2, true)
+	if d := Decide(v, Evidence{Baseline: base, Cross: cross, Candidate: []Run{candidate, candidate}, Changes: changes}); !d.Passed || d.Summary.CollectionFailToPass != 1 {
+		t.Fatalf("positive twin: %+v", d)
+	}
+}
+
+// Several attributed modules are all counted and listed sorted, so the
+// decision digest is deterministic, and the list is cut at MaxSummaryPaths
+// (audit P2-b, probe P8).
+func TestCollectionErrorFilesAreSortedAndBounded(t *testing.T) {
+	v := pythonVerification()
+	base := pytestRun(t, `<testsuites name="pytest tests"><testsuite name="pytest"><testcase classname="tests.test_old" name="test_ok"/></testsuite></testsuites>`, 0, false)
+	cross := pytestRun(t, `<testsuites name="pytest tests"><testsuite name="pytest"><testcase classname="" name="tests.test_z"><error message="collection failure">x</error></testcase>`+
+		`<testcase classname="" name="tests.test_a"><error message="collection failure">x</error></testcase></testsuite></testsuites>`, 2, true)
+	candidate := pytestRun(t, `<testsuites name="pytest tests"><testsuite name="pytest"><testcase classname="tests.test_z" name="t1"/><testcase classname="tests.test_a" name="t2"/>`+
+		`<testcase classname="tests.test_old" name="test_ok"/></testsuite></testsuites>`, 0, true)
+	changes := []Change{{Path: pyCode}, {Path: "tests/test_z.py", Added: true}, {Path: "tests/test_a.py", Added: true}}
+	first := Decide(v, Evidence{Baseline: base, Cross: cross, Candidate: []Run{candidate, candidate}, Changes: changes})
+	if !first.Passed || first.Summary.CollectionFailToPass != 2 || !reflect.DeepEqual(first.Summary.CollectionErrorFiles, []string{"tests/test_a.py", "tests/test_z.py"}) {
+		t.Fatalf("two modules: %+v", first.Summary)
+	}
+	// Map order varies between runs; the digest must not.
+	for i := 0; i < 32; i++ {
+		if d := Decide(v, Evidence{Baseline: base, Cross: cross, Candidate: []Run{candidate, candidate}, Changes: changes}); d.Digest() != first.Digest() {
+			t.Fatalf("decision digest varies: %+v", d.Summary)
+		}
+	}
+
+	// MaxSummaryPaths+1 attributed modules: all counted, the first
+	// MaxSummaryPaths files (sorted) listed.
+	n := MaxSummaryPaths + 1
+	many := pythonVerification()
+	many.Repeat = 1
+	cross = Run{ExitCode: 2, Tests: map[string]string{}, CollectionErrorModules: map[string]string{}}
+	cand := Run{ExitCode: 0, Tests: map[string]string{}, Classes: map[string]string{}}
+	changes = []Change{{Path: pyCode}}
+	var files []string
+	for i := 0; i < n; i++ {
+		module := fmt.Sprintf("tests.test_m%03d", i)
+		errorID, testID := fmt.Sprintf("%064x", 2*i+1), fmt.Sprintf("%064x", 2*i+2)
+		cross.Tests[errorID], cross.CollectionErrorModules[errorID] = Fail, ClassKey(module)
+		cand.Tests[testID], cand.Classes[testID] = Pass, ClassKey(module)
+		file := fmt.Sprintf("tests/test_m%03d.py", i)
+		changes = append(changes, Change{Path: file, Added: true})
+		files = append(files, file)
+	}
+	d := Decide(many, Evidence{Baseline: Run{ExitCode: 0, Tests: map[string]string{}}, Cross: cross, Candidate: []Run{cand}, Changes: changes})
+	if !d.Passed || d.Summary.CollectionFailToPass != n || !reflect.DeepEqual(d.Summary.CollectionErrorFiles, files[:MaxSummaryPaths]) {
+		t.Fatalf("over MaxSummaryPaths: passed=%v count=%d files=%d", d.Passed, d.Summary.CollectionFailToPass, len(d.Summary.CollectionErrorFiles))
+	}
+}
+
+// A collection error named after a package (an import error in
+// tests/sub/conftest.py is named "tests.sub") is never attributed to a
+// module file tests/sub.py (audit LOW-1): BuildTrees marks the key shared.
+func TestAPackageCollectionErrorIsNotAttributedToAModuleOfTheSameName(t *testing.T) {
+	file := func(path, data string) workspacebundle.File {
+		return workspacebundle.File{Path: path, Mode: 0o644, Data: []byte(data)}
+	}
+	base := workspacebundle.Bundle{Version: workspacebundle.Version, SourceSHA: strings.Repeat("a", 40),
+		Files: []workspacebundle.File{file(pyCode, "old"), file("tests/sub/conftest.py", "import x\n"), file("tests/sub/test_in.py", "def test_in(): pass\n")}}
+	result := base
+	result.Files = append([]workspacebundle.File{file(pyCode, "new")}, base.Files[1:]...)
+	result.Files = append(result.Files, file("tests/sub.py", "from pkg import new_thing\ndef test_s(): pass\n"))
+	sort.Slice(result.Files, func(i, j int) bool { return result.Files[i].Path < result.Files[j].Path })
+	d, err := delta.Build(base, result)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := testPod().Verification
+	v.TestGlobs, v.HarnessGlobs = pythonVerification().TestGlobs, pythonVerification().HarnessGlobs
+	trees, err := BuildTrees(base, d, v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decide := func(changes []Change) Decision {
+		errorID, testID := strings.Repeat("e", 64), strings.Repeat("f", 64)
+		cross := Run{ExitCode: 2, Tests: map[string]string{errorID: Fail}, CollectionErrorModules: map[string]string{errorID: ClassKey("tests.sub")}}
+		cand := Run{ExitCode: 0, Tests: map[string]string{testID: Pass}, Classes: map[string]string{testID: ClassKey("tests.sub")}}
+		pv := pythonVerification()
+		pv.Repeat = 1
+		return Decide(pv, Evidence{Baseline: Run{ExitCode: 0, Tests: map[string]string{}}, Cross: cross, Candidate: []Run{cand}, Changes: changes})
+	}
+	if got := decide(trees.Changes); got.Passed || got.Reason != "no-failing-test" {
+		t.Fatalf("package error attributed to tests/sub.py: %+v", got)
+	}
+	// Positive twin: without the package directory the module is attributed.
+	base.Files = base.Files[:1]
+	result.Files = []workspacebundle.File{file(pyCode, "new"), file("tests/sub.py", "from pkg import new_thing\ndef test_s(): pass\n")}
+	if d, err = delta.Build(base, result); err != nil {
+		t.Fatal(err)
+	}
+	if trees, err = BuildTrees(base, d, v); err != nil {
+		t.Fatal(err)
+	}
+	if got := decide(trees.Changes); !got.Passed || got.Summary.CollectionFailToPass != 1 {
+		t.Fatalf("positive twin: %+v", got)
+	}
+}
