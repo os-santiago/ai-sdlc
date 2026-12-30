@@ -471,7 +471,7 @@ func TestAPackageCollectionErrorIsNotAttributedToAModuleOfTheSameName(t *testing
 }
 
 // Package keys are read only for Python sources: a Java test class whose
-// key a resource directory also has (src/test/java/org/acme/HeroTest/)
+// key a conftest.py directory also has (src/test/java/org/acme/HeroTest/)
 // keeps the shared keys it had before decide/v14, so the already-satisfied
 // and executed-file rules read it as before.
 func TestPackageKeysApplyOnlyToPythonSources(t *testing.T) {
@@ -480,7 +480,7 @@ func TestPackageKeysApplyOnlyToPythonSources(t *testing.T) {
 	}
 	const java = "src/test/java/org/acme/HeroTest.java"
 	base := workspacebundle.Bundle{Version: workspacebundle.Version, SourceSHA: strings.Repeat("a", 40),
-		Files: []workspacebundle.File{file(java, "class HeroTest {}\n"), file("src/test/java/org/acme/HeroTest/data.json", "{}\n")}}
+		Files: []workspacebundle.File{file(java, "class HeroTest {}\n"), file("src/test/java/org/acme/HeroTest/conftest.py", "\n")}}
 	result := base
 	result.Files = []workspacebundle.File{file(java, "class HeroTest { void t() {} }\n"), base.Files[1]}
 	d, err := delta.Build(base, result)
@@ -518,7 +518,7 @@ func pyTrees(t *testing.T, baseFiles, resultFiles []workspacebundle.File) Trees 
 		t.Fatal(err)
 	}
 	v := testPod().Verification
-	v.TestGlobs, v.HarnessGlobs = []string{"tests/**", "lib/tests/**", "svc/tests/**"}, []string{"pyproject.toml"}
+	v.TestGlobs, v.HarnessGlobs = []string{"tests/**", "lib/tests/**", "svc/tests/**", "a/**"}, []string{"pyproject.toml"}
 	trees, err := BuildTrees(base, d, v)
 	if err != nil {
 		t.Fatal(err)
@@ -616,9 +616,12 @@ func TestConftestDirectoryKeysCoverEveryLayout(t *testing.T) {
 		if got := sharedOf(t, trees, "tests/sub.py"); !reflect.DeepEqual(got, want) {
 			t.Fatalf("shared with a file and a directory: %v", got)
 		}
-		trees = pyTrees(t, []workspacebundle.File{treeFile(pyCode, "old"), conftest},
-			[]workspacebundle.File{treeFile(pyCode, "new"), conftest, treeFile("tests/sub.py", "from pkg import new_thing\n")})
-		if got := sharedOf(t, trees, "tests/sub.py"); !reflect.DeepEqual(got, want) {
+		deep := treeFile("a/b/c/tests/sub/conftest.py", "import missing\n")
+		trees = pyTrees(t, []workspacebundle.File{treeFile(pyCode, "old"), deep},
+			[]workspacebundle.File{treeFile(pyCode, "new"), deep, treeFile("a/b/c/tests/sub.py", "from pkg import new_thing\n")})
+		deepWant := []string{ClassKey("sub"), ClassKey("tests.sub"), ClassKey("c.tests.sub"), ClassKey("b.c.tests.sub"), ClassKey("a.b.c.tests.sub")}
+		sort.Strings(deepWant)
+		if got := sharedOf(t, trees, "a/b/c/tests/sub.py"); !reflect.DeepEqual(got, deepWant) {
 			t.Fatalf("shared with a directory only: %v", got)
 		}
 	}
