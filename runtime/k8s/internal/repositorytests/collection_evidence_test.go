@@ -469,3 +469,31 @@ func TestAPackageCollectionErrorIsNotAttributedToAModuleOfTheSameName(t *testing
 		t.Fatalf("positive twin: %+v", got)
 	}
 }
+
+// Package keys are read only for Python sources: a Java test class whose
+// key a resource directory also has (src/test/java/org/acme/HeroTest/)
+// keeps the shared keys it had before decide/v14, so the already-satisfied
+// and executed-file rules read it as before.
+func TestPackageKeysApplyOnlyToPythonSources(t *testing.T) {
+	file := func(path, data string) workspacebundle.File {
+		return workspacebundle.File{Path: path, Mode: 0o644, Data: []byte(data)}
+	}
+	const java = "src/test/java/org/acme/HeroTest.java"
+	base := workspacebundle.Bundle{Version: workspacebundle.Version, SourceSHA: strings.Repeat("a", 40),
+		Files: []workspacebundle.File{file(java, "class HeroTest {}\n"), file("src/test/java/org/acme/HeroTest/data.json", "{}\n")}}
+	result := base
+	result.Files = []workspacebundle.File{file(java, "class HeroTest { void t() {} }\n"), base.Files[1]}
+	d, err := delta.Build(base, result)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := testPod().Verification
+	v.TestGlobs = []string{"src/test/**"}
+	trees, err := BuildTrees(base, d, v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(trees.Changes) != 1 || trees.Changes[0].Path != java || len(trees.Changes[0].SharedClassKeys) != 0 {
+		t.Fatalf("java test file: %+v", trees.Changes)
+	}
+}
