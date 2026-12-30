@@ -114,7 +114,7 @@ func (db *DB) ReadLifecycleModel(ctx context.Context, l Lifecycle, configDigest 
  AND ((r.attempt=1 AND rb.allocation_id IS NULL AND repair.child_request_id IS NULL AND x.child_request_id IS NULL AND xb.allocation_id IS NULL AND b.expires_at>clock_timestamp()
  AND ((b.state='active' AND $4<>'candidate-captured') OR (b.state='stopped' AND b.stop_reason='candidate-captured' AND $4='candidate-captured')
  OR (b.state='stopped' AND b.stop_reason='uncertain-outcome' AND $4 IN ('start-ready','export-issued','export-ready') AND $5)))
- OR (r.attempt=2 AND repair.child_request_id=r.id AND rb.expires_at=repair.expires_at AND rb.expires_at>clock_timestamp()
+ OR (r.attempt=repair.attempt AND repair.child_request_id=r.id AND rb.expires_at=repair.expires_at AND rb.expires_at>clock_timestamp()
  AND x.child_request_id IS NULL AND xb.allocation_id IS NULL
  AND b.state='stopped' AND b.stop_reason='candidate-captured'
  AND ((rb.state='active' AND $4<>'candidate-captured') OR (rb.state='stopped' AND rb.stop_reason='candidate-captured' AND $4='candidate-captured')

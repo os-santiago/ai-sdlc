@@ -19,7 +19,7 @@ func TestGenerationProfileCutsRepairChildrenBeforeCapture(t *testing.T) {
 	p := profileFixture()
 	p.MaxSeconds, p.MaxRepairs = 900, 1
 	at := func(d time.Duration) int64 { return now.Add(d).UnixMilli() }
-	review := Assignment{Repair: repairAssignment()}
+	review := Assignment{Attempt: 2, Repair: repairAssignment()}
 	external := Assignment{ExternalReview: &externalreview.Assignment{}}
 	for _, c := range []struct {
 		name    string
@@ -49,7 +49,7 @@ func TestGenerationProfileCutsRepairChildrenBeforeCapture(t *testing.T) {
 	// A repair the profile does not authorize is refused before any cut.
 	unauthorized := p
 	unauthorized.MaxRepairs = 0
-	if _, ok := generationProfile(Assignment{Repair: repairAssignment(), ExpiresAt: at(30 * time.Minute)}, unauthorized, now); ok {
+	if _, ok := generationProfile(Assignment{Attempt: 2, Repair: repairAssignment(), ExpiresAt: at(30 * time.Minute)}, unauthorized, now); ok {
 		t.Fatal("unauthorized repair started")
 	}
 }

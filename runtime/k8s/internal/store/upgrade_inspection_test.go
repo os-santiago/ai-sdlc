@@ -150,12 +150,12 @@ func TestUpgradeObservationPreservesPendingAndCompletedHistory(t *testing.T) {
 }
 
 func TestUpgradeObservationDetectsPartialMigrationWithoutClaimingRollback(t *testing.T) {
-	db, name, source := upgradeFenceFixture(t, 109)
+	db, name, source := upgradeFenceFixture(t, 110)
 	ctx := context.Background()
 	before := upgradeHistory(t, db)
 	catalog, _ := MigrationCatalog()
 	last := catalog[len(catalog)-1].Filename
-	if last != "0111_candidate_analysis_repair.sql" {
+	if last != "0112_per_kind_repair_budget.sql" {
 		t.Fatal("Update the explicit final-file rollback assertions for the new migration")
 	}
 	// First pending file commits; fail recording the second file so its DDL and
@@ -326,8 +326,11 @@ func TestUpgradeObservationDetectsPartialMigrationWithoutClaimingRollback(t *tes
  AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='review_runs_reason_check') LIKE '%response-policy-observation-encoding%'
  AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='execution_failures_syntax_check') LIKE '%30%'
  AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='verification_failures_reason_check') LIKE '%module-mismatch%'
- AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='verification_failures_reason_check') NOT LIKE '%candidate-analysis%'
- AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='verification_repair_feedback_missing_tests_empty') NOT LIKE '%candidate-analysis%'`).Scan(&finalFileAbsent); err != nil || !finalFileAbsent {
+ AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='verification_failures_reason_check') LIKE '%candidate-analysis%'
+ AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='verification_repair_feedback_missing_tests_empty') LIKE '%candidate-analysis%'
+ AND EXISTS(SELECT 1 FROM pg_constraint WHERE conname='execution_repairs_pkey')
+ AND NOT EXISTS(SELECT 1 FROM information_schema.columns WHERE table_name='execution_repairs' AND column_name='repair_budget')
+ AND NOT EXISTS(SELECT 1 FROM pg_policy WHERE polname='flow_console_reader' AND polrelid='public.review_repair_handoffs'::regclass)`).Scan(&finalFileAbsent); err != nil || !finalFileAbsent {
 		t.Fatal("failed file DDL did not roll back", err)
 	}
 	// Exercise the committed 0082 checks, which 0083 validated.

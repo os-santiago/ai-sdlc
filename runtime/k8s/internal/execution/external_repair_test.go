@@ -486,7 +486,7 @@ func TestExternalRepairLedgerConstraints(t *testing.T) {
 	for name, statement := range map[string]string{
 		"second child of the round": `INSERT INTO external_repair_executions(child_request_id,round_id,work_item_uuid,start_candidate_id,child_allocation_id,attempt,handoff_digest,child_payload,expires_at)
  SELECT 'execution-'||repeat('f',64),round_id,work_item_uuid,start_candidate_id,gen_random_uuid(),3,handoff_digest,child_payload,expires_at FROM external_repair_executions`,
-		"attempt out of range": `UPDATE external_repair_executions SET attempt=6`,
+		"attempt out of range": `UPDATE external_repair_executions SET attempt=7`,
 		"second live allowance": `INSERT INTO external_repair_model_budgets(allocation_id,work_item_uuid,max_calls,max_input_bytes,max_output_bytes,response_limit,expires_at)
  SELECT child_allocation_id,work_item_uuid,1,1,1,1,expires_at FROM external_repair_executions`,
 		"allowance over bound":  `UPDATE external_repair_model_budgets SET max_calls=65`,

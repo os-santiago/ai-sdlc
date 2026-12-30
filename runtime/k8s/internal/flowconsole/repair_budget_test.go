@@ -1,0 +1,149 @@
+package flowconsole
+
+import (
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/flowevent"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/reviewresult"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/store"
+)
+
+// repairBudgetJournal is a work item whose original candidate was refused
+// by verification and repaired (attempt 2), whose repair was refused by
+// review and repaired again (attempt 3, per-kind budget, issue #1876), and
+// whose third candidate review refused with findings: the budget is spent.
+func repairBudgetJournal() (store.FlowJournal, time.Time) {
+	base := time.Date(2026, 12, 30, 7, 0, 0, 0, time.UTC)
+	item := "8f9a2c1e-3b4d-4e5f-8a6b-7c8d9e0f1a90"
+	link := func(attempt int) store.FlowLink {
+		return store.FlowLink{WorkItem: item, Attempt: attempt, Repository: "example/app"}
+	}
+	at := func(minutes int) time.Time { return base.Add(time.Duration(minutes) * time.Minute) }
+	execution := func(id string, attempt, minutes int) store.FlowExecution {
+		return store.FlowExecution{ID: id, FlowLink: link(attempt), State: "stopped", StopReason: "candidate-captured", CreatedAt: at(minutes), UpdatedAt: at(minutes + 1)}
+	}
+	verdict := func(id, candidate string, attempt int, state, reason string, minutes int) store.FlowVerdict {
+		return store.FlowVerdict{ID: id, FlowLink: link(attempt), State: state, Reason: reason, Cleanup: "complete", CreatedAt: at(minutes),
+			ExpiresAt: at(minutes + 30), Candidate: candidate}
+	}
+	// Each verdict ran one pod: its verdict follows its queue start, as in
+	// a live journal.
+	effect := func(parent string, minutes int) store.FlowEffect {
+		done := at(minutes + 1)
+		return store.FlowEffect{Parent: parent, Kind: "pod", CreatedAt: at(minutes).Add(time.Second), CompletedAt: &done}
+	}
+	third := verdict("review-3", "execution-3", 3, "failed", "request-changes", 22)
+	third.Findings = []reviewresult.Finding{{Criterion: 2, Category: "missing-test", Severity: "major"}}
+	return store.FlowJournal{
+		ObservedAt: base.Add(time.Hour),
+		Executions: []store.FlowExecution{execution("execution-1", 1, 0), execution("execution-2", 2, 6), execution("execution-3", 3, 16)},
+		Repairs:    []store.FlowRepair{{Child: "execution-2", Kind: "verification"}, {Child: "execution-3", Kind: "review"}},
+		Verifications: []store.FlowVerdict{verdict("verification-1", "execution-1", 1, "failed", "candidate-failed", 2),
+			verdict("verification-2", "execution-2", 2, "passed", "", 8), verdict("verification-3", "execution-3", 3, "passed", "", 18)},
+		VerificationEffects: []store.FlowEffect{effect("verification-1", 2), effect("verification-2", 8), effect("verification-3", 18)},
+		ReviewEffects:       []store.FlowEffect{effect("review-2", 10), effect("review-3", 22)},
+		RepairDecisions:     []store.FlowRepairDecision{{FlowLink: link(1), VerificationID: "verification-1", Outcome: "forwarded", CreatedAt: at(4)}},
+		Reviews:             []store.FlowVerdict{verdict("review-2", "execution-2", 2, "failed", "request-changes", 10), third},
+		ReviewRepairDecisions: []store.FlowReviewRepairDecision{
+			{FlowLink: link(2), ReviewID: "review-2", Outcome: "forwarded", CreatedAt: at(12)},
+			{FlowLink: link(3), ReviewID: "review-3", Outcome: "terminal-rejection", CreatedAt: at(24)},
+		},
+	}, base
+}
+
+// eventLines renders events one per line for a failure message.
+func eventLines(events []flowevent.Event) string {
+	var b strings.Builder
+	for _, e := range events {
+		fmt.Fprintf(&b, "%s a%d %s/%s %s %s %v\n", e.Time.Format("15:04:05"), e.Attempt, e.Stage, e.Step, e.Kind, e.Diagnostic, e.Attributes)
+	}
+	return b.String()
+}
+
+func repairEvents(events []flowevent.Event, stage string) []flowevent.Event {
+	var out []flowevent.Event
+	for _, e := range events {
+		if e.Stage == stage && e.Step == "repair" {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+// The stop when the budget is spent is named: repair-budget-spent, with the
+// repairs that spent it (spent verification:review), on the refused attempt's
+// review stage; a forwarded review decision shows only as the child attempt.
+// On /api/factory the flow is repair-refused with that cause, triggered by
+// the review refusal, and keeps the refusal's findings.
+func TestSpentRepairBudgetIsNamed(t *testing.T) {
+	j, base := repairBudgetJournal()
+	events := Derive(j, DeriveOptions{})
+	review := repairEvents(events, "review")
+	if len(review) != 1 {
+		t.Fatalf("review repair decisions %+v", review)
+	}
+	e := review[0]
+	if err := e.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if e.Kind != flowevent.KindFailed || e.Diagnostic != RepairBudgetSpent || e.Attempt != 3 || e.Attributes["spent"] != "verification:review" ||
+		e.Attributes["repair"] != "review" || e.Attributes["status"] != "terminal-rejection" {
+		t.Fatalf("budget-spent stop %+v", e)
+	}
+	doc := Factory(events, Status{}, base.Add(time.Hour))
+	f := failedFlow(t, doc)
+	if f.Station != "repair" || f.Category != "repair-refused" || f.Cause != RepairBudgetSpent || f.Trigger == nil ||
+		*f.Trigger != (FactoryCause{Station: "review", Cause: "request-changes"}) {
+		t.Fatalf("flow %+v trigger %+v\nevents:\n%s", f, f.Trigger, eventLines(events))
+	}
+	if f.ReviewFindings == nil || len(f.ReviewFindings.Findings) != 1 || f.ReviewFindings.Findings[0] != (FactoryFinding{"missing-test", "major"}) {
+		t.Fatalf("findings %+v", f.ReviewFindings)
+	}
+	// A verification refusal of the second repair names the same spent
+	// chain.
+	j.Reviews, j.ReviewRepairDecisions = j.Reviews[:1], j.ReviewRepairDecisions[:1]
+	j.Verifications[2].State, j.Verifications[2].Reason = "failed", "candidate-failed"
+	j.RepairDecisions = append(j.RepairDecisions, store.FlowRepairDecision{FlowLink: j.Verifications[2].FlowLink, VerificationID: "verification-3",
+		Outcome: "terminal-rejection", CreatedAt: base.Add(20 * time.Minute)})
+	verification := repairEvents(Derive(j, DeriveOptions{}), "verification")
+	if len(verification) != 2 || verification[1].Diagnostic != RepairBudgetSpent || verification[1].Attributes["spent"] != "verification:review" ||
+		verification[0].Kind != flowevent.KindProgressed || verification[0].Diagnostic != "" {
+		t.Fatalf("verification decisions %+v", verification)
+	}
+}
+
+// Under the shared budget (maxRepairs 1) the refusal of the one repair's
+// candidate is named the same way with the one kind spent; a refusal of an
+// original, and every other terminal outcome, keeps its own diagnostic, and
+// a review decision of an original is never shown.
+func TestSharedRepairBudgetSpentAndOtherOutcomes(t *testing.T) {
+	j, _ := repairBudgetJournal()
+	j.Executions, j.Repairs = j.Executions[:2], j.Repairs[:1]
+	j.Verifications = j.Verifications[:2]
+	j.Reviews = j.Reviews[:1]
+	j.ReviewRepairDecisions = []store.FlowReviewRepairDecision{{FlowLink: j.Reviews[0].FlowLink, ReviewID: "review-2", Outcome: "terminal-rejection", CreatedAt: j.Reviews[0].CreatedAt.Add(time.Minute)}}
+	review := repairEvents(Derive(j, DeriveOptions{}), "review")
+	if len(review) != 1 || review[0].Diagnostic != RepairBudgetSpent || review[0].Attributes["spent"] != "verification" {
+		t.Fatalf("shared budget spent %+v", review)
+	}
+	for _, outcome := range []string{"expired", "stale", "exhausted", "not-authorized", "forwarded"} {
+		j.ReviewRepairDecisions[0].Outcome = outcome
+		if review := repairEvents(Derive(j, DeriveOptions{}), "review"); len(review) != 0 {
+			t.Fatalf("%s shown %+v", outcome, review)
+		}
+	}
+	// An original's refusal is not a spent budget.
+	j.ReviewRepairDecisions[0].Outcome = "terminal-rejection"
+	j.ReviewRepairDecisions[0].FlowLink = j.Executions[0].FlowLink
+	if review := repairEvents(Derive(j, DeriveOptions{}), "review"); len(review) != 0 {
+		t.Fatalf("original shown %+v", review)
+	}
+	j.RepairDecisions[0].Outcome = "terminal-rejection"
+	verification := repairEvents(Derive(j, DeriveOptions{}), "verification")
+	if len(verification) != 1 || verification[0].Diagnostic != "terminal-rejection" || verification[0].Attributes["spent"] != "" {
+		t.Fatalf("original verification refusal %+v", verification)
+	}
+}

@@ -524,7 +524,7 @@ func firstAttemptModelCalls(c Command, in PreparationInputs) (int, error) {
 	if err != nil {
 		return 0, ErrAuthority
 	}
-	if p.MaxRepairs != 1 {
+	if !p.RepairAllowed() {
 		return 0, nil
 	}
 	if !in.Model.valid() {

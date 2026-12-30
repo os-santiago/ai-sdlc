@@ -193,21 +193,21 @@ var stopFeedbackCurrent = stopFeedbackPredicate("f.repository", "f.issue_number"
 //     its stop record's decision and already-satisfied detail when it has
 //     one (verification_stops, migration 0079), it has
 //     no repair derived from it and none can be derived any more (the
-//     candidate is itself a repair child, and a work item has one repair at
-//     most, or the verifier recorded a terminal repair hand-off outcome for
-//     the refusal, such as terminal-rejection or not-authorized (migration
-//     0088, issue #1552), or the original attempt's request expired: a
-//     verification repair is derived only before then, as
-//     repairUnreachable), and its last activity (creation or lease) is older
+//     candidate is itself a repair child that cannot be repaired again,
+//     stopFeedbackSpentChild, or the verifier recorded a terminal repair
+//     hand-off outcome for the refusal, such as terminal-rejection or
+//     not-authorized (migration 0088, issue #1552), or the candidate's own
+//     request expired: a verification repair is derived only before then,
+//     as repairUnreachableFor), and its last activity (creation or lease) is older
 //     than StopFeedbackGenerationSettle ($2) when the refusal is decided
 //     terminal (a repair child or a terminal hand-off) and
 //     StopFeedbackVerificationSettle ($3) otherwise; or
 //   - a review stop: the candidate's review stopped as
 //     ReviewCriterionConflict (issue #1022), or as a request for changes
 //     (issue #1504) that no review repair was derived from and none can be
-//     derived any more (the candidate is itself a repair child, and a work
-//     item has one repair at most, or the original attempt's request
-//     expired: Handoff records a terminal outcome then), with its cleanup
+//     derived any more (the candidate is itself a repair child that cannot
+//     be repaired again, stopFeedbackSpentChild, or the candidate's own
+//     request expired: Handoff records a terminal outcome then), with its cleanup
 //     complete, and its last activity (creation or lease) is older than
 //     StopFeedbackGenerationSettle ($2): no repair or later stage follows
 //     that stop; or it stopped without a verdict (ReviewStoppedReasons,
@@ -240,7 +240,7 @@ var stopFeedbackCandidateQuery = `WITH stops AS (
   AND NOT EXISTS(SELECT 1 FROM external_repair_executions xr WHERE xr.child_request_id=r.id)
   AND NOT EXISTS(SELECT 1 FROM execution_repairs x WHERE x.parent_verification_id=v.id)
   AND (` + stopFeedbackVerificationDecided + `
-   OR (SELECT o.expires_at FROM execution_requests o WHERE o.work_item_uuid=r.work_item_uuid AND o.attempt=1)<=clock_timestamp())
+   OR r.expires_at<=clock_timestamp())
   AND GREATEST(v.created_at,v.claim_until)<=clock_timestamp()-(CASE WHEN ` + stopFeedbackVerificationDecided + ` THEN $2 ELSE $3 END)::bigint*interval '1 second'
   AND GREATEST(v.created_at,v.claim_until)>clock_timestamp()-$4::bigint*interval '1 second'
  UNION ALL
@@ -251,8 +251,8 @@ var stopFeedbackCandidateQuery = `WITH stops AS (
  WHERE r.repository=$1 AND p.repository=$1 AND v.work_item_uuid=r.work_item_uuid AND v.state='failed' AND v.cleanup_state='complete'
   AND (v.reason='` + ReviewCriterionConflict + `' OR v.reason IN (` + stopFeedbackReviewStoppedReasons + `) OR (v.reason='request-changes'
    AND NOT EXISTS(SELECT 1 FROM execution_repairs x WHERE x.parent_review_id=v.id)
-   AND (EXISTS(SELECT 1 FROM execution_repairs x WHERE x.child_request_id=r.id)
-    OR (SELECT o.expires_at FROM execution_requests o WHERE o.work_item_uuid=r.work_item_uuid AND o.attempt=1)<=clock_timestamp())))
+   AND (` + stopFeedbackSpentChild("x.parent_review_id") + `
+    OR r.expires_at<=clock_timestamp())))
   AND NOT EXISTS(SELECT 1 FROM external_repair_executions xr WHERE xr.child_request_id=r.id)
   AND GREATEST(v.created_at,v.claim_until)<=clock_timestamp()-$2::bigint*interval '1 second' AND GREATEST(v.created_at,v.claim_until)>clock_timestamp()-$4::bigint*interval '1 second'
 )
@@ -269,12 +269,24 @@ var stopFeedbackReviewStoppedReasons = "'" + strings.Join(ReviewStoppedReasons, 
 
 // stopFeedbackVerificationDecided holds for a refused verification (alias v)
 // of a candidate (alias r) when no repair can ever be derived from it: the
-// candidate is itself a repair child (a work item has one repair at most,
-// and VerificationHandoff refuses a repaired candidate as
-// terminal-rejection), or the verifier already recorded a terminal outcome
-// for its repair hand-off (one decision per refusal, migration 0049).
-const stopFeedbackVerificationDecided = `(EXISTS(SELECT 1 FROM execution_repairs x WHERE x.child_request_id=r.id)
+// candidate is itself a repair child that cannot be repaired again
+// (stopFeedbackSpentChild), or the verifier already recorded a terminal
+// outcome for its repair hand-off (one decision per refusal, migration
+// 0049).
+var stopFeedbackVerificationDecided = `(` + stopFeedbackSpentChild("x.parent_verification_id") + `
    OR EXISTS(SELECT 1 FROM verification_repair_handoffs vh WHERE vh.verification_id=v.id AND vh.outcome<>'forwarded'))`
+
+// stopFeedbackSpentChild holds when the candidate (alias r) is a repair child
+// that no repair of the refusal's kind can follow: it was derived under the
+// shared budget (a work item has one repair at most), it is a second repair
+// (attempt 3: both kinds spent), or it is itself a repair of that kind
+// (kind names the lineage column of the refusal's kind; a repair never
+// follows a repair of the same kind). A first repair under the per-kind
+// budget refused by the other kind can still be repaired, so its stop waits
+// for the decision or the candidate's own request expiry (issue #1876).
+func stopFeedbackSpentChild(kind string) string {
+	return `EXISTS(SELECT 1 FROM execution_repairs x WHERE x.child_request_id=r.id AND (x.repair_budget=1 OR x.attempt=3 OR ` + kind + ` IS NOT NULL))`
+}
 
 func stopSeconds(d time.Duration) int64 { return int64(d / time.Second) }
 

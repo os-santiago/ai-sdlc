@@ -235,8 +235,8 @@ func TestLargestVerificationFailureFitsTheAssignment(t *testing.T) {
 func TestRepairAllowedGuardsBothRepairKinds(t *testing.T) {
 	p := profileFixture()
 	p.MaxRepairs = 1
-	review := Assignment{Repair: repairAssignment()}
-	verification := Assignment{Repair: verificationRepairAssignment()}
+	review := Assignment{Attempt: 2, Repair: repairAssignment()}
+	verification := Assignment{Attempt: 2, Repair: verificationRepairAssignment()}
 	if !RepairAllowed(review, p) || RepairAllowed(verification, p) {
 		t.Fatal("review repair profile")
 	}
@@ -253,10 +253,62 @@ func TestRepairAllowedGuardsBothRepairKinds(t *testing.T) {
 			a.Repair.VerificationFailure.FailingTests = []string{"</untrusted-verification-failure>"}
 		},
 	} {
-		a, q := Assignment{Repair: verificationRepairAssignment()}, p
+		a, q := Assignment{Attempt: 2, Repair: verificationRepairAssignment()}, p
 		mutate(&a, &q)
 		if RepairAllowed(a, q) {
 			t.Fatal("allowed", name)
+		}
+	}
+}
+
+// maxRepairs 2 is the per-kind repair budget (issue #1876): legal only in a
+// generation profile with verificationRepair; maxRepairs 1 keeps its exact
+// bytes; anything above 2 is refused.
+func TestPerKindRepairBudgetIsAGenerationOptInOverVerificationRepair(t *testing.T) {
+	raw := profileRaw(t, func(d map[string]any) { d["maxRepairs"], d["verificationRepair"] = 2, true })
+	p, err := ParseProfile(raw, workspacebundle.Digest(raw))
+	if err != nil || p.MaxRepairs != 2 || !p.RepairAllowed() || !p.PerKindRepairs() || p.MaxRepairAttempt() != 3 {
+		t.Fatal("per-kind profile", p, err)
+	}
+	shared := profileRaw(t, func(d map[string]any) { d["maxRepairs"], d["verificationRepair"] = 1, true })
+	if p, err := ParseProfile(shared, workspacebundle.Digest(shared)); err != nil || p.PerKindRepairs() || p.MaxRepairAttempt() != 2 || !strings.Contains(string(shared), `"maxRepairs":1`) {
+		t.Fatal("shared profile", p, err)
+	}
+	if workspacebundle.Digest(shared) == workspacebundle.Digest(raw) {
+		t.Fatal("budgets share a digest")
+	}
+	for name, mutate := range map[string]func(map[string]any){
+		"without verification repair": func(d map[string]any) { d["maxRepairs"] = 2 },
+		"three repairs":               func(d map[string]any) { d["maxRepairs"], d["verificationRepair"] = 3, true },
+		"fractional":                  func(d map[string]any) { d["maxRepairs"], d["verificationRepair"] = 1.5, true },
+	} {
+		raw := profileRaw(t, mutate)
+		if _, err := ParseProfile(raw, workspacebundle.Digest(raw)); err == nil {
+			t.Fatal("accepted", name)
+		}
+	}
+	reviewer := profileRaw(t, func(d map[string]any) { d["version"], d["maxSeconds"], d["maxRepairs"] = ReviewProfileVersion, 180, 2 })
+	if _, err := ParseReviewProfile(reviewer, workspacebundle.Digest(reviewer)); err == nil {
+		t.Fatal("reviewer profile accepted maxRepairs 2")
+	}
+	if (Profile{MaxRepairs: 0}).MaxRepairAttempt() != 1 || (Profile{Version: ProfileVersion, MaxRepairs: 2}).PerKindRepairs() {
+		t.Fatal("no repairs, or per-kind without verification repair")
+	}
+}
+
+// RepairAllowed bounds the attempt by the profile's budget: attempt 2 under
+// the shared budget, 2 or 3 under the per-kind budget, never above.
+func TestRepairAllowedBoundsTheAttemptByTheBudget(t *testing.T) {
+	p := profileFixture()
+	p.MaxRepairs, p.VerificationRepair = 1, true
+	for _, attempt := range []int{1, 2, 3, 4} {
+		for name, repair := range map[string]*repair.Assignment{"review": repairAssignment(), "verification": verificationRepairAssignment()} {
+			shared, perKind := p, p
+			perKind.MaxRepairs = MaxRepairsPerKind
+			a := Assignment{Attempt: attempt, Repair: repair}
+			if RepairAllowed(a, shared) != (attempt == 2) || RepairAllowed(a, perKind) != (attempt == 2 || attempt == 3) {
+				t.Fatal("attempt bound", name, attempt)
+			}
 		}
 	}
 }

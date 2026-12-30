@@ -78,6 +78,10 @@ var flowConsoleColumns = map[string][]string{
 	// payload, handoff and failure digests and the summary are never granted.
 	"execution_repairs":            {"child_request_id", "parent_verification_id", "created_at"},
 	"verification_repair_handoffs": {"verification_id", "work_item_uuid", "outcome", "created_at"},
+	// Review repair decisions (0112, issue #1876): each request for changes'
+	// repair outcome, so a refusal whose repair budget was spent is named.
+	// The payload and its digest are never granted.
+	"review_repair_handoffs": {"review_id", "work_item_uuid", "outcome", "created_at"},
 	// Verification stops (0050): when the verifier stopped a verification
 	// and, for a decision refusal, the enumerated decide reason.
 	"verification_stops": {"verification_id", "decision", "stopped_at"},
@@ -120,7 +124,7 @@ var flowConsoleColumns = map[string][]string{
 // column grants: an installation whose roles were provisioned before these
 // grants existed still shows every other stage (FlowJournal.Partial says
 // the rest is missing) instead of failing the whole read.
-var flowConsoleOptionalTables = []string{"tool_calls", "external_review_rounds", "external_review_replies", "external_repair_executions", "execution_repairs", "verification_repair_handoffs", "verification_stops", "delivery_runs", "delivery_effects", "delivery_quarantine_clears", "intake_lane_holds", "merge_strandings", "review_findings", "execution_engine_metrics"}
+var flowConsoleOptionalTables = []string{"tool_calls", "external_review_rounds", "external_review_replies", "external_repair_executions", "execution_repairs", "verification_repair_handoffs", "review_repair_handoffs", "verification_stops", "delivery_runs", "delivery_effects", "delivery_quarantine_clears", "intake_lane_holds", "merge_strandings", "review_findings", "execution_engine_metrics"}
 
 // FlowConsoleGrants returns the column grants in a stable order.
 func FlowConsoleGrants() []string {
@@ -277,6 +281,16 @@ type FlowRepairDecision struct {
 	VerificationID string
 	Outcome        string
 	CreatedAt      time.Time
+}
+
+// FlowReviewRepairDecision is one review repair decision (0112, issue
+// #1876): forwarded or a terminal outcome of a request for changes, on the
+// lane and attempt of the refused candidate.
+type FlowReviewRepairDecision struct {
+	FlowLink
+	ReviewID  string
+	Outcome   string
+	CreatedAt time.Time
 }
 
 type FlowEffect struct {
@@ -449,6 +463,9 @@ type FlowJournal struct {
 	// attempt's lane.
 	Repairs         []FlowRepair
 	RepairDecisions []FlowRepairDecision
+	// ReviewRepairDecisions are review repair decisions on the refused
+	// attempt's lane (0112), read only when the console holds their grants.
+	ReviewRepairDecisions []FlowReviewRepairDecision
 	// Deliveries and DeliveryEffects are the outer loop (0052), read only
 	// when the console holds their grants.
 	Deliveries      []FlowDelivery
@@ -533,6 +550,9 @@ func ReadFlowJournal(ctx context.Context, db *DB, since time.Time, limit int) (F
 	}
 	if readable["verification_repair_handoffs"] {
 		r.repairDecisions(&j)
+	}
+	if readable["review_repair_handoffs"] {
+		r.reviewRepairDecisions(&j)
 	}
 	if readable["verification_stops"] {
 		r.verificationStops(&j)
@@ -988,6 +1008,19 @@ func (r *flowReader) repairDecisions(j *FlowJournal) {
 			return err
 		}
 		j.RepairDecisions = append(j.RepairDecisions, v)
+		return nil
+	})
+}
+
+func (r *flowReader) reviewRepairDecisions(j *FlowJournal) {
+	r.query(`SELECT r.work_item_uuid::text,r.attempt,r.repository,h.review_id,h.outcome,h.created_at
+ FROM review_repair_handoffs h JOIN review_runs v ON v.id=h.review_id JOIN execution_requests r ON r.id=v.candidate_id
+ WHERE h.created_at>=$1 ORDER BY h.created_at DESC LIMIT $2`, func(rows *sql.Rows) error {
+		var v FlowReviewRepairDecision
+		if err := rows.Scan(&v.WorkItem, &v.Attempt, &v.Repository, &v.ReviewID, &v.Outcome, &v.CreatedAt); err != nil {
+			return err
+		}
+		j.ReviewRepairDecisions = append(j.ReviewRepairDecisions, v)
 		return nil
 	})
 }

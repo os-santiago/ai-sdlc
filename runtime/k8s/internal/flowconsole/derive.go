@@ -79,6 +79,9 @@ type deriver struct {
 	out    []flowevent.Event
 	// cleared maps a quarantined delivery run to its operator clear (0064).
 	cleared map[string]time.Time
+	// chains maps a work item to its repair children's kinds by attempt
+	// (issue #1876), to name the repairs a refusal's budget was spent on.
+	chains map[string]map[int]string
 }
 
 // Derive maps one journal read to flow events. It is pure and deterministic:
@@ -94,10 +97,12 @@ func Derive(j store.FlowJournal, options DeriveOptions) []flowevent.Event {
 	d.intake(j.Intake)
 	d.intakeHolds(j.IntakeHolds)
 	d.workItems(j.WorkItems)
+	d.chains = repairChains(j.Executions, repairKinds(j.Repairs))
 	d.executions(j.Executions, group(j.ExecutionEffects), groupCalls(j.ModelCalls), groupTools(j.ToolCalls), repairKinds(j.Repairs))
 	d.verdicts("verification", j.Verifications, group(j.VerificationEffects), nil, successors(j.Reviews))
 	d.repairDecisions(j.RepairDecisions)
 	d.verdicts("review", j.Reviews, group(j.ReviewEffects), groupCalls(j.ReviewModelCalls), successors(j.Publications))
+	d.reviewRepairDecisions(j.ReviewRepairDecisions)
 	d.verdicts("publication", j.Publications, group(j.PublicationEffects), nil, nil)
 	d.externalReview(j.ReviewRounds, j.ReviewReplies)
 	d.verdicts("merge", j.Merges, group(j.MergeEffects), nil, nil)
@@ -609,6 +614,71 @@ func repairKinds(rows []store.FlowRepair) map[string]string {
 	return out
 }
 
+// repairChains maps each work item to the kind of each of its repair child
+// generations by attempt (2, and 3 under the per-kind repair budget).
+func repairChains(rows []store.FlowExecution, kinds map[string]string) map[string]map[int]string {
+	out := map[string]map[int]string{}
+	for _, r := range rows {
+		kind, ok := kinds[r.ID]
+		if !ok || r.Attempt < 2 {
+			continue
+		}
+		if out[r.WorkItem] == nil {
+			out[r.WorkItem] = map[int]string{}
+		}
+		out[r.WorkItem][r.Attempt] = kind
+	}
+	return out
+}
+
+// spentRepairs names the repairs that spent the repair budget of a refused
+// attempt: the kinds of its work item's repair children up to that attempt,
+// in attempt order and joined by ":" (verification, review, or
+// verification:review after two repairs). It is "" when the attempt is no
+// repair child.
+func (d *deriver) spentRepairs(workItem string, attempt int) string {
+	chain := d.chains[workItem]
+	if chain[attempt] == "" {
+		return ""
+	}
+	var kinds []string
+	for a := 2; a <= attempt; a++ {
+		if chain[a] != "" {
+			kinds = append(kinds, chain[a])
+		}
+	}
+	return strings.Join(kinds, ":")
+}
+
+// repairDecision renders one terminal or forwarded repair decision on the
+// refused attempt's stage (verification or review): progressed when
+// forwarded (the child generation follows as the next attempt), failed for a
+// refusal of a repaired candidate, and stopped-safely for any other terminal
+// outcome (not authorized, no test report, expired, exhausted, stale). A
+// refusal of a repaired candidate is named repair-budget-spent, with the
+// repairs that spent the budget (attribute spent), when the refused attempt
+// is a repair child (issue #1876); the status attribute keeps the outcome.
+func (d *deriver) repairDecision(l link, stage, outcome string, at time.Time, key string) {
+	kind, diagnostic := flowevent.KindStoppedSafely, outcome
+	var extra []string
+	switch outcome {
+	case "forwarded":
+		kind, diagnostic = flowevent.KindProgressed, ""
+	case "terminal-rejection":
+		kind = flowevent.KindFailed
+		if spent := d.spentRepairs(l.workItem, l.attempt); spent != "" {
+			diagnostic = RepairBudgetSpent
+			extra = []string{"spent", spent}
+		}
+	}
+	d.emit(l, stage, "repair", kind, diagnostic, at, 0, 0, attrs(append([]string{"repair", stage, "status", outcome}, extra...)...), key)
+}
+
+// RepairBudgetSpent is the diagnostic of a refusal that ended the work
+// because the repair budget was already spent on the refused candidate's own
+// repairs (issue #1876).
+const RepairBudgetSpent = "repair-budget-spent"
+
 func (d *deriver) executions(rows []store.FlowExecution, effects map[string][]store.FlowEffect, calls map[string][]store.FlowModelCall, tools map[string][]store.FlowToolCall, repairs map[string]string) {
 	for _, r := range rows {
 		l := d.link(r.FlowLink)
@@ -784,15 +854,23 @@ func traceAttribute(stored string) string {
 // stale).
 func (d *deriver) repairDecisions(rows []store.FlowRepairDecision) {
 	for _, r := range rows {
+		d.repairDecision(d.link(r.FlowLink), "verification", r.Outcome, r.CreatedAt, r.VerificationID)
+	}
+}
+
+// reviewRepairDecisions names a review refusal that ended the work because
+// the repair budget was spent (0112, issue #1876): a terminal-rejection of a
+// repaired candidate, on the refused attempt's review stage, as
+// repairDecisions does for verification. Every other review repair decision
+// stays unshown, as before: a forwarded one shows as the child attempt that
+// follows, and the review verdict already ends the flow for the rest.
+func (d *deriver) reviewRepairDecisions(rows []store.FlowReviewRepairDecision) {
+	for _, r := range rows {
 		l := d.link(r.FlowLink)
-		kind, diagnostic := flowevent.KindStoppedSafely, r.Outcome
-		switch r.Outcome {
-		case "forwarded":
-			kind, diagnostic = flowevent.KindProgressed, ""
-		case "terminal-rejection":
-			kind = flowevent.KindFailed
+		if r.Outcome != "terminal-rejection" || d.spentRepairs(l.workItem, l.attempt) == "" {
+			continue
 		}
-		d.emit(l, "verification", "repair", kind, diagnostic, r.CreatedAt, 0, 0, attrs("repair", "verification", "status", r.Outcome), r.VerificationID)
+		d.repairDecision(l, "review", r.Outcome, r.CreatedAt, r.ReviewID)
 	}
 }
 
