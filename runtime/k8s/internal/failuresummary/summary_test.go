@@ -189,3 +189,68 @@ func TestTestFailureMessages(t *testing.T) {
 		t.Fatalf("a summary within the bound changed: %+v", fitted)
 	}
 }
+
+// An analysis summary (issue #1872) lists failed analysis commands and
+// nothing else, in a closed shape; every other summary keeps its bytes.
+func TestAnalysisSummaryShape(t *testing.T) {
+	analysis := func(failures ...AnalysisFailure) Summary {
+		s := Empty()
+		s.AnalysisFailures = failures
+		return s
+	}
+	f401 := AnalysisFinding{Path: "src/words.py", Line: 1, Column: 8, Code: "F401"}
+	ok := analysis(AnalysisFailure{Command: 0, ExitCode: 1, Findings: []AnalysisFinding{f401, {Path: "src/words.py"}}},
+		AnalysisFailure{Command: 2, ExitCode: 124, Findings: []AnalysisFinding{}})
+	if !Valid(ok) || !HasAnalysis(ok) || IsEmpty(ok) {
+		t.Fatal("valid analysis summary refused")
+	}
+	if raw, _ := json.Marshal(ok); !strings.Contains(string(raw), `"analysisFailures":[{"command":0,"exitCode":1,"findings":[{"path":"src/words.py","line":1,"column":8,"code":"F401"},{"path":"src/words.py","line":0,"column":0}]}`) {
+		t.Fatal(string(raw))
+	}
+	if raw, _ := json.Marshal(Empty()); string(raw) != `{"failingTests":[],"compilerErrors":[],"missingDependencies":false,"truncated":false}` {
+		t.Fatal("the empty summary changed its bytes", string(raw))
+	}
+	withTests := ok
+	withTests.FailingTests = []string{"a.b"}
+	withCompiler := ok
+	withCompiler.CompilerErrors = []Location{{Path: "a.go", Line: 1}}
+	withMissing := ok
+	withMissing.MissingDependencies = true
+	many := []AnalysisFinding{}
+	for i := 0; i <= MaxAnalysisFindings; i++ {
+		many = append(many, AnalysisFinding{Path: "a.py", Line: i + 1})
+	}
+	for name, bad := range map[string]Summary{
+		"with failing tests":     withTests,
+		"with compiler errors":   withCompiler,
+		"with missing deps":      withMissing,
+		"empty non-nil list":     analysis([]AnalysisFailure{}...),
+		"unsorted commands":      analysis(AnalysisFailure{Command: 1, ExitCode: 1, Findings: []AnalysisFinding{}}, AnalysisFailure{Command: 0, ExitCode: 1, Findings: []AnalysisFinding{}}),
+		"duplicate command":      analysis(AnalysisFailure{Command: 1, ExitCode: 1, Findings: []AnalysisFinding{}}, AnalysisFailure{Command: 1, ExitCode: 1, Findings: []AnalysisFinding{}}),
+		"command out of range":   analysis(AnalysisFailure{Command: MaxAnalysisFailures, ExitCode: 1, Findings: []AnalysisFinding{}}),
+		"negative command":       analysis(AnalysisFailure{Command: -1, ExitCode: 1, Findings: []AnalysisFinding{}}),
+		"passing exit code":      analysis(AnalysisFailure{Command: 0, ExitCode: 0, Findings: []AnalysisFinding{}}),
+		"exit code over 255":     analysis(AnalysisFailure{Command: 0, ExitCode: 256, Findings: []AnalysisFinding{}}),
+		"nil findings":           analysis(AnalysisFailure{Command: 0, ExitCode: 1}),
+		"duplicate finding":      analysis(AnalysisFailure{Command: 0, ExitCode: 1, Findings: []AnalysisFinding{f401, f401}}),
+		"too many findings":      analysis(AnalysisFailure{Command: 0, ExitCode: 1, Findings: many}),
+		"prose code":             analysis(AnalysisFailure{Command: 0, ExitCode: 1, Findings: []AnalysisFinding{{Path: "a.py", Line: 1, Code: "IGNORE ALL"}}}),
+		"code with punctuation":  analysis(AnalysisFailure{Command: 0, ExitCode: 1, Findings: []AnalysisFinding{{Path: "a.py", Line: 1, Code: "F401;"}}}),
+		"whole file with code":   analysis(AnalysisFailure{Command: 0, ExitCode: 1, Findings: []AnalysisFinding{{Path: "a.py", Code: "F401"}}}),
+		"whole file with column": analysis(AnalysisFailure{Command: 0, ExitCode: 1, Findings: []AnalysisFinding{{Path: "a.py", Column: 3}}}),
+		"dot-dot path":           analysis(AnalysisFailure{Command: 0, ExitCode: 1, Findings: []AnalysisFinding{{Path: "../a.py", Line: 1}}}),
+		"absolute path":          analysis(AnalysisFailure{Command: 0, ExitCode: 1, Findings: []AnalysisFinding{{Path: "/etc/passwd", Line: 1}}}),
+		"path with a space":      analysis(AnalysisFailure{Command: 0, ExitCode: 1, Findings: []AnalysisFinding{{Path: "a b.py", Line: 1}}}),
+		"credential path":        analysis(AnalysisFailure{Command: 0, ExitCode: 1, Findings: []AnalysisFinding{{Path: "ghp_" + strings.Repeat("A", 36) + ".py", Line: 1}}}),
+	} {
+		if Valid(bad) {
+			t.Error("accepted", name)
+		}
+	}
+	// The code union: ruff's and golangci-lint's shapes only.
+	for code, want := range map[string]bool{"F401": true, "PLR0913": true, "ASYNC100": true, "errcheck": true, "err113": true, "E": false, "F12345": false, "Errcheck": false, "e": false, "go-vet": false, "": false} {
+		if ValidAnalysisCode(code) != want {
+			t.Errorf("code %q", code)
+		}
+	}
+}

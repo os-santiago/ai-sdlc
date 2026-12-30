@@ -164,7 +164,7 @@ func PassedReason(reason string) bool {
 // ResultReserveBytes. The encoding and the 64-hex test identity are the
 // same as at 512 cases; only the line is longer, so no digest is shortened
 // and a controller built before this bound refuses a longer line
-// (ErrResult) instead of misreading it. At MaxTests the bound is 1,327,104
+// (ErrResult) instead of misreading it. At MaxTests the bound is 1,331,200
 // bytes (about 1.27 MiB); podtransport keeps a pod's log of at most
 // project.MaxVerificationRepeat lines within the kubelet's default log
 // rotation size.
@@ -175,8 +175,10 @@ const (
 	// letters) and its Classes entry `"<64 hex>":"<16 hex>",` (86 bytes).
 	ResultBytesPerTest = 74 + 86
 	// ResultReserveBytes holds every field other than Tests and Classes at
-	// its bound, and the two objects' keys and braces.
-	ResultReserveBytes = 16 * 1024
+	// its bound, and the two objects' keys and braces. It was 16 KiB until
+	// the analysis findings (issue #1872), which add about 2.5 KiB at their
+	// bound to a candidate line that may carry every other field too.
+	ResultReserveBytes = 20 * 1024
 	MaxResultBytes     = MaxTests*ResultBytesPerTest + ResultReserveBytes
 )
 
@@ -209,6 +211,10 @@ type Run struct {
 	Tests      map[string]string `json:"tests,omitempty"`
 	Analysis   []int             `json:"analysis,omitempty"`
 	Diagnostic string            `json:"diagnostic,omitempty"`
+	// AnalysisFindings is set only on a first result line whose analysis
+	// failed, by a runner given SummarizeArgument: see AnalysisFindings
+	// (issue #1872). Never evidence.
+	AnalysisFindings *AnalysisFindings `json:"analysisFindings,omitempty"`
 	// Failure is set only on a failed run of a runner given
 	// SummarizeArgument: see FailureSummary. Never evidence.
 	Failure *FailureSummary `json:"failure,omitempty"`
@@ -408,6 +414,9 @@ func ParseRun(raw []byte) (Run, error) {
 		return Run{}, ErrResult
 	}
 	if r.Failure != nil && (r.ExitCode == 0 || !ValidFailureSummary(*r.Failure)) {
+		return Run{}, ErrResult
+	}
+	if !validAnalysisFindings(r) {
 		return Run{}, ErrResult
 	}
 	if r.CompileErrors != nil && (r.ExitCode == 0 || !validCompileErrors(*r.CompileErrors)) {

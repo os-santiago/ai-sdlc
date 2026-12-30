@@ -17,7 +17,7 @@ func TestConfigurationUpgradeFenceAdmitsCompletedHistoryAndRejectsInFlightWork(t
 	// The current catalog, and the current catalog without its relaxation
 	// migrations and the additive tool journal and external review journal
 	// (which the configuration upgrade's migrator job applies).
-	for _, count := range []int{109, 108, 107, 106, 105, 104, 103, 102, 101, 100, 99, 98, 97, 96, 95, 94, 93, 92, 91, 90, 89, 88, 87, 86, 85, 84, 83, 82, 81, 80, 79, 78, 77, 76, 75, 74, 70, 69, 68, 67, 66, 65, 64, 63, 62, 61, 60, 59, 58, 57, 56, 55, 54, 53, 52, 51, 50, 49, 48, 47, 46, 45, 44, 43, 42, 41, 40, 39, 38, 37} {
+	for _, count := range []int{110, 109, 108, 107, 106, 105, 104, 103, 102, 101, 100, 99, 98, 97, 96, 95, 94, 93, 92, 91, 90, 89, 88, 87, 86, 85, 84, 83, 82, 81, 80, 79, 78, 77, 76, 75, 74, 70, 69, 68, 67, 66, 65, 64, 63, 62, 61, 60, 59, 58, 57, 56, 55, 54, 53, 52, 51, 50, 49, 48, 47, 46, 45, 44, 43, 42, 41, 40, 39, 38, 37} {
 		t.Run(fmt.Sprint(count), func(t *testing.T) { configurationFenceAt(t, count) })
 	}
 }
@@ -566,8 +566,12 @@ func TestConfigurationSourceAdmitsOnlyMissingRelaxations(t *testing.T) {
 		t.Fatal("review response-policy stop migration misclassified")
 	}
 	// 0110 only admits the syntax location of exit codes 30 and 31 (issue #1865): a relaxation.
-	if !slices.Contains(RelaxationMigrations, "0110_engine_budget_syntax_stop.sql") || catalog[len(catalog)-1].Filename != "0110_engine_budget_syntax_stop.sql" {
+	if !slices.Contains(RelaxationMigrations, "0110_engine_budget_syntax_stop.sql") || catalog[109].Filename != "0110_engine_budget_syntax_stop.sql" {
 		t.Fatal("engine budget syntax stop migration misclassified")
+	}
+	// 0111 only admits the candidate-analysis repair reason (issue #1872): a relaxation.
+	if !slices.Contains(RelaxationMigrations, "0111_candidate_analysis_repair.sql") || catalog[len(catalog)-1].Filename != "0111_candidate_analysis_repair.sql" {
+		t.Fatal("candidate-analysis repair migration misclassified")
 	}
 	changed := slices.Clone(catalog)
 	changed[len(changed)-1].SHA256 = strings.Repeat("0", 64)

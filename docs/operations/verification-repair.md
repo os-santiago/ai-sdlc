@@ -11,7 +11,9 @@ repairable the same way, once, with fixed feedback instead of a summary
 outside the repository's publication scope (`out-of-publication-scope` or
 `delta-too-large`, [below](#publication-scope-refusals), #982) and of one that
 changes only modules other than the one its issue declares (`module-mismatch`,
-[below](#module-mismatch-refusals), #1353). Its calls and bytes come only from the original work item budget's
+[below](#module-mismatch-refusals), #1353), and a refusal because an analysis
+command newly fails (`candidate-analysis`, with an analysis summary,
+[below](#analysis-refusals), #1872). Its calls and bytes come only from the original work item budget's
 remaining capacity, which always includes the
 [repair reserve](review-repair.md#repair-reserve) the first attempt could not
 use (the model mailbox ends it on its step budget at its call allocation, so
@@ -379,6 +381,53 @@ hide changes from the check, which fails safe: no continuation starts, and
 verification counts the export itself. There is no flag; the check needs only the worker
 image of this change. With an older worker image, generations behave as
 before.
+
+## Analysis refusals
+
+A `candidate-analysis` refusal means an analysis command
+(`verification.analysis`, for example `ruff check` or `go vet`) passed on the
+base code and failed on the candidate, after every test rule passed. A lint
+finding (an unused import, a formatting difference) is the most mechanical
+failure a candidate can have, so with verification repair enabled it is
+repairable once (issue #1872), through the same route as `candidate-failed`:
+
+- the verifier records an analysis summary
+  ([verification-failure-summary](verification-failure-summary.md#analysis-summary),
+  record `v4`) and the refusal fact in the refusal's transaction, only when
+  the installation enables verification repair (schema 111,
+  `0111_candidate_analysis_repair.sql`, a relaxation). A schema without it,
+  or an installation without verification repair, records the plain refusal,
+  which stays terminal;
+- the same decision, outcomes (the per-test report requirement included),
+  signed command, orchestrator checks, reserve, budget, window, lineage, one
+  repair per work item and closure apply. The child's feedback row keeps the
+  reason and the summary; `repair.SummaryShape` binds the two wherever they
+  are read;
+- the child's prompt names each failed command by its manifest index, its
+  argv and directory (from the bound manifest, trusted) and its exit code,
+  then a fenced block of quoted locations and rule codes:
+
+  ```text
+  - verification.analysis.commands[0] (ruff check --no-cache ., run from the repository root) exited with code 1; it reported the locations below.
+  <untrusted-verification-failure>
+  analysis-command 0 exit-code 1
+  analysis-finding 0 "src/words.py:1:8" "F401"
+  truncated false
+  </untrusted-verification-failure>
+  ```
+
+  A command without locations is named alone. The section forbids
+  disabling, suppressing or reconfiguring the analysis;
+- the operator log names the failed commands and exit codes on every
+  installation:
+  `verification reconciliation stopped safely: refused-candidate-analysis analysis=commands[0]:exit=1`.
+
+**Prevention.** Every generation assignment of a repository with analysis
+carries its commands (`analysis`, omitted otherwise), and the prompt lists
+them as commands verification runs on the candidate. With the repository's
+toolchain the generator is told to run them once with `run_shell`; otherwise
+to follow their configuration. Running them in a separate pod after
+generation (like the format step) is not done.
 
 ## Module mismatch refusals
 

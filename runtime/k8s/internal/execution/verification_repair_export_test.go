@@ -10,6 +10,7 @@ import (
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/executor"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/failuresummary"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/project"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/repair"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/store"
 )
 
@@ -40,6 +41,11 @@ type VerificationRepairOptionsForTest struct {
 	// IssueBodyPrefix starts the issue body, for example the module
 	// declaration of a "module-mismatch" refusal.
 	IssueBodyPrefix string
+	// Analysis installs a manifest whose verification declares analysis
+	// commands (ruff check and ruff format --check); with Reason
+	// "candidate-analysis" and Summary, the refusal records that analysis
+	// summary (issue #1872).
+	Analysis bool
 }
 
 // NewVerificationRepairFixtureForTest refuses a captured original candidate
@@ -56,6 +62,9 @@ func NewVerificationRepairFixtureForTest(t *testing.T, o VerificationRepairOptio
 			Verification: &project.Verification{Command: []string{"pytest", "-q"}, Result: project.Result{ExitCode: true, JUnitPath: "report.xml"}, Env: map[string]string{"API_TOKEN": VerificationRepairSecretForTest}, Repeat: 1}}
 		if o.NoTestReport {
 			m.Verification.Result.JUnitPath = ""
+		}
+		if o.Analysis {
+			m.Verification.Analysis = &project.Analysis{Commands: [][]string{{"ruff", "check", "--no-cache", "."}, {"ruff", "format", "--check", "--no-cache", "."}}, TimeoutSeconds: 60}
 		}
 		if o.Tools && !o.NoRepositoryTools {
 			m.Tekton = &project.Tekton{Modules: map[string]project.TektonModule{"src": {Services: []string{}}},
@@ -88,7 +97,9 @@ func NewVerificationRepairFixtureForTest(t *testing.T, o VerificationRepairOptio
 		summary = *o.Summary
 	}
 	reason := store.VerificationFailureReason
-	if o.Reason != "" {
+	if o.Reason == repair.AnalysisRefusal {
+		reason = o.Reason
+	} else if o.Reason != "" {
 		reason, summary = o.Reason, failuresummary.Empty()
 	}
 	refuseRepairable(t, f.Admin, verifier, r.ID, reason, summary)
@@ -169,9 +180,12 @@ func refuseRepairable(t *testing.T, admin, verifier *store.DB, id, reason string
 	}
 }
 
-// recordVersion is verificationflow's record version for summary: v2 only
-// when a compiler error carries a message.
+// recordVersion is verificationflow's record version for summary: v4 for
+// an analysis summary, v2 only when a compiler error carries a message.
 func recordVersion(summary failuresummary.Summary) string {
+	if failuresummary.HasAnalysis(summary) {
+		return "ai-sdlc.verification-failure/v4"
+	}
 	if failuresummary.HasMessages(summary) {
 		return "ai-sdlc.verification-failure/v2"
 	}

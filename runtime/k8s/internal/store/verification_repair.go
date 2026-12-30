@@ -278,12 +278,16 @@ func InsertVerificationRepairReservation(ctx context.Context, tx *sql.Tx, work, 
 }
 
 // repairFeedback reports whether a child's feedback row is well formed: a
-// "candidate-failed" summary, or a missing-tests reason with exactly the
+// "candidate-failed" or "candidate-analysis" summary, or a fixed-feedback reason with exactly the
 // canonical empty summary (its child gets fixed feedback and nothing
 // candidate-derived).
 func repairFeedback(reason string, summary []byte) bool {
-	if reason == VerificationFailureReason {
-		return true
+	if repair.SummaryRefusal(reason) {
+		// A valid summary of the shape its reason admits: a candidate-failed
+		// summary never lists analysis failures, a candidate-analysis one
+		// only them (repair.SummaryShape, issue #1872).
+		var s failuresummary.Summary
+		return authority.DecodeStrict(summary, &s) == nil && failuresummary.Valid(s) && repair.SummaryShape(reason, s)
 	}
 	empty, _ := json.Marshal(failuresummary.Empty())
 	return repair.FixedFeedbackRefusal(reason) && bytes.Equal(summary, empty)
@@ -318,7 +322,7 @@ func (db *DB) ReadVerificationRepairPreparation(ctx context.Context, request str
 		return deny()
 	}
 	var s failuresummary.Summary
-	if authority.DecodeStrict(summary, &s) != nil || !failuresummary.Valid(s) {
+	if authority.DecodeStrict(summary, &s) != nil || !failuresummary.Valid(s) || !repair.SummaryShape(reason, s) {
 		return deny()
 	}
 	if canonical, _ := json.Marshal(s); !bytes.Equal(canonical, summary) {
@@ -330,9 +334,11 @@ func (db *DB) ReadVerificationRepairPreparation(ctx context.Context, request str
 	}
 	a := repair.Assignment{Reference: repair.Reference{ParentCandidateID: parent, VerificationID: verification, FailureSHA256: failure, ParentTreeSHA256: p.Record.CandidateTreeSHA256, OriginalTreeSHA256: p.Record.SourceTreeSHA256},
 		VerificationFailure: &s, RemainingCalls: calls}
-	if reason != VerificationFailureReason {
+	if !repair.SummaryRefusal(reason) {
 		// A missing-tests refusal: the child gets the reason of its fixed
-		// feedback and no summary (repairFeedback checked it is empty).
+		// feedback and no summary (repairFeedback checked it is empty). A
+		// candidate-analysis child keeps its analysis summary, which
+		// selects its own prompt section (issue #1872).
 		a.VerificationFailure, a.Refusal = nil, reason
 	}
 	return a, p, nil

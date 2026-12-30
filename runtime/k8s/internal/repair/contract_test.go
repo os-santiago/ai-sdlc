@@ -172,3 +172,50 @@ func TestCommandVersionsAreExclusive(t *testing.T) {
 		t.Fatal("malformed command routed")
 	}
 }
+
+// Each refusal reason admits exactly its summary shape (issue #1872): a
+// candidate-failed summary never lists analysis failures, a
+// candidate-analysis summary lists them and nothing else, a fixed-feedback
+// refusal's is empty, and any other reason none.
+func TestSummaryShapeBindsEachReasonToItsSummary(t *testing.T) {
+	failed := failuresummary.Summary{FailingTests: []string{"a.B.c"}, CompilerErrors: []failuresummary.Location{}}
+	analysis := failuresummary.Empty()
+	analysis.AnalysisFailures = []failuresummary.AnalysisFailure{{Command: 0, ExitCode: 1, Findings: []failuresummary.AnalysisFinding{}}}
+	empty := failuresummary.Empty()
+	for _, c := range []struct {
+		reason string
+		s      failuresummary.Summary
+		want   bool
+	}{
+		{"candidate-failed", failed, true},
+		{"candidate-failed", empty, true},
+		{"candidate-failed", analysis, false},
+		{AnalysisRefusal, analysis, true},
+		{AnalysisRefusal, empty, false},
+		{AnalysisRefusal, failed, false},
+		{"no-test-change", empty, true},
+		{"no-test-change", analysis, false},
+		{"module-mismatch", analysis, false},
+		{"out-of-publication-scope", failed, false},
+		{"regression", empty, false},
+		{"regression", analysis, false},
+		{"", analysis, false},
+	} {
+		if got := SummaryShape(c.reason, c.s); got != c.want {
+			t.Errorf("%s %+v: %v", c.reason, c.s, got)
+		}
+	}
+	if !SummaryRefusal("candidate-failed") || !SummaryRefusal(AnalysisRefusal) || SummaryRefusal("no-test-change") || FixedFeedbackRefusal(AnalysisRefusal) {
+		t.Fatal("summary refusals")
+	}
+	// A verification repair assignment carries an analysis summary like a
+	// candidate-failed one: no refusal member.
+	a := Assignment{Reference: verificationReference(), VerificationFailure: &analysis, RemainingCalls: 3}
+	if !a.Valid() {
+		t.Fatal("analysis repair assignment refused")
+	}
+	a.Refusal = AnalysisRefusal
+	if a.Valid() {
+		t.Fatal("candidate-analysis is no fixed-feedback refusal")
+	}
+}

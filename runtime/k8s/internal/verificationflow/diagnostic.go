@@ -191,6 +191,26 @@ func killDetail(err error) string {
 	return ""
 }
 
+// analysisDetail is the bounded detail of a candidate-analysis refusal
+// (issue #1872): each new analysis failure's manifest index and exit code,
+// for example "analysis=commands[0]:exit=1,commands[1]:exit=1", or "" for
+// any other error. Only integers from the evidence; never command output.
+func analysisDetail(err error) string {
+	var refused DecisionError
+	if !errors.As(err, &refused) || refused.Reason != repositorytests.CandidateAnalysis || len(refused.Analysis) == 0 ||
+		len(refused.Analysis) > project.MaxAnalysisCommands {
+		return ""
+	}
+	parts := make([]string, 0, len(refused.Analysis))
+	for _, a := range refused.Analysis {
+		if a.Command < 0 || a.Command >= project.MaxAnalysisCommands || a.ExitCode < 1 || a.ExitCode > 255 {
+			return ""
+		}
+		parts = append(parts, "commands["+strconv.Itoa(a.Command)+"]:exit="+strconv.Itoa(a.ExitCode))
+	}
+	return "analysis=" + strings.Join(parts, ",")
+}
+
 // harnessDetail is the bounded detail of a harness-changed refusal, for
 // example "harness=dependency-key-file", or "" for any other error.
 func harnessDetail(err error) string {
@@ -244,7 +264,8 @@ func testsDetailOf(err error) string {
 
 // StopDetail is the bounded detail the stop log appends to the stage: a
 // secret refusal's rule and path class (RefusalDetail), a harness-changed
-// refusal's kind (harnessDetail), an infrastructure kill stop's run
+// refusal's kind (harnessDetail), a candidate-analysis refusal's failed
+// command indexes and exit codes (analysisDetail), an infrastructure kill stop's run
 // (killDetail), or, for a stage
 // ending in observe-container, observe-service or observe-phase (also after a failed
 // cleanup), the container role and condition, for example "tests:oom-killed"
@@ -257,6 +278,9 @@ func StopDetail(err error) string {
 		return detail
 	}
 	if detail := harnessDetail(err); detail != "" {
+		return detail
+	}
+	if detail := analysisDetail(err); detail != "" {
 		return detail
 	}
 	if detail := reviewDetail(err); detail != "" {
@@ -371,6 +395,18 @@ func compareRunsWith(v project.Verification, changes []repositorytests.Change, p
 			// fixed feedback, never anything read from the runs.
 			empty := failuresummary.Empty()
 			refused.Failure, refused.CandidateResultSHA256 = &empty, logs[repositorytests.LedgerKind(repositorytests.RunCandidate)]
+		} else if decision.Reason == repositorytests.CandidateAnalysis {
+			// The operator log names each new analysis failure's command
+			// index and exit code (issue #1872). With failure summaries
+			// the refusal also carries the analysis summary its repair
+			// reads (only with verification repair enabled;
+			// failureToRecord): the same commands and exit codes, and the
+			// known tool's locations in files the candidate changed.
+			baseline, first := results[repositorytests.RunBaseline][0], results[repositorytests.RunCandidate][0]
+			refused.Analysis = repositorytests.AnalysisExits(v, baseline, first)
+			if summary, ok := repositorytests.AnalysisSummary(v, baseline, first, changes, repositorytests.SecretLiterals(v.Env)); ok {
+				refused.Failure, refused.CandidateResultSHA256 = &summary, logs[repositorytests.LedgerKind(repositorytests.RunCandidate)]
+			}
 		} else if decision.Reason == repositorytests.AlreadySatisfied {
 			// No failure record (so never repaired as it stands), but the
 			// candidate result digest an unconfirmed stop of modified-file

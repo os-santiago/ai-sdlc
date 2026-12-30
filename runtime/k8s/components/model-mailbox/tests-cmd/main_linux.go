@@ -258,8 +258,11 @@ func runRepositoryTests(ctx context.Context, args []string, out io.Writer, paren
 		if err != nil || workspacebundle.Import(analysisParent, tree) != nil {
 			return runnerFailure(repositorytests.RunnerFailureAnalysisCopy, "analysis copy failed")
 		}
-		runner := repositorytests.Runner{Verification: v, Workspace: filepath.Join(analysisParent, "repository"), Scratch: args[1], ReapAll: os.Getpid() == 1}
-		if results[0].Analysis, err = runner.Analyze(ctx); err != nil {
+		// With summarize (the candidate run of an installation that enables
+		// failure summaries), a failing command's known tool locations are
+		// read from its output (issue #1872); otherwise it is discarded.
+		runner := repositorytests.Runner{Verification: v, Workspace: filepath.Join(analysisParent, "repository"), Scratch: args[1], ReapAll: os.Getpid() == 1, Summarize: summarize}
+		if results[0].Analysis, results[0].AnalysisFindings, err = runner.AnalyzeWithFindings(ctx); err != nil {
 			return runnerFailureWrap(repositorytests.RunnerFailureAnalysisError, err)
 		}
 	}

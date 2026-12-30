@@ -314,8 +314,8 @@ func prepare(ctx context.Context, db *store.DB, load PreparationLoader, claim st
 
 // addRepositoryContext adds the reviewed manifest's workspace context to a
 // generation assignment: the workspace mark, the toolchain, only without a
-// toolchain (which already carries it) the verification command, and the
-// publication scope. The context
+// toolchain (which already carries it) the verification command, the
+// publication scope, the test exclusions and the analysis commands. The context
 // comes only from the manifest the authorizing policy binds (projectSHA256 is
 // that policy's ProjectSHA256): a concurrent reload that clears or replaces
 // the installed manifest refuses at "manifest" instead of preparing the
@@ -333,7 +333,22 @@ func addRepositoryContext(a *executor.Assignment, projectSHA256 string) error {
 	}
 	a.Publication = publicationOf(m)
 	a.TestExclusions = TestExclusionsOf(m)
+	a.Analysis = analysisOf(m)
 	return nil
+}
+
+// analysisOf is the static analysis a generation states (issue #1872): the
+// installed manifest's verification.analysis commands and working
+// directory, or nil without them, so other assignments are unchanged.
+func analysisOf(m project.Manifest) *executor.Analysis {
+	if m.Verification == nil || m.Verification.Analysis == nil || len(m.Verification.Analysis.Commands) == 0 {
+		return nil
+	}
+	commands := make([][]string, 0, len(m.Verification.Analysis.Commands))
+	for _, command := range m.Verification.Analysis.Commands {
+		commands = append(commands, append([]string(nil), command...))
+	}
+	return &executor.Analysis{Commands: commands, WorkingDir: m.Verification.WorkingDir}
 }
 
 // TestExclusionsOf returns the arguments of the manifest's verification
