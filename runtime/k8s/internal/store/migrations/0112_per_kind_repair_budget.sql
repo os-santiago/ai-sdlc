@@ -14,7 +14,9 @@
 -- chain (composite foreign key) onto an attempt-2 row of the same work item
 -- that itself carries budget 2 (the shape check names the chain column
 -- explicitly NOT NULL: a NULL there would leave both the check and the
--- foreign key unevaluated), and the work item holds one row per attempt
+-- foreign key unevaluated; and the row may not chain onto itself, which
+-- the chain key would otherwise satisfy with its own child), and the work
+-- item holds one row per attempt
 -- and one per kind. So a work item with a budget-1 row holds exactly one
 -- repair, and a work item never holds two repairs of the same kind or a
 -- third repair.
@@ -48,7 +50,8 @@ ALTER TABLE execution_repairs
     ADD CONSTRAINT execution_repairs_chain_shape CHECK (
         (attempt = 2 AND parent_repair_child IS NULL)
         OR (attempt = 3 AND repair_budget = 2 AND parent_repair_child IS NOT NULL
-            AND parent_repair_child = parent_candidate_id));
+            AND parent_repair_child = parent_candidate_id
+            AND child_request_id <> parent_candidate_id));
 ALTER TABLE execution_repairs
     ADD CONSTRAINT execution_repairs_chain FOREIGN KEY (work_item_uuid, parent_repair_child, repair_budget)
         REFERENCES execution_repairs(work_item_uuid, child_request_id, repair_budget);

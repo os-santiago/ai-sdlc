@@ -595,7 +595,7 @@ before it is rendered:
   example `candidate-failed`, `regression` or `verification-timeout`);
 - the verifier's terminal repair hand-off outcome
   (`verification_repair_handoffs.outcome`), with a fixed explanation:
-  `terminal-rejection` (the one repair attempt was also refused),
+  `terminal-rejection` (the repaired change was also refused, so the repair budget is spent),
   `not-authorized`, `no-test-report`, `exhausted`, `stale` or `expired`.
 
 A value outside its set, a forwarded hand-off, or a failed read leaves the
@@ -607,7 +607,7 @@ Stop: `verification-refused`. Independent verification refused the proposed chan
 
 Flow: work item `0b5e3c1a-2d4f-4a6b-9c8d-7e6f5a4b3c2d`, attempt 2, issue revision 7, stopped at 2026-12-20T20:23:37Z. This is the current stop for this issue: it replaces any earlier ai-sdlc stop comment here.
 
-Outcome: verification decision `candidate-failed`; repair `terminal-rejection` (the one repair attempt was also refused).
+Outcome: verification decision `candidate-failed`; repair `terminal-rejection` (the repaired change was also refused, so the repair budget is spent).
 ```
 
 The [verification failure summary](verification-failure-summary.md) (failing

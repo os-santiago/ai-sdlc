@@ -496,6 +496,18 @@ func TestExternalRepairLedgerConstraints(t *testing.T) {
 			t.Fatal("constraint missing:", name)
 		}
 	}
+	// The last external round after two per-kind repairs (attempt 6, issue
+	// #1876) is admitted.
+	tx, e := f.Admin.Pool.Begin()
+	if e != nil {
+		t.Fatal(e)
+	}
+	if _, e = tx.Exec(`UPDATE external_repair_executions SET attempt=6`); e != nil {
+		t.Fatal("attempt 6 refused", e)
+	}
+	if e = tx.Rollback(); e != nil {
+		t.Fatal(e)
+	}
 	if _, e := f.Worker.Pool.Exec(`INSERT INTO external_repair_executions(child_request_id,round_id,work_item_uuid,start_candidate_id,child_allocation_id,attempt,handoff_digest,child_payload,expires_at)
  VALUES('execution-'||repeat('b',64),$1,$2,$3,gen_random_uuid(),3,repeat('a',64),'{}',clock_timestamp()+interval '1 hour')`, round, child.command.WorkItemID, f.Command.ID()); e == nil {
 		t.Fatal("the worker inserted external lineage")

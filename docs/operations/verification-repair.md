@@ -116,7 +116,11 @@ configuration) selects how many repairs an issue gets. It requires
   `repair-budget-spent`, with the repairs that spent the budget in the
   attribute `spent` (`verification`, `review`, `verification:review` or
   `review:verification`, in attempt order), on the verification or review stage that refused it
-  ([flow console](#flow-console)).
+  ([flow console](#flow-console)). The stored outcome does not tell a spent
+  budget from an integrity mismatch of the refused candidate (its payload
+  not binding its record, which also records `terminal-rejection`), so a
+  repair child's mismatch is shown as `repair-budget-spent` too; both stop
+  the work the same way.
 - **Model upstream runtime transition.** The reviewed transition
   (`tools/model_upstream_runtime_upgrade.py`) still requires `maxRepairs: 1`
   and refuses a per-kind profile; switch the budget after it.

@@ -2,6 +2,7 @@ package execution_test
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
@@ -228,18 +229,24 @@ func TestConnectedPerKindRepairSameKindTwiceIsRefused(t *testing.T) {
 }
 
 // The database keeps every bound even against a direct write by its owner:
-// a chained repair under budget 1, a second repair of the same kind, a
-// fourth attempt and a chain onto another candidate are all refused, while
-// the one legal chain is admitted. Inside the rolled-back transaction the
+// a chained repair under budget 1, a second repair of the same kind (either
+// kind), a fourth attempt, a chain onto another candidate and a second
+// repair chained onto itself (next to a shared-budget repair, or alone) are
+// all refused, while the one legal chain is admitted. before runs on the
+// lineage before the row is copied (the existing row made a review repair,
+// or removed so the forged row stands alone); after runs on the copy. Inside the rolled-back transaction the
 // lineage's other foreign keys are dropped, so each forged row meets only
 // the constraint under test.
 func TestPerKindRepairLineageConstraints(t *testing.T) {
 	const chain = `attempt=3,repair_budget=2,parent_repair_child=child_request_id,parent_candidate_id=child_request_id`
 	const asReview = `,parent_verification_id=NULL,parent_review_id=gen_random_uuid()::text`
+	// The chain key (work item, child, budget) matches the row's own child.
+	const selfChain = `UPDATE forged SET parent_repair_child=child_request_id,parent_candidate_id=child_request_id`
 	for name, c := range map[string]struct {
-		perKind bool
-		change  string
-		refusal string
+		perKind       bool
+		before, after string
+		change        string
+		refusal       string
 	}{
 		"the legal chain":                         {perKind: true, change: chain + asReview},
 		"a chain onto a shared-budget repair":     {change: chain + asReview, refusal: "execution_repairs_chain"},
@@ -249,6 +256,12 @@ func TestPerKindRepairLineageConstraints(t *testing.T) {
 		"a chain onto another candidate":          {perKind: true, change: `attempt=3,repair_budget=2,parent_repair_child=child_request_id` + asReview, refusal: "execution_repairs_chain_shape"},
 		"a second repair at attempt 2":            {perKind: true, change: `parent_candidate_id=child_request_id` + asReview, refusal: "execution_repairs_one_attempt"},
 		"an unchained second repair at attempt 3": {perKind: true, change: `attempt=3,repair_budget=2,parent_candidate_id=child_request_id` + asReview, refusal: "execution_repairs_chain_shape"},
+		"a second review repair": {perKind: true, before: `UPDATE execution_repairs SET parent_verification_id=NULL,parent_review_id=gen_random_uuid()::text`,
+			change: chain + asReview, refusal: "execution_repairs_one_review"},
+		"a self-chained second repair next to a shared-budget repair": {change: `attempt=3,repair_budget=2` + asReview,
+			after: selfChain, refusal: "execution_repairs_chain_shape"},
+		"a self-chained second repair alone": {perKind: true, before: `DELETE FROM execution_repairs`, change: `attempt=3,repair_budget=2` + asReview,
+			after: selfChain, refusal: "execution_repairs_chain_shape"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f, _ := execution.NewVerificationRepairFixtureForTest(t, execution.VerificationRepairOptionsForTest{PerKind: c.perKind})
@@ -273,8 +286,25 @@ func TestPerKindRepairLineageConstraints(t *testing.T) {
 			if _, e = tx.ExecContext(ctx, `CREATE TEMP TABLE forged ON COMMIT DROP AS SELECT * FROM execution_repairs`); e != nil {
 				t.Fatal(e)
 			}
+			if c.before != "" {
+				// Other tables' references to the lineage are not under test.
+				if _, e = tx.ExecContext(ctx, `SET LOCAL session_replication_role=replica`); e != nil {
+					t.Fatal(e)
+				}
+				if _, e = tx.ExecContext(ctx, c.before); e != nil {
+					t.Fatal("before", e)
+				}
+				if _, e = tx.ExecContext(ctx, `SET LOCAL session_replication_role=origin`); e != nil {
+					t.Fatal(e)
+				}
+			}
 			if _, e = tx.ExecContext(ctx, `UPDATE forged SET child_request_id='execution-'||encode(sha256(gen_random_uuid()::text::bytea),'hex'),child_allocation_id=gen_random_uuid(),`+c.change); e != nil {
 				t.Fatal(e)
+			}
+			if c.after != "" {
+				if _, e = tx.ExecContext(ctx, c.after); e != nil {
+					t.Fatal("after", e)
+				}
 			}
 			_, e = tx.ExecContext(ctx, `INSERT INTO execution_repairs SELECT * FROM forged`)
 			if c.refusal == "" {
@@ -325,5 +355,138 @@ func TestConnectedPerKindRepairConcurrentDerivationsSpendOnce(t *testing.T) {
 	var rows int
 	if e := f.Admin.Pool.QueryRow(`SELECT count(*) FROM execution_repairs WHERE attempt=3`).Scan(&rows); e != nil || derived != 1 || rows != 1 {
 		t.Fatal("concurrent derivations", derived, rows, e)
+	}
+}
+
+// The second repair's allowance excludes the first repair's use at every
+// layer, not only at derivation: an attempt-3 allowance forged one first
+// repair's use too large (as if that use were still free) is refused when
+// the worker reads it for activation, and, forged after a legal
+// activation, when the worker reserves a model call against it (the
+// ledger).
+func TestConnectedPerKindSecondAllowanceExcludesTheFirstRepairAtEveryLayer(t *testing.T) {
+	f, _ := execution.NewVerificationRepairFixtureForTest(t, execution.VerificationRepairOptionsForTest{PerKind: true})
+	ctx := context.Background()
+	_, firstVerification := repairStep(t, f, true, 2)
+	execution.RejectRepairReviewForTest(t, f, firstVerification)
+	if sent, e := repairflow.Handoff(ctx, f.Verifier, repairLoad(f, "verifier")); e != nil || !sent {
+		t.Fatal("review hand-off", sent, e)
+	}
+	// The first repair's child has a second allowance only as a per-kind
+	// lineage row: read as a shared-budget row, it has none.
+	var firstChild, firstAllocation string
+	if e := f.Admin.Pool.QueryRow(`SELECT child_request_id,child_allocation_id FROM execution_repairs WHERE attempt=2`).Scan(&firstChild, &firstAllocation); e != nil {
+		t.Fatal(e)
+	}
+	for _, c := range []struct {
+		budget int
+		ok     bool
+	}{{1, false}, {2, true}} {
+		if _, e := f.Admin.Pool.Exec(`UPDATE execution_repairs SET repair_budget=$1 WHERE attempt=2`, c.budget); e != nil {
+			t.Fatal(e)
+		}
+		if _, e := f.Verifier.ReadRepairAllowance(ctx, f.Command.WorkItemID, firstChild, firstAllocation, 2); (e == nil) != c.ok {
+			t.Fatal("second allowance under budget", c.budget, e)
+		}
+	}
+	if duplicate, e := relayRepair(t, f, "repair-candidate", repairLoad(f, "orchestrator")); e != nil || duplicate {
+		t.Fatal("derive", duplicate, e)
+	}
+	var child string
+	var firstUse, allowance int
+	if e := f.Admin.Pool.QueryRow(`SELECT r.child_request_id,c.max_calls,
+ (SELECT o.reserved_calls FROM repair_model_budgets o JOIN execution_repairs x ON x.child_allocation_id=o.allocation_id WHERE x.attempt=2)
+ FROM execution_repairs r JOIN repair_model_budgets c ON c.allocation_id=r.child_allocation_id WHERE r.attempt=3`).Scan(&child, &allowance, &firstUse); e != nil || firstUse < 1 {
+		t.Fatal("second allowance", firstUse, e)
+	}
+	oversize := func(calls int) {
+		t.Helper()
+		if _, e := f.Admin.Pool.Exec(`UPDATE repair_model_budgets c SET max_calls=$1 FROM execution_repairs r WHERE r.child_allocation_id=c.allocation_id AND r.attempt=3`, calls); e != nil {
+			t.Fatal(e)
+		}
+	}
+	model, _ := json.Marshal(f.Runtime.Model)
+	if _, _, e := f.Worker.RepairModelReservation(ctx, child, authority.Digest(model)); e != nil {
+		t.Fatal("legal second allowance refused", e)
+	}
+	oversize(allowance + firstUse)
+	if _, _, e := f.Worker.RepairModelReservation(ctx, child, authority.Digest(model)); e == nil {
+		t.Fatal("activation read an allowance that spends the first repair's use again")
+	}
+	oversize(allowance)
+	if _, e := relayRepair(t, f, "execute-work", nil); e != nil {
+		t.Fatal("child inbox", e)
+	}
+	_, l := f.Prepare(t, child)
+	pod := store.NewID()
+	for _, kind := range []string{"config", "pod", "source"} {
+		if e := l.RunEffect(ctx, kind, func(_ context.Context, in execution.EffectInput) (store.LifecycleResult, error) {
+			r := store.LifecycleResult{UID: pod}
+			if kind == "config" {
+				r.UID = store.NewID()
+			}
+			if kind == "source" {
+				r.Digest, r.Bytes = authority.Digest(in.Source), len(in.Source)
+			}
+			return r, nil
+		}); e != nil {
+			t.Fatal(kind, e)
+		}
+	}
+	scope, e := l.ActivateModel(ctx, func(context.Context) (execution.ModelPolicy, error) { return f.Runtime.Model, nil })
+	if e != nil || scope.Attempt != 3 {
+		t.Fatal("second repair activation", scope.Attempt, e)
+	}
+	if e = l.RunEffect(ctx, "start", func(context.Context, execution.EffectInput) (store.LifecycleResult, error) {
+		return store.LifecycleResult{UID: pod}, nil
+	}); e != nil {
+		t.Fatal(e)
+	}
+	oversize(allowance + firstUse)
+	request := []byte(`{"model":"fixture","messages":[{"role":"user","content":"second repair"}]}`)
+	if reserved, e := f.Worker.ReserveModelCall(ctx, scope.AllocationID, pod, 1, request); e == nil && reserved.Reason == "reserved" {
+		t.Fatal("the ledger reserved a call against an allowance that spends the first repair's use again")
+	}
+	oversize(allowance)
+	if reserved, e := f.Worker.ReserveModelCall(ctx, scope.AllocationID, pod, 1, request); e != nil || reserved.Reason != "reserved" {
+		t.Fatal("legal second allowance's call refused", reserved.Reason, e)
+	}
+}
+
+// A forwarded second repair that was never derived becomes unreachable when
+// the request of the candidate it repairs (the first repair's child)
+// expires, not when the original request does: the original's expiry alone
+// stops nothing, and the child's expiry stops the repair as expired with no
+// unstarted child.
+func TestConnectedPerKindUnderivedSecondRepairExpiresWithTheFirstChild(t *testing.T) {
+	f, _ := execution.NewVerificationRepairFixtureForTest(t, execution.VerificationRepairOptionsForTest{PerKind: true})
+	ctx := context.Background()
+	firstChild, firstVerification := repairStep(t, f, true, 2)
+	execution.RejectRepairReviewForTest(t, f, firstVerification)
+	if sent, e := repairflow.Handoff(ctx, f.Verifier, repairLoad(f, "verifier")); e != nil || !sent {
+		t.Fatal("review hand-off", sent, e)
+	}
+	expire := func(request, at string) {
+		t.Helper()
+		if _, e := f.Admin.Pool.Exec(`UPDATE execution_requests SET expires_at=`+at+` WHERE id=$1`, request); e != nil {
+			t.Fatal(e)
+		}
+	}
+	var originalExpiry time.Time
+	if e := f.Admin.Pool.QueryRow(`SELECT expires_at FROM execution_requests WHERE id=$1`, f.Command.ID()).Scan(&originalExpiry); e != nil {
+		t.Fatal(e)
+	}
+	expire(f.Command.ID(), `clock_timestamp()`)
+	time.Sleep(20 * time.Millisecond)
+	if review, _, _, e := f.Verifier.NextRejectedStop(ctx, f.Policy.Repository); e != nil || review != "" {
+		t.Fatal("the original's expiry stopped a second repair whose parent is live", review, e)
+	}
+	if _, e := f.Admin.Pool.Exec(`UPDATE execution_requests SET expires_at=$2 WHERE id=$1`, f.Command.ID(), originalExpiry); e != nil {
+		t.Fatal(e)
+	}
+	expire(firstChild, `clock_timestamp()`)
+	time.Sleep(20 * time.Millisecond)
+	if review, reason, unstarted, e := f.Verifier.NextRejectedStop(ctx, f.Policy.Repository); e != nil || review == "" || reason != "expired" || unstarted != "" {
+		t.Fatal("the first child's expiry did not stop the second repair", review, reason, unstarted, e)
 	}
 }

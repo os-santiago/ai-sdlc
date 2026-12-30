@@ -362,3 +362,28 @@ func TestStopFeedbackReportsATerminalReviewHandoffOfAPerKindRepair(t *testing.T)
 		t.Fatal(err)
 	}
 }
+
+// A second repair's candidate (attempt 3 under the per-kind budget) has
+// spent both kinds: a refusal by the kind other than its own lineage's is
+// terminal at once, without a hand-off decision or expiry (issue #1876).
+func TestStopFeedbackReportsASecondRepairRefusedByTheOtherKind(t *testing.T) {
+	f := newStopFixture(t)
+	secondRepair := func(issue int) (string, string) {
+		f.issue(issue, 1, true)
+		item := f.workItem(issue, "running")
+		first := f.execution(item, 1, "candidate-captured", 0, 120)
+		child := f.execution(item, 2, "candidate-captured", 0, 90)
+		second := f.execution(item, 3, "candidate-captured", 0, 40)
+		f.repairOf(item, f.verification(first, "comparison-failed", 110), first, child)
+		review := f.review(item, child, "request-changes", "complete", 60)
+		f.seed(fmt.Sprintf(`UPDATE execution_repairs SET repair_budget=2 WHERE work_item_uuid='%s'`, item),
+			fmt.Sprintf(`INSERT INTO execution_repairs(work_item_uuid,parent_review_id,parent_candidate_id,parent_allocation_id,child_request_id,child_allocation_id,handoff_digest,child_payload,expires_at,attempt,repair_budget,parent_repair_child)
+ VALUES('%s','%s','%s','%s','%s','%s','%s','\x01',clock_timestamp()+interval '1 hour',3,2,'%s')`, item, review, child, NewID(), second, NewID(), stopDigest("rh", item), child))
+		return item, second
+	}
+	item, second := secondRepair(70)
+	f.verification(second, "comparison-failed", 10)
+	if c, ok := candidateFor(f.candidates(), item); !ok || c.Stage != StopStageVerification || c.Attempt != 3 {
+		t.Fatalf("second repair's verification refusal %+v %v", c, ok)
+	}
+}

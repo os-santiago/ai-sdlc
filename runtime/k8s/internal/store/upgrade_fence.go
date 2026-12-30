@@ -903,8 +903,11 @@ var SyntaxGateMigrations = []string{"0106_generation_syntax_gate.sql"}
 //   - every existing lineage row reads as attempt 2, budget 1 and no chain,
 //     which is what it is (no earlier release derives a second repair), so
 //     no row changes meaning; a budget-1 row can never be chained (the chain
-//     foreign key requires budget 2 on both rows), so a work item that holds
-//     one keeps exactly one repair, as the replaced key required;
+//     foreign key requires budget 2 on both rows, and the shape check
+//     refuses an attempt-3 row chained onto itself, which the chain key
+//     would otherwise satisfy), and a work item holds one row per attempt,
+//     so a work item that holds a budget-1 row keeps exactly one repair, as
+//     the replaced key required;
 //   - the replaced keys admit every row set the old ones admitted: a source
 //     holds at most one lineage row and one allowance per work item, and the
 //     allowance's allocation was already unique and not null;
