@@ -146,6 +146,8 @@ TEST_GLOBS = {
     'go': ['**/*_test.go'],
     # Exactly what `unittest discover -p 'test_*.py'` runs.
     'python': ['**/test_*.py'],
+    # pytest's default discovery (python_files = test_*.py *_test.py).
+    'pytest': ['**/test_*.py', '**/*_test.py'],
     'node': ['**/*.test.*', '**/*.spec.*', '**/__tests__/**', 'test/**', 'tests/**'],
 }
 NODE_SOURCE_DIRS = ('src', 'lib', 'app', 'test', 'tests', '__tests__')
@@ -2222,28 +2224,36 @@ _PYTEST_FUNCTION = re.compile(r'^[ \t]*(?:async[ \t]+)?def[ \t]+test\w*[ \t]*\('
 
 
 def _python_test_cases(root, files):
-    """A static count of the test functions pytest's default discovery finds:
-    one per "def test..." (or "async def test...") in a test_*.py or *_test.py
-    file. A parametrized test reports one case per parameter set and a
-    helper named test... that is not collected is counted too, so it is an
-    estimate, not a bound; each file is read up to MAX_READ."""
+    """A static estimate of the test functions pytest's default discovery
+    finds: one per "def test..." (or "async def test...") in a test_*.py or
+    *_test.py file. It is not a bound either way: a parametrized test reports
+    one case per parameter set (context-peer counts about 620 statically and
+    reports about 880), a helper named test... that is not collected is
+    counted, files deeper than MAX_DEPTH directories are not seen, and each
+    file is read only up to MAX_READ bytes."""
     return sum(len(_PYTEST_FUNCTION.findall(_read(root / f))) for f in files if _PYTEST_FILE.search(f))
 
 
+# How the static count is limited, stated in each note on it.
+_PYTEST_COUNT_LIMITS = ('a static count of "def test" (parametrized tests report one case per parameter set, so a run '
+                        'reports more; files over %d KiB or more than %d directories deep are not fully counted)'
+                        % (MAX_READ // 1024, MAX_DEPTH))
+
+
 def _python_case_notes(cases, notes):
-    """Review notes on the report's case bound for a Python proposal: the
-    count always, a WARNING above the bound (#1868 item 2)."""
+    """Review notes on the report's case bound for a pytest proposal, which
+    writes a JUnit report: the count when the static count finds any test
+    function, a WARNING above the bound (#1868 item 2)."""
     if cases > MAX_REPORT_CASES:
-        notes.append('WARNING: the test files define about %d test functions by a static count of "def test" '
-                     '(parametrized tests report more cases), more than the %d cases the verifier reads from one '
-                     'JUnit report (pytest --junitxml). A report over that bound is refused, and then no '
+        notes.append('WARNING: the test files define about %d test functions by %s, more than the %d cases the '
+                     'verifier reads from one JUnit report. A report over that bound is refused, and then no '
                      'verification can decide: count the cases with "pytest --collect-only -q" and narrow '
-                     'verification.command if it is over.' % (cases, MAX_REPORT_CASES))
+                     'verification.command if it is over.' % (cases, _PYTEST_COUNT_LIMITS, MAX_REPORT_CASES))
     elif cases:
-        notes.append('The test files define about %d test functions by a static count of "def test" (parametrized '
-                     'tests report more cases); the verifier reads at most %d cases from one JUnit report (pytest '
-                     '--junitxml). %sCount them with "pytest --collect-only -q".'
-                     % (cases, MAX_REPORT_CASES, 'That is close to the bound. ' if cases > NEAR_REPORT_CASES else ''))
+        notes.append('The test files define about %d test functions by %s; the verifier reads at most %d cases from '
+                     'one JUnit report. %sCount them with "pytest --collect-only -q".'
+                     % (cases, _PYTEST_COUNT_LIMITS, MAX_REPORT_CASES,
+                        'That is close to the bound. ' if cases > NEAR_REPORT_CASES else ''))
 
 
 def _case_notes(cases, modules, notes):
@@ -2640,12 +2650,18 @@ def _package_path(root, directory):
     return all((root / '/'.join(parts[:i + 1]) / '__init__.py').is_file() for i in range(len(parts)))
 
 
+# The pytest command: isolated (-I keeps a root pytest.py and PYTHON* variables
+# out), no cache directory in the checkout, and one JUnit report (#1867).
+PYTEST_COMMAND = ['python3', '-I', '-B', '-m', 'pytest', '-p', 'no:cacheprovider', '--junitxml=' + JUNIT_REPORT]
+
+
+def _uses_pytest(root, text):
+    return 'pytest' in text or any((root / n).is_file() for n in ('conftest.py', 'pytest.ini'))
+
+
 def _python(root, notes):
     text = ' '.join(_read(root / n) for n in ('pyproject.toml', 'setup.cfg', 'requirements.txt', 'tox.ini'))
-    if 'pytest' in text or (root / 'conftest.py').is_file():
-        notes.append('The repository mentions pytest, which is not in the pinned Python image: the proposal runs '
-                     'unittest discovery. Use a toolchain image with pytest and the dependencies, then change '
-                     'verification.command.')
+    pytest = _uses_pytest(root, text)
     if re.search(r'^[ \t]*(dependencies|install_requires)[ \t]*=', text, re.M) or _read(root / 'requirements.txt').strip():
         notes.append('The project declares dependencies: tests run offline, so they must be in the toolchain image.')
     verification = {'image': IMAGES['python'],
@@ -2654,7 +2670,20 @@ def _python(root, notes):
                     'network': 'none', 'result': {'exitCode': True}, 'repeat': 2,
                     'testGlobs': list(TEST_GLOBS['python']), 'harnessGlobs': list(HARNESS['python'])}
     files = _walk(root)
-    _python_case_notes(_python_test_cases(root, files), notes)
+    if pytest:
+        verification['command'] = list(PYTEST_COMMAND)
+        verification['result']['junitPath'] = JUNIT_REPORT
+        verification['testGlobs'] = list(TEST_GLOBS['pytest'])
+        notes.append('WARNING: the repository uses pytest, which is not in the pinned Python image: replace '
+                     'verification.image with a toolchain image that has pytest and the test dependencies before '
+                     'installing, or every verification fails.')
+        notes.append('The command runs pytest and writes its JUnit report to %s (--junitxml), set as '
+                     'verification.result.junitPath, so decisions are strong (per test) and verification repair '
+                     'reads the failing test names. -I keeps the repository root off sys.path: a root conftest.py '
+                     'or pytest\'s pythonpath setting puts it back if the tests import from the root.' % JUNIT_REPORT)
+        _python_case_notes(_python_test_cases(root, files), notes)
+        # Root-level modules could shadow the test runner (see the Python example).
+        return verification, {'allow': ['**/*.py'], 'deny': ['*.py']}
     hidden = sorted({f.rsplit('/', 1)[0] for f in files if re.search(r'(^|/)test_[^/]*\.py$', f) and '/' in f
                      and not _package_path(root, f.rsplit('/', 1)[0])})
     if hidden:
@@ -2664,7 +2693,9 @@ def _python(root, notes):
     if any(re.search(r'(^|/)[^/]+_test\.py$', f) for f in files):
         notes.append('Files named *_test.py are not run by unittest discovery (test_*.py) and are not counted as '
                      'tests; rename them or change verification.command and testGlobs together.')
-    notes.append('unittest output is not JUnit, so decisions are weak (the reviewer judges them).')
+    notes.append('unittest output is not JUnit, so decisions are weak (the reviewer judges them). With pytest in a '
+                 'toolchain image, run "%s" and set verification.result.junitPath to %s.'
+                 % (' '.join(PYTEST_COMMAND), JUNIT_REPORT))
     # Root-level modules could shadow the test runner (see the Python example).
     return verification, {'allow': ['**/*.py'], 'deny': ['*.py']}
 
@@ -2723,6 +2754,9 @@ def propose_manifest(repository, root, ecosystem=None, modules=None, check=None,
         verification, publication = _jvm(ecosystem, root, selected, notes, containers)
     else:
         verification, publication = {'go': _go, 'node': _node, 'python': _python}[ecosystem](root, notes)
+    repair_warning = project_install.repair_disabled({'verification': verification})
+    if repair_warning:
+        notes.append(repair_warning[0].upper() + repair_warning[1:] + '.')
     _compose_notes(found['compose'], verification.get('services'), notes)
     publication.update(PUBLICATION_LIMITS)
     outside = _out_of_scope_modules(root, _walk(root), publication['allow'])

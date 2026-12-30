@@ -30,6 +30,25 @@ class ProjectManifestInstallTests(unittest.TestCase):
     def tearDown(self):
         github_merge_policy._PROJECT.clear()
 
+    def test_a_manifest_without_a_junit_report_disables_verification_repair_by_name(self):
+        for verification in (None, {}, {'result': {'exitCode': True}}, {'result': {'exitCode': True, 'junitPath': ''}},
+                             {'result': {'exitCode': True, 'junitPath': 7}}, {'result': 'x'}, 'x'):
+            with self.subTest(verification=verification):
+                warning = project_install.repair_disabled({'verification': verification})
+                self.assertEqual(warning, project_install.REPAIR_DISABLED)
+                self.assertIn('verification repair is disabled', warning)
+                self.assertIn('no-test-report', warning)
+        self.assertEqual(project_install.repair_disabled(None), project_install.REPAIR_DISABLED)
+        self.assertIsNone(project_install.repair_disabled(
+            {'verification': {'result': {'exitCode': True, 'junitPath': 'ai-sdlc-junit.xml'}}}))
+
+    def test_the_context_peer_battery_example_loads_with_a_junit_report(self):
+        example = Path(__file__).resolve().parent.parent / 'examples/context-peer.project.json'
+        manifest = project_install.load(example, 'os-santiago/context-peer')
+        self.assertIsNone(project_install.repair_disabled(manifest))
+        self.assertIn('--junitxml=ai-sdlc-junit.xml', manifest['verification']['command'][-1])
+        self.assertEqual(manifest['merge']['rulesetID'], 1)
+
     def test_load_accepts_only_the_installation_repository(self):
         path = write(MANIFEST)
         self.assertEqual(project_install.load(path, 'example/service')['repository'], 'example/service')

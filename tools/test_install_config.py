@@ -55,6 +55,35 @@ class InstallationConfigurationTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 install_config.load(Path(directory) / 'install.json')
 
+    def test_a_project_manifest_without_a_junit_report_is_named_at_plan(self):
+        manifest = {'version': 'ai-sdlc.project/v1', 'repository': 'example/service', 'baseBranch': 'main',
+                    'verification': {'result': {'exitCode': True}},
+                    'merge': {'rulesetID': 1, 'required': [{'context': 'test', 'appID': 15368}],
+                              'strictChecks': True, 'resolveThreads': True, 'humanApprovals': 0}}
+        with tempfile.TemporaryDirectory() as directory:
+            config = dict(self.fixture, repository='example/service', profile='verification', independentReview=True,
+                          publication=True, projectManifest='project.json',
+                          images=str((install.ROOT / 'examples' / self.fixture['images']).resolve()))
+            (Path(directory) / 'install.json').write_text(json.dumps(config))
+
+            def plan(command='plan'):
+                (Path(directory) / 'project.json').write_text(json.dumps(manifest))
+                errors = io.StringIO()
+                with patch.object(install, 'tools', return_value={'helm': 'helm', 'kind': 'kind', 'kubectl': 'kubectl'}), \
+                        patch.object(install, 'run', side_effect=None if command == 'plan' else ValueError('stop')), \
+                        contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(errors):
+                    try:
+                        install.main([command, '--config', str(Path(directory) / 'install.json')])
+                    except ValueError:
+                        pass
+                return errors.getvalue()
+            warned = plan()
+            self.assertIn('Warning: verification repair is disabled: verification.result.junitPath is not set', warned)
+            self.assertIn('no-test-report', warned)
+            self.assertNotIn('verification repair is disabled', plan('status'))
+            manifest['verification']['result']['junitPath'] = 'ai-sdlc-junit.xml'
+            self.assertNotIn('verification repair is disabled', plan())
+
     def test_rejects_untrusted_configuration_before_tools(self):
         invalid = [dict(self.fixture, token='synthetic'), dict(self.fixture, profile='active'),
                    dict(self.fixture, repository='../repo'), dict(self.fixture, cluster='../host'),
