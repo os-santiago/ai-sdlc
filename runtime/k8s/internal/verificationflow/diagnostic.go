@@ -176,8 +176,9 @@ func RefusalDetail(err error) string {
 }
 
 // killDetail is the bounded detail of an infrastructure kill stop (issue
-// #1303): the killed run and its repetition, for example
-// "run=candidate repetition=2", or "" for any other error.
+// #1303, #1832): the killed run, its repetition, and the last observed
+// progress percentage when known, for example
+// "run=baseline repetition=1 progress=49%", or "" for any other error.
 func killDetail(err error) string {
 	var refused DecisionError
 	if !errors.As(err, &refused) || (refused.Reason != repositorytests.VerificationTimeout && refused.Reason != repositorytests.VerificationOutOfMemory) ||
@@ -186,7 +187,11 @@ func killDetail(err error) string {
 	}
 	switch refused.Run {
 	case repositorytests.RunBaseline, repositorytests.RunCross, repositorytests.RunCandidate:
-		return "run=" + refused.Run + " repetition=" + strconv.Itoa(refused.Repetition)
+		detail := "run=" + refused.Run + " repetition=" + strconv.Itoa(refused.Repetition)
+		if refused.Progress != nil && *refused.Progress >= 0 && *refused.Progress <= 100 {
+			detail += " progress=" + strconv.Itoa(*refused.Progress) + "%"
+		}
+		return detail
 	}
 	return ""
 }
@@ -379,9 +384,18 @@ func compareRunsWith(v project.Verification, changes []repositorytests.Change, p
 			refused.Harness = repositorytests.HarnessKind(v, changes)
 		}
 		if decision.Reason == repositorytests.VerificationTimeout || decision.Reason == repositorytests.VerificationOutOfMemory {
-			// The log names which run was killed (issue #1303).
+			// The log names which run was killed and its progress (issues #1303, #1832).
 			_, refused.Run, refused.Repetition = repositorytests.InfrastructureStop(repositorytests.Evidence{Baseline: results[repositorytests.RunBaseline][0],
 				Cross: results[repositorytests.RunCross][0], Candidate: results[repositorytests.RunCandidate]})
+			if runs := results[refused.Run]; refused.Repetition >= 1 && refused.Repetition <= len(runs) {
+				killed := runs[refused.Repetition-1]
+				if killed.Progress != nil {
+					p := *killed.Progress
+					refused.Progress = &p
+				} else if p, ok := repositorytests.DiagnosticProgress(killed.Diagnostic); ok {
+					refused.Progress = &p
+				}
+			}
 		}
 		// Only a candidate failure (every repetition agreed on the exit code
 		// and test statuses, or Decide would have said uncertain) carries a

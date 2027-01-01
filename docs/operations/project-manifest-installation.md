@@ -671,6 +671,48 @@ to raise it, is in
 [bring your own repository](../bring-your-own-repository.md#memory). A run
 that does exceed it stops as `verification-out-of-memory`.
 
+### Preflight baseline measurement and sizing `timeoutSeconds`
+
+Issue #1832. A repository's test suite grows over time and can silently
+outgrow the manifest's `verification.timeoutSeconds` and `verification.cpu`
+budget, causing every flow's baseline run to stop as `verification-timeout`
+before any candidate can pass.
+
+**Preflight measurement.** At install or project-configuration time (and after
+major suite growth), run the manifest's exact `verification.command` once
+offline on the unmodified base revision at the configured `verification.cpu`
+and `verification.memory` on the reference host (same container runtime and
+storage class as verification pods):
+
+1. Record the wall-clock duration of the baseline run.
+2. Compare the measured duration against `verification.timeoutSeconds` (schema
+   range 30–600 s). **Warn or refuse configuration when the baseline exceeds
+   70% of `timeoutSeconds`** (for example > 210 s at `timeoutSeconds: 300`, or
+   > 420 s at the 600 s maximum), leaving at least 30% headroom for cluster
+   load, Kata VM overhead, and candidate test additions.
+3. When a verification does time out, check the stop log's `progress=<N>%`
+   field (for example `run=baseline repetition=1 progress=49%`) to estimate
+   the full-suite duration (`timeoutSeconds / (progress / 100)`) and size the
+   manifest accordingly.
+4. Because the baseline depends only on the unmodified base revision and not
+   on the candidate, per-base-revision baseline caching is a complementary
+   future optimization when multiple flows verify against the same base SHA.
+
+**`context-peer` manifest guidance.** During daily release validation
+(`context-peer#48`, 2026-12-27), the full `pytest` baseline suite at
+`cpu: "1"`, `memory: "1Gi"`, and `timeoutSeconds: 300` reached only 49% before
+the runner killed it (exit 124), implying a full-suite duration of ~610 s at
+1 CPU. For `context-peer` (and similar Python/pytest repositories whose suite
+exceeds 210 s at 1 CPU):
+
+- Raise `verification.timeoutSeconds` to `600` (the schema maximum) and raise
+  `verification.cpu` (for example `"2"` with `pytest -n auto` / xdist if
+  installed, or faster test fixtures) until the preflight baseline measurement
+  completes within **70% of `timeoutSeconds`** (≤ 420 s at `timeoutSeconds: 600`).
+- Re-run the preflight baseline measurement after changing `verification.cpu`,
+  `verification.memory`, or `verification.command`, and reinstall the manifest
+  with an authority rotation so the new digest is signed.
+
 The `rest-villains` example
 ([`examples/quarkus-super-heroes-rest-villains.project.json`](../../examples/quarkus-super-heroes-rest-villains.project.json))
 stays the minimal, plain Maven image variant: without a browser it cannot

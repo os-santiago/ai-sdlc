@@ -1298,15 +1298,28 @@ a run the runner observed being killed decides nothing:
   `uncertain`. The delta refusals (`harness-changed`, `test-deleted`,
   `no-test-change`, `invalid-delta`) still come first, since they do not
   depend on the runs.
-- **The log** names the cause and the first killed run (baseline, cross,
-  then candidate repetitions in order), followed by the operator-only
-  excerpts of the failed baseline and candidate runs, which show where the
-  run was when it was killed:
+- **The log** names the cause, the first killed run (baseline, cross,
+  then candidate repetitions in order), and the last observed progress
+  percentage when the runner saw one (for example pytest's `[ 49%]`,
+  issue #1832), followed by the operator-only excerpts of the failed
+  baseline and candidate runs, which show where the run was when it was
+  killed:
 
   ```text
-  verification reconciliation stopped safely: verification-timeout run=candidate repetition=1
-  verification diagnostic (operator only, untrusted repository output): run=candidate repetition=1 exitCode=124 output="..."
+  verification reconciliation stopped safely: verification-timeout run=baseline repetition=1 progress=49%
+  verification diagnostic (operator only, untrusted repository output): run=baseline repetition=1 exitCode=124 output="..."
   ```
+
+- **Deterministic candidate collection failure precedence (`decide/v14`,
+  issue #1832).** When the baseline or cross run was killed, but every
+  candidate repetition completed and failed deterministically at test
+  collection with the same `SyntaxError` or `ImportError` raised only in the
+  candidate's own added or modified files (no passing tests, no killed
+  candidate repetition), verification returns the repairable
+  `candidate-failed` with its failure summary instead of stopping as
+  infrastructure. This can never make a candidate pass; it only ensures
+  repairable candidate defects produce repair feedback even while the
+  operator is sizing `timeoutSeconds`.
 
 - **Repetitions.** The candidate pod runs the command `repeat` times in
   sequence. After a killed repetition the runner stops repeating and writes

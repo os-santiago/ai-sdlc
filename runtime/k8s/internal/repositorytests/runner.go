@@ -194,8 +194,12 @@ func (r Runner) Run(ctx context.Context) (Run, error) {
 			result.CollectionErrorModules = collections
 		}
 	}
-	if code != 0 && failure != nil {
+	if code != 0 && output != nil {
 		output.flush()
+		if timedOut && output.hasProgress {
+			p := output.progress
+			result.Progress = &p
+		}
 	}
 	if code != 0 && r.Summarize {
 		// A command that could not be found has no report: the summary
@@ -204,6 +208,7 @@ func (r Runner) Run(ctx context.Context) (Run, error) {
 	}
 	if code != 0 && r.Locate {
 		result.CompileErrors = failure.compileErrors()
+		result.CollectionError = failure.collectionError()
 		result.MissingDependencies = failure.missingDependencies()
 	}
 	return result, nil

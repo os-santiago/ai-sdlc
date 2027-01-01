@@ -75,7 +75,12 @@ const Recipe = "repository-tests/v1"
 // adds the collection-failure rule (issue #1870, see CollectionErrorModules): a
 // new test of a changed Python test file whose module could not be
 // collected on the base code (a pytest collection error in the cross run)
-// counts as failing on the base code.
+// counts as failing on the base code; it also refines the infrastructure kill
+// rule's precedence (issue #1832): when a baseline or cross run was killed,
+// but every candidate repetition completed and failed deterministically at
+// test collection with the same SyntaxError or ImportError in the candidate's
+// own changed files, decide "candidate-failed" (repairable) instead of
+// stopping as infrastructure.
 const RulesVersion = "decide/v14"
 
 // AlreadySatisfied is the reason of a refusal that names an outcome rather
@@ -226,6 +231,14 @@ type Run struct {
 	// LocateArgument (the cross run) whose output named a compiler error.
 	// Unlike Failure it is evidence: see CompileErrors.
 	CompileErrors *CompileErrors `json:"compileErrors,omitempty"`
+	// CollectionError is set only on a failed run of a runner given
+	// LocateArgument whose output named a deterministic test collection
+	// error (SyntaxError or ImportError, issue #1832). Like CompileErrors it
+	// is evidence: Decide reads only the candidate runs', and only to turn
+	// an infrastructure stop from a killed baseline/cross run into a
+	// repairable "candidate-failed" refusal when every repetition fails with
+	// the same error in the candidate's own changed files. Never passes.
+	CollectionError *CollectionError `json:"collectionError,omitempty"`
 	// Classes is set only on a run of a runner given LocateArgument whose
 	// report has a case with a class: each such case's ClassKey by its test
 	// identity. The compile-failure rule reads the candidate's.
@@ -266,6 +279,10 @@ type Run struct {
 	// decided as before. Decide stops such a verification as
 	// VerificationOutOfMemory (issue #1303).
 	OutOfMemory bool `json:"outOfMemory,omitempty"`
+	// Progress is the last test-runner progress percentage (0..100, e.g.
+	// pytest's "[ 49%]") observed before a run timed out (issue #1832).
+	// Operator-only diagnostic metadata: Decide ignores it.
+	Progress *int `json:"progress,omitempty"`
 }
 
 // InfrastructureKill is the infrastructure decision a run's observed kill
@@ -412,6 +429,37 @@ func validCompileErrors(c CompileErrors) bool {
 	return true
 }
 
+// Kinds of deterministic test collection errors (CollectionError.Kind).
+const (
+	CollectionErrorSyntax = "SyntaxError"
+	CollectionErrorImport = "ImportError"
+)
+
+// CollectionError is the deterministic test collection error observed during a
+// failed run (issue #1832): Kind ("SyntaxError" or "ImportError") and the
+// sorted, unique, clean relative workspace paths where it was raised.
+// Truncated means the error set may be incomplete (mixed kinds, a file outside
+// the workspace, beyond MaxCompileErrorFiles, or a cut output line); Decide
+// uses it only when complete.
+type CollectionError struct {
+	Kind      string   `json:"kind"`
+	Files     []string `json:"files"`
+	Truncated bool     `json:"truncated,omitempty"`
+}
+
+func validCollectionError(c CollectionError) bool {
+	if (c.Kind != CollectionErrorSyntax && c.Kind != CollectionErrorImport) ||
+		c.Files == nil || len(c.Files) > MaxCompileErrorFiles || (len(c.Files) == 0 && !c.Truncated) {
+		return false
+	}
+	for i, file := range c.Files {
+		if !validLocation(SourceLocation{Path: file, Line: 1}) || failuresummary.CredentialShaped(file) || (i > 0 && c.Files[i-1] >= file) {
+			return false
+		}
+	}
+	return true
+}
+
 // ParseRun accepts exactly one bounded runner result; the exit code must be
 // stated explicitly, so a missing value can never read as success.
 func ParseRun(raw []byte) (Run, error) {
@@ -433,6 +481,12 @@ func ParseRun(raw []byte) (Run, error) {
 		return Run{}, ErrResult
 	}
 	if r.CompileErrors != nil && (r.ExitCode == 0 || !validCompileErrors(*r.CompileErrors)) {
+		return Run{}, ErrResult
+	}
+	if r.CollectionError != nil && (r.ExitCode == 0 || !validCollectionError(*r.CollectionError)) {
+		return Run{}, ErrResult
+	}
+	if r.Progress != nil && (r.ExitCode == 0 || *r.Progress < 0 || *r.Progress > 100) {
 		return Run{}, ErrResult
 	}
 	if r.MissingDependencies && r.ExitCode == 0 {
@@ -1018,9 +1072,15 @@ func DecideWith(v project.Verification, e Evidence, policy Policy) Decision {
 	// modified: the changed test files that exist at the base revision,
 	// which the already-satisfied rule's modified-file evidence reads.
 	modified := map[string]Change{}
+	// changed: all files the candidate added or modified (not deleted),
+	// which the deterministic collection failure rule checks (decide/v14).
+	changed := map[string]bool{}
 	for _, change := range e.Changes {
 		if project.CleanPath(change.Path) != nil || (change.Added && change.Deleted) {
 			return result(false, "invalid-delta")
+		}
+		if !change.Deleted {
+			changed[change.Path] = true
 		}
 		update := versionUpdate(v, change)
 		if !update && !v.MatchesTest(change.Path) {
@@ -1088,7 +1148,17 @@ func DecideWith(v project.Verification, e Evidence, policy Policy) Decision {
 	}
 	// A killed run decided nothing (the infrastructure kill rule); this is
 	// also the only way past a candidate that stopped repeating.
+	// Precedence refinement (decide/v14, issue #1832): when the baseline or
+	// cross run was killed, but every candidate repetition completed and
+	// failed deterministically at test collection with the same SyntaxError
+	// or ImportError in the candidate's own changed files, decide
+	// "candidate-failed" (repairable) instead of stopping as infrastructure.
+	// This can never pass a candidate; it only turns an infrastructure stop
+	// into repair feedback.
 	if reason, _, _ := InfrastructureStop(e); reason != "" {
+		if deterministicCollectionFailure(v, e, changed) {
+			return result(false, "candidate-failed")
+		}
 		return result(false, reason)
 	}
 	first := e.Candidate[0]
@@ -1253,6 +1323,51 @@ func executedTestFiles(tests map[string]bool, run Run) (files []string, unmatche
 		out = out[:MaxSummaryPaths]
 	}
 	return out, len(out) == 0 && len(tests) > 0
+}
+
+// deterministicCollectionFailure reports whether every candidate repetition
+// completed (all v.Repeat runs, none killed) and failed deterministically at
+// test collection with the same SyntaxError or ImportError raised in the
+// candidate's own added or modified files (decide/v14, issue #1832).
+func deterministicCollectionFailure(v project.Verification, e Evidence, changed map[string]bool) bool {
+	if len(e.Candidate) != v.Repeat {
+		return false
+	}
+	first := e.Candidate[0]
+	for _, run := range e.Candidate {
+		if run.InfrastructureKill() != "" || run.ExitCode == 0 || run.ExitCode == 124 || run.ExitCode == 125 || run.ExitCode >= 128 {
+			return false
+		}
+		if anyPass(run.Tests) {
+			return false
+		}
+		c := run.CollectionError
+		if c == nil || c.Truncated || len(c.Files) == 0 || (c.Kind != CollectionErrorSyntax && c.Kind != CollectionErrorImport) {
+			return false
+		}
+		for _, file := range c.Files {
+			if !changed[file] {
+				return false
+			}
+		}
+		if run.ExitCode != first.ExitCode || !sameTests(run.Tests, first.Tests) ||
+			c.Kind != first.CollectionError.Kind || !sameStrings(c.Files, first.CollectionError.Files) {
+			return false
+		}
+	}
+	return true
+}
+
+func sameStrings(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }
 
 // InfrastructureStop names the infrastructure kill rule's outcome (see
