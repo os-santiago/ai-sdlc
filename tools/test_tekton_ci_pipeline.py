@@ -3,6 +3,7 @@ import argparse
 import base64
 import contextlib
 import copy
+import functools
 import hashlib
 import inspect
 import io
@@ -35,15 +36,20 @@ CACHE_PIPELINE = 'ai-sdlc-maven-dependency-cache'
 OVERLAY_VECTORS = tekton.ROOT / 'runtime/k8s/internal/project/testdata/overlay-artifacts.json'
 
 
-def documents():
+@functools.lru_cache(maxsize=1)
+def _documents_template():
     docs = []
     for name in tekton.CI_FILES:
         docs.extend(d for d in yaml.safe_load_all((tekton.CI_DIR / name).read_text()) if d)
-    return docs
+    return tuple(docs)
+
+
+def documents():
+    return copy.deepcopy(list(_documents_template()))
 
 
 def by_kind(kind):
-    return {d['metadata']['name']: d for d in documents() if d['kind'] == kind}
+    return {d['metadata']['name']: copy.deepcopy(d) for d in _documents_template() if d['kind'] == kind}
 
 
 def containers(task):
@@ -57,7 +63,9 @@ def containers(task):
 
 
 def step(task, name):
-    return next(s for s in by_kind('Task')[task]['spec']['steps'] if s['name'] == name)
+    return copy.deepcopy(next(s for d in _documents_template()
+                              if d['kind'] == 'Task' and d['metadata']['name'] == task
+                              for s in d['spec']['steps'] if s['name'] == name))
 
 
 def execute(text, env, path_prefix=''):
@@ -4471,10 +4479,12 @@ class MavenUpdateTaskTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             Path(directory, 'source/.mvn/maven.config').unlink()
             # The 64 KiB bound (audit round 2, L3).
-            Path(directory, 'source/.mvn/jvm.config').write_text('-ea\n' * (65536 // 4))
+            at_bound = ('-D' + 'a' * 1021 + '\n') * 64
+            self.assertEqual(len(at_bound), 65536)
+            Path(directory, 'source/.mvn/jvm.config').write_text(at_bound)
             result, args, _ = self.maven(directory)
             self.assertEqual(result.returncode, 0, result.stderr)
-            Path(directory, 'source/.mvn/jvm.config').write_text('-ea\n' * (65536 // 4) + ' ')
+            Path(directory, 'source/.mvn/jvm.config').write_text(at_bound + ' ')
             result, args, started = self.maven(directory)
             self.assertEqual((result.returncode, args, started), (2, None, False))
             self.assertIn('larger than 64 KiB', result.stderr)
