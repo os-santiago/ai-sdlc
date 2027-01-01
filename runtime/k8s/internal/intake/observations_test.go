@@ -61,12 +61,12 @@ func TestIssueObservationKeepsActualReadTimeAndRejectsExpiredLease(t *testing.T)
 	if err != nil || lease == nil {
 		t.Fatal("fixture lease unavailable")
 	}
-	snapshot, err := f.poller.snapshot(ctx, 3)
+	snapshot, _, err := f.poller.snapshot(ctx, 3)
 	if err != nil {
 		t.Fatal(err)
 	}
 	readAt := time.Now().Add(-10 * time.Minute).UTC().Truncate(time.Microsecond)
-	if _, err = f.poller.record(ctx, snapshot, lease.token, readAt); err != nil {
+	if _, err = f.poller.record(ctx, snapshot, authorization{}, lease.token, readAt); err != nil {
 		t.Fatal(err)
 	}
 	var observed time.Time
@@ -88,7 +88,10 @@ func TestIssueObservationKeepsActualReadTimeAndRejectsExpiredLease(t *testing.T)
 		t.Fatal(err)
 	}
 	done := make(chan error, 1)
-	go func() { _, err := f.poller.record(ctx, snapshot, lease.token, time.Now()); done <- err }()
+	go func() {
+		_, err := f.poller.record(ctx, snapshot, authorization{}, lease.token, time.Now())
+		done <- err
+	}()
 	deadline := time.Now().Add(time.Second)
 	for {
 		var waiting int

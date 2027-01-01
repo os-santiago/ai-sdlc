@@ -1,0 +1,188 @@
+---
+# Production baseline of the delivery demo (docs/operations/production-delivery.md):
+# a delivery registry, the runtime base image, and each module (with its
+# PostgreSQL when it declares one) in the production namespace, bootstrapped
+# from a Tekton image build of the source repository. The defaults deploy
+# quarkus-super-heroes; another single- or multi-module Quarkus JVM
+# repository sets the repository, the Tekton CI catalog and the modules
+# below (docs/operations/production-delivery.md#another-repository). Every value is a name, an address or a
+# pinned image; the registry push credential is generated on the host,
+# kept under the cluster state directory (0600) and never printed.
+
+ai_sdlc_production_namespace: ai-sdlc-production
+ai_sdlc_production_registry_namespace: ai-sdlc-delivery
+# The Service DNS name images carry. Nodes cannot resolve cluster DNS, so the
+# production node's containerd maps it to the fixed cluster IP below
+# (certs.d/<host>:5000/hosts.toml); CI pods push to the cluster IP.
+ai_sdlc_production_registry_host: registry.ai-sdlc-delivery.svc.cluster.local
+# A free address inside the cluster's Service range (kind: 10.96.0.0/16).
+# It is immutable once the Service exists.
+ai_sdlc_production_registry_cluster_ip: 10.96.200.50
+ai_sdlc_production_registry_image: quay.io/konflux-ci/zot@sha256:92cb058816f30d14d3b64d85f8ddd6c4c681fbf9263af04085cd520c0bc7db42
+ai_sdlc_production_registry_storage: 5Gi
+ai_sdlc_production_registry_storage_class: standard
+# The one account that may push (anonymous clients may only pull).
+ai_sdlc_production_registry_user: ai-sdlc-ci
+
+# The node the production workloads, the registry and their volumes run on.
+# The sandbox workers are tainted for CI, so it defaults to the control plane.
+# Empty: <cluster>-control-plane.
+ai_sdlc_production_node: ""
+
+# Runtime base: quarkus-super-heroes' src/main/docker/Dockerfile.jvm without
+# its COPY lines (templates/Containerfile.base.j2), built once on this host
+# with podman and pushed by digest. The upstream base is pinned by digest.
+# Nothing in it is specific to that repository: run-java.sh starts
+# /deployments/quarkus-run.jar, the Quarkus fast-jar any module appends, and
+# the JDK 25 runtime runs Java 21 (or older) bytecode. The repository name
+# is kept so existing installations keep their base.
+ai_sdlc_production_base_from: registry.access.redhat.com/ubi10/openjdk-25-runtime:1.24@sha256:2ae7ec188336501d8be84045495c742708fe931a0d8e919f821f27af3a537ca5
+ai_sdlc_production_base_repository: superheroes-jvm-base
+
+# Source of the bootstrap images: an ai-sdlc-maven-image run per module.
+ai_sdlc_production_repository: os-santiago/quarkus-super-heroes
+# The "system" label of every production object.
+ai_sdlc_production_system: "{{ ai_sdlc_production_repository.split('/') | last | lower }}"
+ai_sdlc_production_base_branch: main
+# Full commit SHA to bootstrap from; empty: the base-branch head.
+ai_sdlc_production_revision: ""
+# Tekton CI catalog (relative to the checkout) that lists the modules.
+ai_sdlc_production_project: runtime/k8s/deploy/tekton-ci/projects/quarkus-super-heroes.json
+ai_sdlc_production_build_wait_seconds: 3600
+# Build a new bootstrap image even when the Deployment already runs a
+# registry image (by default a rerun keeps what the delivery controller
+# deployed).
+ai_sdlc_production_rebuild: false
+
+ai_sdlc_production_postgres_image: docker.io/library/postgres:18-alpine@sha256:0115267ab5a509022df9319c77be365cef335adb71556c75f60f5360ee247e71
+# Each module's PostgreSQL keeps its data on a claim of this size, so the
+# schema and data survive a recreated database pod. The %prod
+# profile still drops and recreates the schema on every application start,
+# so demo resets are unchanged.
+ai_sdlc_production_database_storage: 1Gi
+# One-run acknowledgement of data loss for all legacy emptyDir databases.
+ai_sdlc_production_db_legacy_reset: false
+# Use kind's local-path class or let OpenShift select the cluster default.
+# OpenShift up overrides this with storage.storageClass when configured.
+ai_sdlc_production_database_storage_class: "{{ 'standard' if ai_sdlc_production_platform == 'kind' else '' }}"
+# The modules: application port and NodePort, its database, and the
+# datasource kind its Quarkus configuration reads (jdbc or reactive). A
+# module the project manifest delivers declares the same NodePort as its
+# delivery.modules[].nodePort: ./install.sh local derives the flow console's
+# production link from it (docs/operations/delivery-controller.md#production-link).
+# Each module also takes, optionally:
+# - path: the module directory, a key of the catalog's modules (default: the
+#   name), for example "." for a single-module repository whose pom.xml is at
+#   the root; the name stays the image repository, Deployment and Service
+#   (the manifest's delivery.modules[].path);
+# - no database_service (with no database, database_user or datasource): no
+#   PostgreSQL, claim, Secret, wait-for-database init container or
+#   datasource environment, for an application that needs no database (for
+#   example in-memory H2);
+# - page: a path whose answer must contain <html (default /); empty skips
+#   that check for a module without a page.
+ai_sdlc_production_modules:
+  - name: rest-villains
+    port: 8084
+    node_port: 30084
+    database_service: villains-db
+    database: villains_database
+    database_user: superbad
+    datasource: jdbc
+    smoke: /api/villains/random
+  - name: rest-heroes
+    port: 8083
+    node_port: 30083
+    database_service: heroes-db
+    database: heroes_database
+    database_user: superman
+    datasource: reactive
+    smoke: /api/heroes/random
+
+ai_sdlc_production_rollout_seconds: 300
+# How long the host waits for each NodePort to answer.
+ai_sdlc_production_smoke_seconds: 180
+
+# How each module's Service is reached from outside the cluster
+# (docs/operations/openshift.md#production-routes):
+# - nodeport (default, kind): a NodePort on the production node's address;
+# - route (OpenShift): a ClusterIP Service behind an OpenShift Route with edge
+#   TLS (the ingress controller's default certificate, plain HTTP
+#   redirected); node_port is then not used. The application admits only the
+#   router's namespace and the delivery controller.
+ai_sdlc_production_exposure: nodeport
+# route only: the cluster's apps domain. Each Route then gets the host
+# <module>-<production namespace>.<apps domain>; empty lets the router
+# assign the host, which the role reads back from the Route.
+ai_sdlc_production_apps_domain: ""
+# route only: a PEM bundle on this host that verifies the router's
+# certificate for the smoke checks (for example the ingress operator's CA on
+# a cluster without a publicly trusted certificate); empty uses the host's
+# trust store. Certificates are always verified.
+ai_sdlc_production_route_ca_file: ""
+# route only: the namespace of the delivery controller, whose in-cluster
+# smoke checks and soak reach the application on its port.
+ai_sdlc_production_controller_namespace: ai-sdlc-runtime
+
+# Where the role runs (docs/operations/openshift.md#production-bootstrap):
+# - kind (default): everything above, unchanged;
+# - openshift: an installation of ./install.sh local --platform openshift
+#   with --delivery --delivery-registry internal (its openshift-ownership.json
+#   record and kubeconfig copy). Images live in the OpenShift integrated
+#   registry under the production namespace
+#   (image-registry.openshift-image-registry.svc:5000/<namespace>): no zot,
+#   push credential, containerd mapping or production node. Pods set no fixed
+#   UID, GID or fsGroup (restricted-v2 assigns the namespace's), the database
+#   image supports an arbitrary UID, and exposure must be route.
+ai_sdlc_production_platform: kind
+# openshift only: the PostgreSQL image, the upstream Debian variant, whose
+# entrypoint runs initdb as an arbitrary UID through nss_wrapper (the Alpine
+# variant has no nss_wrapper and needs UID 70). Same environment, probes and
+# mounts as the kind image.
+ai_sdlc_production_openshift_postgres_image: docker.io/library/postgres:18-trixie@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
+# openshift only: how this host reaches the integrated registry to seed the
+# base image. Empty: a kubectl port-forward to service/image-registry in
+# openshift-image-registry on the loopback interface (the hop inside the
+# API server tunnel skips TLS verification: the registry certificate names
+# the Service, not 127.0.0.1). Otherwise the registry's exposed route host
+# (oc get route default-route -n openshift-image-registry), verified against
+# the host's trust store or ai_sdlc_production_route_ca_file.
+ai_sdlc_production_image_registry_endpoint: ""
+# openshift only: the installation's --runtime-class for the image build's
+# sandboxed step (for example kata); empty: tools/tekton_ci_run.py's default.
+ai_sdlc_production_runtime_class: ""
+# openshift only: a project manifest (JSON) whose delivery section the role
+# rewrites for the integrated registry: delivery.registry and
+# delivery.baseImage point at the seeded base by digest and modules[].nodePort
+# is dropped (Routes, not node ports). Written to
+# <state>/production/project-manifest.openshift.json; empty: no manifest.
+ai_sdlc_production_project_manifest: ""
+# openshift only: how long the role waits for the cluster's token controller
+# to fill the pusher's token Secret (ai-sdlc-ci/ai-sdlc-delivery-pusher-token,
+# which the chart renders) before it refuses to start an image run; 0 to 600.
+ai_sdlc_production_pusher_token_wait_seconds: 60
+# openshift only: the ServiceAccount (namespace/name) whose short-lived token
+# (TokenRequest, 10 minutes) pushes the base image. The chart's delivery
+# pusher, bound to system:image-builder in the production namespace, after
+# the installer; ./install.sh openshift up seeds before the installer
+# (production-seed.yml) as a dedicated account it creates and removes
+# (docs/operations/openshift.md#production-bootstrap).
+ai_sdlc_production_base_pusher: ai-sdlc-ci/ai-sdlc-delivery-pusher
+# openshift only: a base digest known from an earlier seed (the project
+# manifest variant up keeps outside the state directory), used when
+# <state>/production/base-image.json records none for the current tag, so a
+# rerun after the state was lost copies nothing while the registry still
+# serves it under that tag. Empty: none.
+ai_sdlc_production_base_known_digest: ""
+# openshift only: the base digest an existing installation binds (its project
+# manifest variant): kept as is, looked up in the registry by digest, with
+# no build or copy; a current Containerfile that would build another base is
+# reported as stale. ./install.sh openshift up sets it while an installation
+# exists; rotating the base is a reinstall (down, then up). Empty: none.
+ai_sdlc_production_base_keep_digest: ""
+# seed.yml only (production-seed.yml, run by ./install.sh openshift up before
+# the installer, which has not written its state kubeconfig yet): the
+# administrator kubeconfig and context, and the cluster UID it must reach.
+ai_sdlc_production_seed_kubeconfig: ""
+ai_sdlc_production_seed_context: ""
+ai_sdlc_production_seed_cluster_uid: ""

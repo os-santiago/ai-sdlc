@@ -17,12 +17,14 @@ import (
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/authority"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/delivery"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/executor"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/intake"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/modelbroker"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/platform/service"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/podtransport"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/sourcefetch"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/store"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/verification"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/verificationflow"
 )
 
@@ -136,11 +138,11 @@ func TestRealVerificationFlowFixture(t *testing.T) {
 	if e != nil {
 		t.Fatal("behavior Kubernetes")
 	}
-	verifier := verificationflow.Runtime{DB: db, Load: policy, Client: client, Image: in.Image}
+	verifier := verificationflow.Runtime{DB: db, Load: policy, Client: client, Image: in.Image, RuntimeClass: executor.DefaultRuntimeClass}
 	if state, e := verifier.PollOnce(ctx); e != nil || state != "behavior-verified" {
 		t.Fatal("behavior prerequisite", state, e)
 	}
-	id, e := db.NextVerifiedForReview(ctx)
+	id, e := db.NextVerifiedForReview(ctx, verification.CurrentRecipeRevision(in.Policy.Repository))
 	if e != nil || id == "" {
 		t.Fatal("verified review input")
 	}

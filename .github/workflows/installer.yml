@@ -1,19 +1,40 @@
 name: installer
 on:
   pull_request:
-    paths: ['examples/*.local-install.json', 'spec/local-install.schema.json', 'install.sh', 'tools/install*', 'tools/*upgrade*.py', 'tools/validate_feedback_browser_guard.py', 'tools/test_feedback_browser_guard.py', 'tools/*diagnostic*.py', 'tools/*tool_budget*.py', 'tools/*approval_window*.py', 'tools/browser_approval_state.py', 'tools/test_browser_approval.py', 'tools/review_repair_*.py', 'tools/review_feedback_source.py', 'tools/test_review_repair_*.py', 'tools/*reviewer*upgrade*.py', 'tools/*build_foundation*.py', 'tools/build_runtime*.py', 'tools/bootstrap*.py', 'tools/test_bootstrap*.py', 'tools/test_build_runtime*.py', 'tools/candidate_install.py', 'tools/prepared_*.py', 'tools/provenance_runtime_install.py', 'tools/test_prepared_configuration.py', 'tools/supply_chain_install.py', 'tools/managed_registry*.py', 'tools/validate_managed_registry.py', 'tools/*konflux*.py', 'tools/saferus_build_fixture.py', 'tools/test_saferus_build_fixture.py', 'runtime/k8s/internal/artifact/**', 'runtime/k8s/components/artifact-builder/**', 'tools/offline*', 'tools/verify_model_mailbox.py', 'tools/verify_workspace_bundle.py', 'tools/test_workspace_writer.py', 'tools/verify_executor.py', 'tools/verify_executor_tool_budget.py', 'tools/verify_reviewer.py', 'runtime/k8s/internal/reviewresult/**', 'tools/verify_pod_transport.py', 'tools/verify_workspace_transport.py', 'tools/verify_workload_resources.py', 'tools/verify_lifecycle_model.py', 'tools/verify_candidate_runtime.py', 'tools/verify_candidate_credentials.py', 'runtime/k8s/internal/execution/**', 'runtime/k8s/tools/**', 'runtime/k8s/internal/candidate/**', 'runtime/k8s/internal/verification/**', 'tools/verify_verification_recipe.py', 'tools/verify_verification_flow.py', 'tools/prepare_verification_fixture.py', 'tools/fixtures/**', 'runtime/k8s/internal/verificationflow/**', 'runtime/k8s/components/verifier/**', 'tools/verify_generative_pilot.py', 'tools/test_generative_pilot.py', 'runtime/k8s/internal/podtransport/**', 'runtime/k8s/internal/modelbroker/**', 'runtime/k8s/internal/store/**', 'tools/model_fixture_environment.py', 'tools/test_model_fixture_*.py', 'tools/fixture_images.py', 'tools/test_fixture_images.py', 'runtime/k8s/internal/executor/**', 'runtime/k8s/internal/engine/**', 'runtime/k8s/components/worker/**', 'runtime/k8s/internal/workspacebundle/**', 'runtime/k8s/internal/modelmailbox/**', 'runtime/k8s/components/model-mailbox/**', 'runtime/k8s/go.mod', 'runtime/k8s/go.sum', 'tools/test_offline_probe.js', 'tools/github_client.py', 'tools/github_merge_policy.py', 'tools/github_merge_install.py', 'runtime/k8s/internal/mergegate/**', 'tools/network_probe.py', 'tools/verify_release_network.py', 'tools/test_verify_release_network.py', 'tools/test_*install*.py', 'tools/test_helm.py', 'tools/test_release_helm.py', 'tools/release_runtime_install.py', 'tools/release_target*.py', 'tools/initial_activation.py', 'tools/test_initial_activation*.py', 'tools/test_release_target*.py', 'tools/*shadow_intake.py', 'tools/verify_local_install.py', 'runtime/k8s/deploy/**', '.github/workflows/installer.yml']
+    paths: ['examples/*.local-install.json', 'spec/local-install.schema.json', 'spec/openshift-beta.schema.json', 'install.sh', 'get.sh', 'tools/install*', 'tools/*upgrade*.py', 'tools/validate_feedback_browser_guard.py', 'tools/test_feedback_browser_guard.py', 'tools/*diagnostic*.py', 'tools/*tool_budget*.py', 'tools/*approval_window*.py', 'tools/browser_approval_state.py', 'tools/test_browser_approval.py', 'tools/review_repair_*.py', 'tools/review_feedback_source.py', 'tools/test_review_repair_*.py', 'tools/*reviewer*upgrade*.py', 'tools/*build_foundation*.py', 'tools/build_runtime*.py', 'tools/bootstrap*.py', 'tools/test_bootstrap*.py', 'tools/test_build_runtime*.py', 'tools/candidate_install.py', 'tools/prepared_*.py', 'tools/provenance_runtime_install.py', 'tools/test_prepared_configuration.py', 'tools/supply_chain_install.py', 'tools/managed_registry*.py', 'tools/validate_managed_registry.py', 'tools/*konflux*.py', 'tools/saferus_build_fixture.py', 'tools/test_saferus_build_fixture.py', 'runtime/k8s/internal/artifact/**', 'runtime/k8s/components/artifact-builder/**', 'tools/offline*', 'tools/verify_model_mailbox.py', 'tools/verify_workspace_bundle.py', 'tools/test_workspace_writer.py', 'tools/verify_executor.py', 'tools/test_verify_executor_mailbox_read.py', 'tools/verify_executor_tool_budget.py', 'tools/verify_reviewer.py', 'runtime/k8s/internal/reviewresult/**', 'tools/verify_pod_transport.py', 'tools/verify_workspace_transport.py', 'tools/verify_workload_resources.py', 'tools/verify_lifecycle_model.py', 'tools/verify_candidate_runtime.py', 'tools/fixture_runtime_class.py', 'tools/test_fixture_runtime_class.py', 'tools/verify_candidate_credentials.py', 'runtime/k8s/internal/execution/**', 'runtime/k8s/tools/**', 'runtime/k8s/internal/candidate/**', 'runtime/k8s/internal/verification/**', 'tools/verify_verification_recipe.py', 'tools/verify_verification_flow.py', 'tools/prepare_verification_fixture.py', 'tools/fixtures/**', 'runtime/k8s/internal/verificationflow/**', 'runtime/k8s/components/verifier/**', 'tools/verify_generative_pilot.py', 'tools/test_generative_pilot.py', 'runtime/k8s/internal/podtransport/**', 'runtime/k8s/internal/modelbroker/**', 'runtime/k8s/internal/store/**', 'tools/model_fixture_environment.py', 'tools/test_model_fixture_*.py', 'tools/fixture_images.py', 'tools/test_fixture_images.py', 'runtime/k8s/internal/executor/**', 'runtime/k8s/internal/engine/**', 'runtime/k8s/components/worker/**', 'runtime/k8s/internal/workspacebundle/**', 'runtime/k8s/internal/modelmailbox/**', 'runtime/k8s/components/model-mailbox/**', 'runtime/k8s/go.mod', 'runtime/k8s/go.sum', 'tools/test_offline_probe.js', 'tools/github_client.py', 'tools/github_merge_policy.py', 'tools/github_merge_install.py', 'runtime/k8s/internal/mergegate/**', 'tools/network_probe.py', 'tools/verify_release_network.py', 'tools/test_verify_release_network.py', 'tools/test_*install*.py', 'tools/tekton_ci*.py', 'tools/openshift_*.py', 'tools/kind_nodes.py', 'tools/host_resources.py', 'tools/shared_storage.py', 'tools/dependency_cache_install.py', 'tools/dependency_cache_*_install.py', 'tools/test_dependency_cache_install.py', 'tools/test_tekton_ci*.py', 'tools/test_helm.py', 'tools/test_provenance_helm.py', 'tools/test_release_helm.py', 'tools/release_runtime_install.py', 'tools/release_target*.py', 'tools/initial_activation.py', 'tools/test_initial_activation*.py', 'tools/test_release_target*.py', 'tools/*shadow_intake.py', 'tools/verify_local_install.py', 'runtime/k8s/deploy/**', 'runtime/k8s/internal/platform/service/testdata/**', 'tools/test_openshift_*.py', 'tools/test_workload_hardening.py', 'tools/vulnerability_intake*.py', 'tools/vuln_*.py', 'tools/delivery_registry.py', 'tools/sbom_quarkus_coordinates.py', 'tools/maven_update.py', '.github/workflows/installer.yml', '.github/workflows/release-bootstrap.yml', '.github/workflows/containers.yml', '.github/image-signing-cutover', 'tools/ci_docker_hub_mirror.py', 'tools/ci_postgres_service.py', '.github/buildkitd.toml']
   push:
     branches: [main]
-    paths: ['examples/*.local-install.json', 'spec/local-install.schema.json', 'install.sh', 'tools/install*', 'tools/*upgrade*.py', 'tools/validate_feedback_browser_guard.py', 'tools/test_feedback_browser_guard.py', 'tools/*diagnostic*.py', 'tools/*tool_budget*.py', 'tools/*approval_window*.py', 'tools/browser_approval_state.py', 'tools/test_browser_approval.py', 'tools/review_repair_*.py', 'tools/review_feedback_source.py', 'tools/test_review_repair_*.py', 'tools/*reviewer*upgrade*.py', 'tools/*build_foundation*.py', 'tools/build_runtime*.py', 'tools/bootstrap*.py', 'tools/test_bootstrap*.py', 'tools/test_build_runtime*.py', 'tools/candidate_install.py', 'tools/prepared_*.py', 'tools/provenance_runtime_install.py', 'tools/test_prepared_configuration.py', 'tools/supply_chain_install.py', 'tools/managed_registry*.py', 'tools/validate_managed_registry.py', 'tools/*konflux*.py', 'tools/saferus_build_fixture.py', 'tools/test_saferus_build_fixture.py', 'runtime/k8s/internal/artifact/**', 'runtime/k8s/components/artifact-builder/**', 'tools/offline*', 'tools/verify_model_mailbox.py', 'tools/verify_workspace_bundle.py', 'tools/test_workspace_writer.py', 'tools/verify_executor.py', 'tools/verify_executor_tool_budget.py', 'tools/verify_reviewer.py', 'runtime/k8s/internal/reviewresult/**', 'tools/verify_pod_transport.py', 'tools/verify_workspace_transport.py', 'tools/verify_workload_resources.py', 'tools/verify_lifecycle_model.py', 'tools/verify_candidate_runtime.py', 'tools/verify_candidate_credentials.py', 'runtime/k8s/internal/execution/**', 'runtime/k8s/tools/**', 'runtime/k8s/internal/candidate/**', 'runtime/k8s/internal/verification/**', 'tools/verify_verification_recipe.py', 'tools/verify_verification_flow.py', 'tools/prepare_verification_fixture.py', 'tools/fixtures/**', 'runtime/k8s/internal/verificationflow/**', 'runtime/k8s/components/verifier/**', 'tools/verify_generative_pilot.py', 'tools/test_generative_pilot.py', 'runtime/k8s/internal/podtransport/**', 'runtime/k8s/internal/modelbroker/**', 'runtime/k8s/internal/store/**', 'tools/model_fixture_environment.py', 'tools/test_model_fixture_*.py', 'tools/fixture_images.py', 'tools/test_fixture_images.py', 'runtime/k8s/internal/executor/**', 'runtime/k8s/internal/engine/**', 'runtime/k8s/components/worker/**', 'runtime/k8s/internal/workspacebundle/**', 'runtime/k8s/internal/modelmailbox/**', 'runtime/k8s/components/model-mailbox/**', 'runtime/k8s/go.mod', 'runtime/k8s/go.sum', 'tools/test_offline_probe.js', 'tools/github_client.py', 'tools/github_merge_policy.py', 'tools/github_merge_install.py', 'runtime/k8s/internal/mergegate/**', 'tools/network_probe.py', 'tools/verify_release_network.py', 'tools/test_verify_release_network.py', 'tools/test_*install*.py', 'tools/test_helm.py', 'tools/test_release_helm.py', 'tools/release_runtime_install.py', 'tools/release_target*.py', 'tools/initial_activation.py', 'tools/test_initial_activation*.py', 'tools/test_release_target*.py', 'tools/*shadow_intake.py', 'tools/verify_local_install.py', 'runtime/k8s/deploy/**', '.github/workflows/installer.yml']
+    paths: ['examples/*.local-install.json', 'spec/local-install.schema.json', 'spec/openshift-beta.schema.json', 'install.sh', 'get.sh', 'tools/install*', 'tools/*upgrade*.py', 'tools/validate_feedback_browser_guard.py', 'tools/test_feedback_browser_guard.py', 'tools/*diagnostic*.py', 'tools/*tool_budget*.py', 'tools/*approval_window*.py', 'tools/browser_approval_state.py', 'tools/test_browser_approval.py', 'tools/review_repair_*.py', 'tools/review_feedback_source.py', 'tools/test_review_repair_*.py', 'tools/*reviewer*upgrade*.py', 'tools/*build_foundation*.py', 'tools/build_runtime*.py', 'tools/bootstrap*.py', 'tools/test_bootstrap*.py', 'tools/test_build_runtime*.py', 'tools/candidate_install.py', 'tools/prepared_*.py', 'tools/provenance_runtime_install.py', 'tools/test_prepared_configuration.py', 'tools/supply_chain_install.py', 'tools/managed_registry*.py', 'tools/validate_managed_registry.py', 'tools/*konflux*.py', 'tools/saferus_build_fixture.py', 'tools/test_saferus_build_fixture.py', 'runtime/k8s/internal/artifact/**', 'runtime/k8s/components/artifact-builder/**', 'tools/offline*', 'tools/verify_model_mailbox.py', 'tools/verify_workspace_bundle.py', 'tools/test_workspace_writer.py', 'tools/verify_executor.py', 'tools/test_verify_executor_mailbox_read.py', 'tools/verify_executor_tool_budget.py', 'tools/verify_reviewer.py', 'runtime/k8s/internal/reviewresult/**', 'tools/verify_pod_transport.py', 'tools/verify_workspace_transport.py', 'tools/verify_workload_resources.py', 'tools/verify_lifecycle_model.py', 'tools/verify_candidate_runtime.py', 'tools/fixture_runtime_class.py', 'tools/test_fixture_runtime_class.py', 'tools/verify_candidate_credentials.py', 'runtime/k8s/internal/execution/**', 'runtime/k8s/tools/**', 'runtime/k8s/internal/candidate/**', 'runtime/k8s/internal/verification/**', 'tools/verify_verification_recipe.py', 'tools/verify_verification_flow.py', 'tools/prepare_verification_fixture.py', 'tools/fixtures/**', 'runtime/k8s/internal/verificationflow/**', 'runtime/k8s/components/verifier/**', 'tools/verify_generative_pilot.py', 'tools/test_generative_pilot.py', 'runtime/k8s/internal/podtransport/**', 'runtime/k8s/internal/modelbroker/**', 'runtime/k8s/internal/store/**', 'tools/model_fixture_environment.py', 'tools/test_model_fixture_*.py', 'tools/fixture_images.py', 'tools/test_fixture_images.py', 'runtime/k8s/internal/executor/**', 'runtime/k8s/internal/engine/**', 'runtime/k8s/components/worker/**', 'runtime/k8s/internal/workspacebundle/**', 'runtime/k8s/internal/modelmailbox/**', 'runtime/k8s/components/model-mailbox/**', 'runtime/k8s/go.mod', 'runtime/k8s/go.sum', 'tools/test_offline_probe.js', 'tools/github_client.py', 'tools/github_merge_policy.py', 'tools/github_merge_install.py', 'runtime/k8s/internal/mergegate/**', 'tools/network_probe.py', 'tools/verify_release_network.py', 'tools/test_verify_release_network.py', 'tools/test_*install*.py', 'tools/tekton_ci*.py', 'tools/openshift_*.py', 'tools/kind_nodes.py', 'tools/host_resources.py', 'tools/shared_storage.py', 'tools/dependency_cache_install.py', 'tools/dependency_cache_*_install.py', 'tools/test_dependency_cache_install.py', 'tools/test_tekton_ci*.py', 'tools/test_helm.py', 'tools/test_provenance_helm.py', 'tools/test_release_helm.py', 'tools/release_runtime_install.py', 'tools/release_target*.py', 'tools/initial_activation.py', 'tools/test_initial_activation*.py', 'tools/test_release_target*.py', 'tools/*shadow_intake.py', 'tools/verify_local_install.py', 'runtime/k8s/deploy/**', 'runtime/k8s/internal/platform/service/testdata/**', 'tools/test_openshift_*.py', 'tools/test_workload_hardening.py', 'tools/vulnerability_intake*.py', 'tools/vuln_*.py', 'tools/delivery_registry.py', 'tools/sbom_quarkus_coordinates.py', 'tools/maven_update.py', '.github/workflows/installer.yml', '.github/workflows/release-bootstrap.yml', '.github/workflows/containers.yml', '.github/image-signing-cutover', 'tools/ci_docker_hub_mirror.py', 'tools/ci_postgres_service.py', '.github/buildkitd.toml']
 permissions:
   contents: read
 jobs:
-  helm-kind:
+  # The installer unit tests (tools/test_install_*.py) run in six shard jobs
+  # (issue #1783): in one step they reached its 20 min limit on main (about
+  # 1205 s of tests in run 51884266147). Shards are balanced by measured module
+  # time; a module runs whole, in exactly one shard:
+  #   1: test_install_repository_rotate.py (about 620 s before S8b's home reads)
+  #   2: test_install_repository_disconnect.py (about 270 s) and half the small modules
+  #   3: test_install_delivery_grant.py (about 160 s), the model probe and hosted
+  #      tests (about 120 s, plus their ordered rerun) and the other small modules
+  #   4: test_install_repository_connect.py (#1757 S7c)
+  #   5: test_install_repository_set_home.py (#1757 S8b)
+  #   6: test_install_repository_restore.py and test_install_repository_allowlist.py,
+  #      split from the rotate module (#1757 S8b: its home reads took shard 1 to
+  #      23.3 of 28 min hosted, above the 75% ceiling)
+  # A new test_install_*.py file must be added to one shard:
+  # tools/check_discover_split.py (actionlint workflow) refuses a module that no
+  # shard runs, or that two run, and checks the aggregate job below.
+  installer-unit-1:
+    name: installer-unit (shard 1/6)
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Route Docker Hub pulls through mirror.gcr.io (issue #1175)
+        timeout-minutes: 5
+        run: python3 tools/ci_docker_hub_mirror.py
       - name: Install verified client tools and test dependencies
+        timeout-minutes: 5
         run: |
           ./install.sh tools > "$RUNNER_TEMP/install-tools.json"
           python3 -m venv "$RUNNER_TEMP/installer-venv"
@@ -24,13 +45,275 @@ jobs:
           tools = json.loads(pathlib.Path(os.environ['RUNNER_TEMP'], 'install-tools.json').read_text())
           with open(os.environ['GITHUB_ENV'], 'a') as output:
               output.write('AI_SDLC_TEST_HELM=' + tools['helm'] + '\n')
+              output.write('AI_SDLC_TEST_KUBECTL=' + tools['kubectl'] + '\n')
+          PY
+      - name: Run the installer unit tests, shard 1/6
+        # About 10.5 min on main before #1757 S8b; the home inspection that
+        # every rotate plan, validate and execute pass now runs (C3, N4) took
+        # it past 18 min on a hosted runner (23.3 min with the restore and
+        # allowlist tests, now shard 6), so 28 min as for shard 4.
+        timeout-minutes: 28
+        env:
+          # The installation-mode contract tests (test_install_modes_contract.py,
+          # epic #1597) fail instead of skipping without helm.
+          AI_SDLC_INSTALL_MODES_REQUIRE_RENDER: '1'
+        working-directory: tools
+        run: |
+          python3 -m unittest test_install_repository_rotate -v
+  installer-unit-2:
+    name: installer-unit (shard 2/6)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Route Docker Hub pulls through mirror.gcr.io (issue #1175)
+        timeout-minutes: 5
+        run: python3 tools/ci_docker_hub_mirror.py
+      - name: Install verified client tools and test dependencies
+        timeout-minutes: 5
+        run: |
+          ./install.sh tools > "$RUNNER_TEMP/install-tools.json"
+          python3 -m venv "$RUNNER_TEMP/installer-venv"
+          "$RUNNER_TEMP/installer-venv/bin/pip" install -r tools/quality-requirements.txt
+          echo "$RUNNER_TEMP/installer-venv/bin" >> "$GITHUB_PATH"
+          python3 - <<'PY'
+          import json, os, pathlib
+          tools = json.loads(pathlib.Path(os.environ['RUNNER_TEMP'], 'install-tools.json').read_text())
+          with open(os.environ['GITHUB_ENV'], 'a') as output:
+              output.write('AI_SDLC_TEST_HELM=' + tools['helm'] + '\n')
+              output.write('AI_SDLC_TEST_KUBECTL=' + tools['kubectl'] + '\n')
+          PY
+      - name: Run the installer unit tests, shard 2/6
+        timeout-minutes: 18
+        env:
+          # The installation-mode contract tests (test_install_modes_contract.py,
+          # epic #1597) fail instead of skipping without helm.
+          AI_SDLC_INSTALL_MODES_REQUIRE_RENDER: '1'
+        working-directory: tools
+        run: |
+          python3 -m unittest test_install_repository_disconnect \
+            test_install_config \
+            test_install_console \
+            test_install_container_run \
+            test_install_dispatch \
+            test_install_doctor \
+            test_install_failure_detail \
+            test_install_get_sh \
+            test_install_github_client \
+            test_install_identities \
+            test_install_images_auto \
+            test_install_images \
+            test_install_init_manifest \
+            test_install_model_bridge -v
+  installer-unit-3:
+    name: installer-unit (shard 3/6)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Route Docker Hub pulls through mirror.gcr.io (issue #1175)
+        timeout-minutes: 5
+        run: python3 tools/ci_docker_hub_mirror.py
+      - name: Install verified client tools and test dependencies
+        timeout-minutes: 5
+        run: |
+          ./install.sh tools > "$RUNNER_TEMP/install-tools.json"
+          python3 -m venv "$RUNNER_TEMP/installer-venv"
+          "$RUNNER_TEMP/installer-venv/bin/pip" install -r tools/quality-requirements.txt
+          echo "$RUNNER_TEMP/installer-venv/bin" >> "$GITHUB_PATH"
+          python3 - <<'PY'
+          import json, os, pathlib
+          tools = json.loads(pathlib.Path(os.environ['RUNNER_TEMP'], 'install-tools.json').read_text())
+          with open(os.environ['GITHUB_ENV'], 'a') as output:
+              output.write('AI_SDLC_TEST_HELM=' + tools['helm'] + '\n')
+              output.write('AI_SDLC_TEST_KUBECTL=' + tools['kubectl'] + '\n')
+          PY
+      - name: Run the installer unit tests, shard 3/6
+        timeout-minutes: 18
+        env:
+          # The installation-mode contract tests (test_install_modes_contract.py,
+          # epic #1597) fail instead of skipping without helm.
+          AI_SDLC_INSTALL_MODES_REQUIRE_RENDER: '1'
+        working-directory: tools
+        run: |
+          python3 -m unittest test_install_delivery_grant test_install_model_hosted test_install_model_probe \
+            test_install_model_presets \
+            test_install_model_upstream_ca \
+            test_install_model_upstream \
+            test_install_modes_contract \
+            test_install_network \
+            test_install_platform \
+            test_install_quickstart \
+            test_install_read_retry \
+            test_install_repository_drain \
+            test_install_rotation \
+            test_install_sample_target \
+            test_install_stranding_preflight \
+            test_install_unbound_gate \
+            test_install_upgrade -v
+      - name: Run the model probe tests before the hosted ones in one process (issue #1708)
+        # The shard above runs hosted first; this order once failed 6 of 6
+        # because a probe stub thread outlived its test. Class names run part
+        # of each file, so check_discover_split.py does not count them.
+        timeout-minutes: 5
+        working-directory: tools
+        run: |
+          python3 -m unittest test_install_model_probe.ProbeTests test_install_model_hosted.ProbeRetryTests -v
+  installer-unit-4:
+    name: installer-unit (shard 4/6)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Route Docker Hub pulls through mirror.gcr.io (issue #1175)
+        timeout-minutes: 5
+        run: python3 tools/ci_docker_hub_mirror.py
+      - name: Install verified client tools and test dependencies
+        timeout-minutes: 5
+        run: |
+          ./install.sh tools > "$RUNNER_TEMP/install-tools.json"
+          python3 -m venv "$RUNNER_TEMP/installer-venv"
+          "$RUNNER_TEMP/installer-venv/bin/pip" install -r tools/quality-requirements.txt
+          echo "$RUNNER_TEMP/installer-venv/bin" >> "$GITHUB_PATH"
+          python3 - <<'PY'
+          import json, os, pathlib
+          tools = json.loads(pathlib.Path(os.environ['RUNNER_TEMP'], 'install-tools.json').read_text())
+          with open(os.environ['GITHUB_ENV'], 'a') as output:
+              output.write('AI_SDLC_TEST_HELM=' + tools['helm'] + '\n')
+              output.write('AI_SDLC_TEST_KUBECTL=' + tools['kubectl'] + '\n')
+          PY
+      - name: Run the installer unit tests, shard 4/6
+        # repository connect (#1757 S7c): about 13 min locally, its own shard.
+        # On hosted runners it took about 18 of 20 min on main (run
+        # 51999941980) and timed out under load (#1804), so 28 min; with
+        # #1757 S8b's home reads it took 24.5 min, so 35 min.
+        timeout-minutes: 35
+        working-directory: tools
+        run: |
+          python3 -m unittest test_install_repository_connect -v
+  installer-unit-5:
+    name: installer-unit (shard 5/6)
+    runs-on: ubuntu-latest
+    timeout-minutes: 33
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Route Docker Hub pulls through mirror.gcr.io (issue #1175)
+        timeout-minutes: 5
+        run: python3 tools/ci_docker_hub_mirror.py
+      - name: Install verified client tools and test dependencies
+        timeout-minutes: 5
+        run: |
+          ./install.sh tools > "$RUNNER_TEMP/install-tools.json"
+          python3 -m venv "$RUNNER_TEMP/installer-venv"
+          "$RUNNER_TEMP/installer-venv/bin/pip" install -r tools/quality-requirements.txt
+          echo "$RUNNER_TEMP/installer-venv/bin" >> "$GITHUB_PATH"
+          python3 - <<'PY'
+          import json, os, pathlib
+          tools = json.loads(pathlib.Path(os.environ['RUNNER_TEMP'], 'install-tools.json').read_text())
+          with open(os.environ['GITHUB_ENV'], 'a') as output:
+              output.write('AI_SDLC_TEST_HELM=' + tools['helm'] + '\n')
+              output.write('AI_SDLC_TEST_KUBECTL=' + tools['kubectl'] + '\n')
+          PY
+      - name: Run the installer unit tests, shard 5/6
+        # repository set-home and home --init (#1757 S8b): about 8 min on the
+        # agent machine, which runs the connect suite in about 13; its own shard
+        # like connect's, with the same margin.
+        timeout-minutes: 28
+        working-directory: tools
+        run: |
+          python3 -m unittest test_install_repository_set_home -v
+  installer-unit-6:
+    name: installer-unit (shard 6/6)
+    runs-on: ubuntu-latest
+    timeout-minutes: 33
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Route Docker Hub pulls through mirror.gcr.io (issue #1175)
+        timeout-minutes: 5
+        run: python3 tools/ci_docker_hub_mirror.py
+      - name: Install verified client tools and test dependencies
+        timeout-minutes: 5
+        run: |
+          ./install.sh tools > "$RUNNER_TEMP/install-tools.json"
+          python3 -m venv "$RUNNER_TEMP/installer-venv"
+          "$RUNNER_TEMP/installer-venv/bin/pip" install -r tools/quality-requirements.txt
+          echo "$RUNNER_TEMP/installer-venv/bin" >> "$GITHUB_PATH"
+          python3 - <<'PY'
+          import json, os, pathlib
+          tools = json.loads(pathlib.Path(os.environ['RUNNER_TEMP'], 'install-tools.json').read_text())
+          with open(os.environ['GITHUB_ENV'], 'a') as output:
+              output.write('AI_SDLC_TEST_HELM=' + tools['helm'] + '\n')
+              output.write('AI_SDLC_TEST_KUBECTL=' + tools['kubectl'] + '\n')
+          PY
+      - name: Run the installer unit tests, shard 6/6
+        # rotate --restore and the allowlist command (#1757 S8b), split from
+        # shard 1: about 84 of rotate's 232 tests.
+        timeout-minutes: 28
+        working-directory: tools
+        run: |
+          python3 -m unittest test_install_repository_restore test_install_repository_allowlist -v
+  # The installer-unit check passes only when every shard passed. always():
+  # without it a failed shard would skip this job, and a skipped job is not a
+  # failure. tools/check_discover_split.py pins its needs, condition and script.
+  installer-unit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    needs: [installer-unit-1, installer-unit-2, installer-unit-3, installer-unit-4, installer-unit-5, installer-unit-6]
+    if: always()
+    steps:
+      - name: Require every installer unit shard
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+          SHARDS: '6'
+        run: |
+          set -eu
+          count=0
+          for result in $RESULTS; do
+            test "$result" = success
+            count=$((count + 1))
+          done
+          test "$count" -eq "$SHARDS"
+  installer-static:
+    runs-on: ubuntu-latest
+    # About 6 min of tests observed.
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Route Docker Hub pulls through mirror.gcr.io (issue #1175)
+        timeout-minutes: 5
+        run: python3 tools/ci_docker_hub_mirror.py
+      - name: Install verified client tools and test dependencies
+        timeout-minutes: 5
+        run: |
+          ./install.sh tools > "$RUNNER_TEMP/install-tools.json"
+          python3 -m venv "$RUNNER_TEMP/installer-venv"
+          "$RUNNER_TEMP/installer-venv/bin/pip" install -r tools/quality-requirements.txt
+          echo "$RUNNER_TEMP/installer-venv/bin" >> "$GITHUB_PATH"
+          python3 - <<'PY'
+          import json, os, pathlib
+          tools = json.loads(pathlib.Path(os.environ['RUNNER_TEMP'], 'install-tools.json').read_text())
+          with open(os.environ['GITHUB_ENV'], 'a') as output:
+              output.write('AI_SDLC_TEST_HELM=' + tools['helm'] + '\n')
+              output.write('AI_SDLC_TEST_KUBECTL=' + tools['kubectl'] + '\n')
           PY
       - name: Validate installer boundaries and Helm resources
+        timeout-minutes: 15
+        env:
+          # The installation-mode contract tests (test_install_modes_contract.py,
+          # epic #1597) fail instead of skipping without helm.
+          AI_SDLC_INSTALL_MODES_REQUIRE_RENDER: '1'
         run: |
           node --test tools/test_offline_probe.js
-          python3 -m unittest discover -s tools -p 'test_*install*.py' -v
+          # The other installer unit tests: test_*install*.py not under test_install_*.py.
+          python3 -m unittest discover -s tools -p 'test_[!i]*install*.py' -v
+          python3 -m unittest discover -s tools -p 'test_in[!s]*install*.py' -v
+          python3 -m unittest discover -s tools -p test_install.py -v
+          python3 -m unittest discover -s tools -p 'test_installer*.py' -v
           python3 -m unittest discover -s tools -p 'test_runtime_upgrade*.py' -v
           python3 -m unittest discover -s tools -p 'test_upgrade_*.py' -v
+          python3 -m unittest discover -s tools -p test_model_upstream_runtime_upgrade.py -v
+          python3 -m unittest discover -s tools -p test_release_refresh_runtime_upgrade.py -v
+          python3 -m unittest discover -s tools -p test_registry_boundary_upgrade.py -v
           python3 -m unittest discover -s tools -p 'test_diagnostic*.py' -v
           python3 -m unittest discover -s tools -p 'test_tool_budget*.py' -v
           python3 -m unittest discover -s tools -p 'test_approval_window.py' -v
@@ -46,6 +329,7 @@ jobs:
           python3 -m unittest discover -s tools -p 'test_release_target*.py' -v
           python3 -m unittest discover -s tools -p 'test_initial_activation*.py' -v
           python3 -m unittest discover -s tools -p test_verify_release_network.py -v
+          python3 -m unittest discover -s tools -p test_verify_executor_mailbox_read.py -v
           python3 -m unittest discover -s tools -p test_bootstrap_prepare.py -v
           python3 -m unittest discover -s tools -p test_prepared_configuration.py -v
           python3 -m unittest discover -s tools -p test_build_foundation_state.py -v
@@ -57,8 +341,38 @@ jobs:
           python3 -m unittest discover -s tools -p test_fixture_images.py -v
           python3 -m unittest discover -s tools -p 'test_model_fixture_*.py' -v
           python3 -m unittest discover -s tools -p 'test_konflux*.py' -v
+          python3 -m unittest discover -s tools -p test_tekton_ci_pipeline.py -v
           python3 -m unittest discover -s tools -p 'test_saferus_build_fixture.py' -v
+          # OpenShift restricted-v2 compatibility of the OpenShift renderings (static; #1141 O11).
+          python3 -m unittest discover -s tools -p test_openshift_restricted_render.py -v
+          # Requests/limits, read-only root filesystem and disruption budgets (static; #1141 O12).
+          python3 -m unittest discover -s tools -p test_workload_hardening.py -v
+  helm-kind:
+    runs-on: ubuntu-latest
+    # About 6.5 min observed for the kind installation and its checks.
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Route Docker Hub pulls through mirror.gcr.io (issue #1175)
+        timeout-minutes: 5
+        run: python3 tools/ci_docker_hub_mirror.py
+      - name: Install verified client tools and test dependencies
+        timeout-minutes: 5
+        run: |
+          ./install.sh tools > "$RUNNER_TEMP/install-tools.json"
+          python3 -m venv "$RUNNER_TEMP/installer-venv"
+          "$RUNNER_TEMP/installer-venv/bin/pip" install -r tools/quality-requirements.txt
+          echo "$RUNNER_TEMP/installer-venv/bin" >> "$GITHUB_PATH"
+          python3 - <<'PY'
+          import json, os, pathlib
+          tools = json.loads(pathlib.Path(os.environ['RUNNER_TEMP'], 'install-tools.json').read_text())
+          with open(os.environ['GITHUB_ENV'], 'a') as output:
+              output.write('AI_SDLC_TEST_HELM=' + tools['helm'] + '\n')
+              output.write('AI_SDLC_TEST_KUBECTL=' + tools['kubectl'] + '\n')
+          PY
       - name: Install and reconcile the same local desired state twice
+        # about 4-5 min observed; each install.sh local is bounded at 10 min.
+        timeout-minutes: 20
         run: |
           sudo ./install.sh host --configure-host
           python3 - <<'PY'
@@ -73,11 +387,28 @@ jobs:
           python3 tools/verify_local_install.py --provider docker
           ./install.sh local --config "$RUNNER_TEMP/local-install.json" --timeout 10m
           ./install.sh status --config "$RUNNER_TEMP/local-install.json"
+          # Read-only doctor: every check ok or warn on the fresh installation.
+          ./install.sh doctor --cluster ai-sdlc
+      - name: Emulate OpenShift restricted-v2 admission with server-side dry runs
+        # Pod Security restricted (enforced) plus a ValidatingAdmissionPolicy that
+        # denies fixed UIDs outside the nonroot-v2 allowlist, in a namespace of its
+        # own; every OpenShift pod template is dry-run, nothing is persisted, and the
+        # namespace and policy are deleted afterwards (docs/operations/openshift.md).
+        # SIGINT on timeout raises KeyboardInterrupt, so that cleanup still runs.
+        timeout-minutes: 7
+        env:
+          AI_SDLC_OPENSHIFT_EMULATION_REQUIRED: '1'
+          AI_SDLC_OPENSHIFT_EMULATION_CONTEXT: kind-ai-sdlc
+        run: |
+          AI_SDLC_OPENSHIFT_EMULATION_KUBECONFIG="$HOME/.local/state/ai-sdlc/ai-sdlc/kubeconfig" \
+            timeout -s INT 300 python3 -m unittest discover -s tools -p test_openshift_restricted_render.py -k ServerDryRunTests -v
       - name: Verify original foundation resources through the Kubernetes API
+        timeout-minutes: 5
         run: |
           python3 tools/verify_build_foundation_resources.py --cluster ai-sdlc \
             --output "$RUNNER_TEMP/build-foundation-resources"
       - name: Verify browser residual-work denial on the owned kind cluster
+        timeout-minutes: 7
         run: |
           python3 - <<'PY'
           import json, os, pathlib, subprocess, sys
@@ -107,31 +438,30 @@ jobs:
           path: ${{ runner.temp }}/build-foundation-resources/
           retention-days: 14
       - name: Verify and reconcile the offline executor runtime
+        timeout-minutes: 10
         run: |
           ./install.sh sandbox --config "$RUNNER_TEMP/local-install.json"
           ./install.sh sandbox --config "$RUNNER_TEMP/local-install.json"
   kind-conformance:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # About 15-18 min observed; the rest leaves room for slow namespace
+    # teardowns: each wait is bounded at 180 s plus 20 s for the read in
+    # flight, and a fixed-name successor waits up to 180 s for it (#1364).
+    timeout-minutes: 45
     # Independent kind scenarios run in parallel, each on its own disposable
     # cluster; the installer job above keeps the install/reconcile coverage.
     strategy:
       fail-fast: false
       matrix:
         group: [executor, transport, review]
-    services:
-      postgres:
-        image: postgres:17-alpine
-        env:
-          POSTGRES_USER: postgres
-          POSTGRES_PASSWORD: local-ci-only
-          POSTGRES_DB: ai_sdlc_test
-        ports: ['5432:5432']
-        options: >-
-          --health-cmd "pg_isready -U postgres"
-          --health-interval 5s --health-timeout 5s --health-retries 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Route Docker Hub pulls through mirror.gcr.io (issue #1175)
+        run: python3 tools/ci_docker_hub_mirror.py --pull-buildkit
+      # A step, not a services: container, so the pull uses the mirror, the
+      # Docker Hub fallback and a bounded retry (issue #1175).
+      - name: Start the disposable PostgreSQL
+        run: python3 tools/ci_postgres_service.py
       - name: Prepare disposable kind, offline runtime and fixture images
         run: |
           ./install.sh tools > "$RUNNER_TEMP/install-tools.json"
@@ -150,7 +480,9 @@ jobs:
           ./install.sh sandbox --config "$RUNNER_TEMP/local-install.json"
           # Export canonical OCI directly to kind; Docker save may synthesize a
           # different manifest for the same config. The host copy renders fixtures.
-          docker buildx create --name ai-sdlc-fixtures --driver docker-container
+          docker buildx create --name ai-sdlc-fixtures --driver docker-container \
+            --driver-opt image=moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c \
+            --buildkitd-config .github/buildkitd.toml
           for component in model-mailbox worker; do
             docker buildx build --builder ai-sdlc-fixtures --provenance=false --load \
               --output "type=oci,name=localhost/ai-sdlc-${component}:conformance,dest=$RUNNER_TEMP/${component}.oci" \
@@ -218,7 +550,7 @@ jobs:
           export AI_SDLC_TEST_ORACLE_PROVIDER=docker
           export AI_SDLC_TEST_HOMEDIR_SOURCE="$RUNNER_TEMP/homedir-source"
           python3 -m unittest discover -s tools -p test_generative_pilot.py -v
-      - uses: actions/setup-go@802e89cd7394b98352d79117a8b463bbfc2fdacf
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         if: matrix.group != 'executor'
         with:
           go-version-file: runtime/k8s/go.mod
@@ -262,8 +594,13 @@ jobs:
               scenarios = ('success', 'three-turns', 'provider-failure', 'cancel-provider', 'no-change', 'no-change-store-failure') if fixture == 'lifecycle_model' else ('success',)
               for scenario in scenarios:
                   scenario_args = ['--scenario', scenario] if fixture == 'lifecycle_model' else []
+                  # 180 s of fixture work plus 200 s for its namespace cleanup:
+                  # the 180 s wait bound and 20 s for the read in flight (#1364).
+                  # These fixtures use random namespace names, so no predecessor wait.
                   result = subprocess.run([sys.executable, f'tools/verify_{fixture}.py'] + selected + extra + scenario_args,
-                                          capture_output=True, text=True, timeout=180)
+                                          capture_output=True, text=True, timeout=380)
+                  # A slow-cleanup warning stays visible as an annotation.
+                  print(''.join(line for line in result.stderr.splitlines(True) if line.startswith('::warning ')), end='', file=sys.stderr)
                   if result.returncode:
                       # Fixture diagnostics are sanitized at their source; retain a
                       # bounded tail so integration failures are actually reviewable.
@@ -281,7 +618,11 @@ jobs:
           index = selected.index('--source-repository')
           del selected[index:index+2]
           for scenario in ('success', 'crash-after-model-start'):
-              result = subprocess.run([sys.executable, 'tools/verify_candidate_runtime.py'] + selected + ['--scenario', scenario], capture_output=True, text=True, timeout=240)
+              # Each budget includes 200 s for the namespace cleanup; the second
+              # scenario reuses ai-sdlc-executors and adds 180 s for the first
+              # one's namespace to finish terminating (#1364).
+              result = subprocess.run([sys.executable, 'tools/verify_candidate_runtime.py'] + selected + ['--scenario', scenario], capture_output=True, text=True, timeout=440 if scenario == 'success' else 980)
+              print(''.join(line for line in result.stderr.splitlines(True) if line.startswith('::warning ')), end='', file=sys.stderr)
               if result.returncode:
                   print(result.stderr[-8000:], file=sys.stderr)
                   raise SystemExit(result.returncode)

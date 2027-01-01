@@ -53,4 +53,22 @@ class ForwardTests(unittest.TestCase):
             self.run_case(b'Forwarding from 127.0.0.1:15432 -> 5432\n',action=fail)
 
 
+class ForwardFailureTests(unittest.TestCase):
+    """#1686: a failed forward names kubectl's error class, never its text."""
+
+    def test_classes(self):
+        import bootstrap_database_forward as forward
+        for stderr, failure in (
+                (b'Error from server (Forbidden): pods "ai-sdlc-postgres-0" is forbidden: User "x" cannot create resource '
+                 b'"pods/portforward"', 'forbidden'),
+                (b'error: You must be logged in to the server (Unauthorized)', 'unauthorized'),
+                (b'Error from server (NotFound): pods "ai-sdlc-postgres-0" not found', 'not-found'),
+                (b'private-sentinel', 'error'), (b'', 'error'), (None, 'error')):
+            with self.subTest(stderr=stderr):
+                self.assertEqual(forward.forward_failure(stderr), failure)
+        error = forward.ForwardFailed('Original database forwarding stopped', 'private-sentinel')
+        self.assertEqual((error.failure, str(error)), ('error', 'Original database forwarding stopped (error)'))
+        self.assertIsInstance(error, ValueError)
+
+
 if __name__=='__main__':unittest.main()

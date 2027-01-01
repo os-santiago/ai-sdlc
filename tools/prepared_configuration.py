@@ -187,8 +187,11 @@ class Configuration:
         import install
         raw=self.base_run(self.kubectl+['get','secrets','-n',platform.NAMESPACE,'-o','json'],capture_output=True,timeout=20).stdout
         if len(raw)>4*1024*1024:raise ValueError('Prepared credential inventory exceeded bound')
+        # source-reader is supplied by the administrator before preparation;
+        # like the other supplied credentials it is recorded as an original
+        # Secret, and one appearing mid-transition is refused as unrecorded.
         allowed={'ai-sdlc-'+x for x in ('postgres-app','database-roles','github-client','publication-client',
-            'codex-auth','model-client','review-model-client','provenance-registry')}
+            'codex-auth','model-client','review-model-client','provenance-registry','source-reader')}
         allowed.update('ai-sdlc-'+prefix+'-'+role for role in install.ALL_ROLES for prefix in ('identity','database'))
         observations={}
         for item in json.loads(raw)['items']:
@@ -328,6 +331,12 @@ def install_prepared(args,state,binaries,provider,execution_values):
     import offline_runtime
     import provenance_runtime_install
     import release_runtime_install
+    import install_repository_rotate
+    # An unbound installation (#1757 S5): the live authority annotation
+    # refuses before the durable intent or any effect, whatever the local
+    # state (install.py local's own check runs after this path returns).
+    install_repository_rotate.refuse_unbound_live(install.run,[binaries['kubectl'],'--kubeconfig',str(state/'kubeconfig'),
+        '--context','kind-'+args.cluster,'--request-timeout=10s'])
     lock=install.image_lock(args.images)
     bundle,foundation=derive_bundle(args.build_bundle,lock,args.build_images,state)
     approved=build_foundation_install.bounded_json(args.provenance_trust)
@@ -339,7 +348,10 @@ def install_prepared(args,state,binaries,provider,execution_values):
             chart_digest.update(str(path.relative_to(install.CHART)).encode()+b'\0'+path.read_bytes()+b'\0')
     request={'chartSHA256':chart_digest.hexdigest(),'images':lock,'bundle':bundle,'foundation':foundation,'trust':approved,
         'repository':args.repository,'environment':args.environment,
-        'localValues':yaml.safe_load((install.LOCAL/'values.yaml').read_text()),
+        # The base values with the platform values overlay (konflux: empty,
+        # so the request and its digest are those of the base alone).
+        'localValues':merge_values(yaml.safe_load((install.LOCAL/'values.yaml').read_text()),
+            yaml.safe_load(install.platform_overlay(args.platform).read_text()) or {}),
         'profile':json.loads((install.LOCAL/'profiles/verification.json').read_text()),
         'execution':execution_values,'release':release}
     kubectl=[binaries['kubectl'],'--kubeconfig',str(state/'kubeconfig'),'--context','kind-'+args.cluster,'--request-timeout=10s']
@@ -353,14 +365,23 @@ def install_prepared(args,state,binaries,provider,execution_values):
     install.configure_github_client(kubectl,cluster_uid,args.repository,installer=config)
     intake=install.shadow_intake_config(kubectl,cluster_uid,args.repository,installer=config)
     public=install.configure_identities(kubectl,provider,lock,cluster_uid,args.repository,args.environment,
-        freeze=True,candidate=True,verification=True,publication=True,merge=True,build=True,installer=config)
+        freeze=True,candidate=True,verification=True,publication=True,merge=True,build=True,installer=config,
+        external_review=bool(getattr(args,'external_review_repair',None)))
     public['intake']=intake
     execution=copy.deepcopy(execution_values)
     execution['candidate']['credentialRevision']=candidate_install.model_credentials(kubectl,cluster_uid,args.codex_auth_file,installer=config)
     candidate_install.review_credentials(kubectl,cluster_uid,installer=config)
-    execution['publication']['credentialRevision']=install.configure_publication_client(kubectl,cluster_uid,args.repository,args.github_auth,installer=config)
+    # The optional source read credential is referenced, never created: an
+    # administrator-supplied Secret present at begin() is an original
+    # credential whose custody check_secrets() keeps unchanged throughout.
+    candidate_install.apply_source_credential(execution,kubectl,cluster_uid,args.repository,installer=config)
+    execution['publication']['credentialRevision']=install.configure_publication_client(kubectl,cluster_uid,args.repository,args.github_auth,installer=config,
+        external_review=bool(getattr(args,'external_review_repair',None)))
     config.guard()
     execution['merge']['configJSON']=json.dumps(github_merge_install.reconcile(state,args.repository),sort_keys=True)
+    if getattr(args,'external_review_repair',None):
+        execution['merge']['externalReviewJSON']=json.dumps(install.external_review_policy(args.external_review_actor,
+            args.external_review_resolve_not_applicable),sort_keys=True)
     config.guard()
     offline_runtime.install(kubectl,provider,binaries['kind'],args.cluster,cluster_uid,
         Path.home()/'.cache/ai-sdlc/tools',lock['image']['repository']+'@'+lock['components']['worker']['digest'])

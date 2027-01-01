@@ -87,6 +87,14 @@ func TestRealCandidateRuntimeFixture(t *testing.T) {
 	snapshot.Issue.Body = "Synthetic fixture.\n## Acceptance criteria\n- Create AI_SDLC_EXECUTOR_FIXTURE.txt with the requested fixture text.\n- Preserve all original files.\n"
 	if in.Scenario == "verification" {
 		snapshot.Issue.Body = "Synthetic fixture.\n" + verification.RecipeMarker + "\n## Acceptance criteria\n- Correct locale fallback and add regression tests.\n"
+		// This command's expiry bounds the whole downstream chain the
+		// scenario drives: the verification command, the review run and
+		// the publication command all copy it, and the release manager
+		// re-verifies it around the live source fetch. The default
+		// five-minute fixture lifetime can legitimately elapse on a slow
+		// runner before the publication re-check, so sign the chain with
+		// the maximum command age instead.
+		f.command.ExpiresAt = time.Now().Add(verification.MaxCommandAge).UnixMilli()
 	}
 	snapshot.Revision = snapshot.ContentRevision()
 	f.seedReadinessSnapshot(t, snapshot)
@@ -175,7 +183,9 @@ func TestRealCandidateRuntimeFixture(t *testing.T) {
 	}
 
 	state, err := runtime.PollOnce(ctx)
-	if err != nil || state != "candidate-captured" {
+	// The captured state may name the step-budget marker and the generation
+	// step trace counts after it (capturedState).
+	if err != nil || (state != "candidate-captured" && !strings.HasPrefix(state, "candidate-captured ")) {
 		t.Fatal("runtime reconciliation", state, err, "modelCalls", calls.Load(), "requestReadFailures", readFailures.Load(), "responseWriteFailures", responseFailures.Load())
 	}
 	if in.Scenario == "verification" {
@@ -245,7 +255,10 @@ func TestRealCandidateRecoveryFixture(t *testing.T) {
 	write("token", []byte(in.Config.BearerToken))
 	write("ca", in.Config.CA)
 	runtime := Runtime{Component: &bootstrap.Component{Name: "worker", DB: db, PolicyPath: filepath.Join(root, "no-new-work-authority")}, ConfigPath: filepath.Join(root, "runtime"), TokenPath: filepath.Join(root, "token"), CAPath: filepath.Join(root, "ca"), APIServer: in.Config.APIServer}
-	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
+	// Recovery waits for the real claim to expire: the crashed run's whole
+	// lifecycle claim (maxSeconds plus store.ClaimOverheadSeconds) and 30 s
+	// for the cleanup that follows.
+	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(in.Runtime.Profile.MaxSeconds+store.ClaimOverheadSeconds+30)*time.Second)
 	defer cancel()
 	var initial int
 	if db.Pool.QueryRow(`SELECT count(*) FROM execution_requests WHERE state='claimed'`).Scan(&initial) != nil || initial != 1 {

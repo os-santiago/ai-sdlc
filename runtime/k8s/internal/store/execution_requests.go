@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"errors"
 	"time"
+
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/candidate"
 )
 
 var ErrExecution = errors.New("execution request unavailable or conflicting")
@@ -21,8 +23,12 @@ type ExecutionClaim struct {
 }
 
 // StopExecutionClaim never stops another claimant or reopens an attempt.
+// Besides the generic reasons it admits a named capture refusal
+// (candidate.CaptureStopReason, migration 0059); a schema without 0059
+// refuses that value, and the caller falls back to "uncertain".
 func (db *DB) StopExecutionClaim(ctx context.Context, claim ExecutionClaim, reason string) error {
-	if reason != "aborted" && reason != "expired" && reason != "authority-revoked" && reason != "uncertain" {
+	_, refusal := candidate.CaptureRefusalOf(reason)
+	if reason != "aborted" && reason != "expired" && reason != "authority-revoked" && reason != "uncertain" && !refusal {
 		return ErrExecution
 	}
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
@@ -48,11 +54,20 @@ func InsertExecution(ctx context.Context, tx *sql.Tx, r ExecutionRequest) error 
 	if tx == nil || AssertComponent(ctx, tx, "worker") != nil {
 		return ErrExecution
 	}
-	if r.Attempt == 2 {
+	// Every attempt after the first is a derived child: a review or
+	// verification repair (attempt 2, or 3 for a second repair under the
+	// per-kind budget, its lineage row's attempt) or an external review
+	// repair round (attempts 2 to 6). Its
+	// exact payload must match a committed lineage row with a reserved
+	// allowance of a running work item.
+	if r.Attempt >= 2 {
 		var reserved bool
-		if tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM execution_repairs repair JOIN repair_model_budgets b USING(work_item_uuid) JOIN work_items w ON w.uuid=repair.work_item_uuid
- WHERE repair.child_request_id=$1 AND repair.work_item_uuid=$2 AND repair.child_payload=$3 AND repair.expires_at=$4
- AND b.allocation_id=repair.child_allocation_id AND b.state='reserved' AND b.expires_at=repair.expires_at AND w.status='running')`, r.ID, r.WorkItem, r.Payload, r.ExpiresAt).Scan(&reserved) != nil || !reserved {
+		if tx.QueryRowContext(ctx, `SELECT (EXISTS(SELECT 1 FROM execution_repairs repair JOIN repair_model_budgets b USING(work_item_uuid) JOIN work_items w ON w.uuid=repair.work_item_uuid
+ WHERE repair.child_request_id=$1 AND repair.work_item_uuid=$2 AND repair.child_payload=$3 AND repair.expires_at=$4 AND repair.attempt=$5
+ AND b.allocation_id=repair.child_allocation_id AND b.state='reserved' AND b.expires_at=repair.expires_at AND w.status='running'))
+ OR EXISTS(SELECT 1 FROM external_repair_executions x JOIN external_repair_model_budgets b ON b.allocation_id=x.child_allocation_id AND b.work_item_uuid=x.work_item_uuid JOIN work_items w ON w.uuid=x.work_item_uuid
+ WHERE x.child_request_id=$1 AND x.work_item_uuid=$2 AND x.child_payload=$3 AND x.expires_at=$4 AND x.attempt=$5
+ AND b.state='reserved' AND b.expires_at=x.expires_at AND w.status='running')`, r.ID, r.WorkItem, r.Payload, r.ExpiresAt, r.Attempt).Scan(&reserved) != nil || !reserved {
 			return ErrExecution
 		}
 	}
@@ -67,7 +82,7 @@ func InsertExecution(ctx context.Context, tx *sql.Tx, r ExecutionRequest) error 
 	if err != nil || n != 1 {
 		return ErrExecution
 	}
-	if r.Attempt == 2 {
+	if r.Attempt >= 2 {
 		var live bool
 		if tx.QueryRowContext(ctx, `SELECT r.expires_at>clock_timestamp() AND w.status='running' FROM execution_requests r JOIN work_items w ON w.uuid=r.work_item_uuid WHERE r.id=$1`, r.ID).Scan(&live) != nil || !live {
 			return ErrExecution

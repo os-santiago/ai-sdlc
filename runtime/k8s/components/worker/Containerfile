@@ -1,6 +1,6 @@
 # Build context: runtime/k8s/ (not the repo root)
 #   podman build -f components/worker/Containerfile -t ai-sdlc-worker:dev .
-FROM docker.io/library/golang@sha256:ea30e25680a5470bac02b08bb0e0a735fb75bd0ab7d431b9b95ee0abef362586 AS build
+FROM docker.io/library/golang:1.27.5@sha256:3e9fdd830830e9c6005d172aefd8a14aa1fd193c9975c6cb244b7810173f6d1a AS build
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
@@ -25,20 +25,23 @@ RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/component ./compon
 # the final stage). Pruning dev dependencies and copying /opt/scc
 # wholesale avoids that; the final stage's wrapper script replaces the
 # one dropped by not using npm's own global-install bin-linking.
-FROM docker.io/library/node:22-alpine AS sccbuild
+FROM docker.io/library/node:22-alpine@sha256:83d923b3c7447fd998cbada9d918d67f64efc7375a104f4ce681f0e8cd496400 AS sccbuild
 RUN apk add --no-cache git
 # Engine source pin (issue #356): immutable ref — full commit SHA or
 # semver tag — baked into the image. The reviewed default is SCC main
-# 2026-11-22 (bounded reviewer verdict finalization, ambiguity controls and
-# final summaries after completed work without a self-heal livelock, and the
-# unredacted final-message digest in the run manifest). A contract
-# field does not rewrite an already-published image: pass its resolved
-# source pin explicitly when building a matching worker:
+# 2026-12-24 (bounded reviewer verdict finalization, ambiguity controls and
+# final summaries after completed work without a self-heal livelock, the
+# unredacted final-message digest in the run manifest, the run telemetry
+# summary v2 on --telemetry-fd, sc-agent-cli #643, and the inherited
+# telemetry descriptor closed after privatizing, sc-agent-cli #653, and
+# artifact paths naming the telemetry descriptor refused, sc-agent-cli #655).
+# A contract field does not rewrite an already-published image: pass its
+# resolved source pin explicitly when building a matching worker:
 #   podman build --build-arg SCC_ENGINE_PIN=<resolved engine.pin> ...
 # (`make containers SCC_ENGINE_PIN=<pin>` — see runtime/k8s/README.md).
 # init+fetch+checkout instead of `git clone --branch`: a bare SHA is a
 # valid fetch target but not a clone-able branch/tag name.
-ARG SCC_ENGINE_PIN=e3d15621e47f0aa48af23ef6144692241f282652
+ARG SCC_ENGINE_PIN=1f2367abf0ded5cfb15009d633094a6570ed3d04
 # Fail closed on anything but an immutable ref — the same check
 # this image build enforces. A mutable ref
 # (main, HEAD, …) would bake whatever lands upstream next into a
@@ -57,16 +60,16 @@ RUN git init -q /opt/scc \
 # restricted SCC still applies cleanly: no root-owned writes are needed
 # anywhere this image reads from, and the pod sets runAsNonRoot/
 # allowPrivilegeEscalation:false/capabilities:drop:[ALL] exactly like the
-# distroless components (see deploy/kustomize/base/README.md "Security
-# posture"). HOME and TMPDIR are both set under /workspaces (the same
-# emptyDir volume AI_SDLC_WORKSPACE_DIR lives on) so SCCConfig's
+# distroless components (see runtime/k8s/README.md "Security posture").
+# HOME and TMPDIR are both set under /workspaces (the same emptyDir volume
+# AI_SDLC_WORKSPACE_DIR lives on) so SCCConfig's
 # $HOME/.sc-agent/config.json write, npm/node's own cache writes, and
 # SCCEngine.Invoke's os.MkdirTemp("", "ai-sdlc-attempt-*") call (which
 # defaults to /tmp — part of the read-only root filesystem, confirmed by
 # running a real dispatch against this image and hitting "mkdir
 # /tmp/ai-sdlc-attempt-...: read-only file system") all have somewhere
 # to go despite readOnlyRootFilesystem: true — no extra volume needed.
-FROM docker.io/library/node:22-alpine
+FROM docker.io/library/node:22-alpine@sha256:83d923b3c7447fd998cbada9d918d67f64efc7375a104f4ce681f0e8cd496400
 RUN apk add --no-cache git
 COPY --from=sccbuild /opt/scc /opt/scc
 # Replaces sc-agent-cli's own bin/scc wrapper (`import '../dist/cli.js'`,
@@ -95,5 +98,5 @@ RUN apk add --no-cache python3 curl \
     && tar -xzf /tmp/codex.tar.gz -C /usr/local/bin codex-x86_64-unknown-linux-musl \
     && mv /usr/local/bin/codex-x86_64-unknown-linux-musl /usr/local/bin/codex \
     && chmod 0555 /usr/local/bin/codex && rm /tmp/codex.tar.gz
-COPY tools/codex_completion_process.py tools/codex_completion_child.py tools/codex_completion_policy.py tools/codex_completion_catalog.json tools/codex_completion_instructions.txt tools/codexcli_openai_wrapper.py tools/codex_gateway.py tools/model_adapters.py tools/model_benchmark.py tools/model_gateway.py /opt/ai-sdlc/model/
+COPY tools/codex_completion_process.py tools/codex_completion_child.py tools/codex_completion_policy.py tools/codex_completion_catalog.json tools/codex_completion_instructions.txt tools/codexcli_openai_wrapper.py tools/codex_gateway.py tools/model_adapters.py tools/model_benchmark.py tools/model_gateway.py tools/upstream_policy.py /opt/ai-sdlc/model/
 USER 1000:1000

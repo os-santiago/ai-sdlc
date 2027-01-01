@@ -1,0 +1,13 @@
+{
+  "schema": "ai-sdlc/daily-release-context/v1",
+  "highlights": [
+    "The home repository is a database record (#1813).",
+    "Dependency advisories are authorized at intake (#1811)."
+  ],
+  "limitations": [
+    "Validated on one single-node OpenShift cluster with one flow lane; that is an observation, not a delivery rate."
+  ],
+  "upgrade": [
+    "Run ./install.sh openshift up --config FILE from a checkout of this tag, with no flows in progress."
+  ]
+}

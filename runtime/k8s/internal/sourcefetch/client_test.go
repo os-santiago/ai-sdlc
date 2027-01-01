@@ -1,6 +1,7 @@
 package sourcefetch
 
 import (
+	"archive/tar"
 	"context"
 	"encoding/json"
 	"errors"
@@ -144,6 +145,128 @@ func TestArchiveLocationRejectsScopeAndURLConfusion(t *testing.T) {
 		if _, err := c.archiveLocation(value, testSHA); err == nil {
 			t.Fatal("unsafe redirect accepted")
 		}
+	}
+}
+
+func TestArchiveLocationAcceptsRepositoryCaseDifferences(t *testing.T) {
+	c, err := New("fixture/product", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, value := range []string{
+		"https://codeload.github.com/Fixture/Product/legacy.tar.gz/" + testSHA + "?ticket=private-fixture",
+		"https://codeload.github.com/Fixture/Product/tar.gz/" + testSHA + "?ticket=private-fixture",
+		"https://codeload.github.com/FIXTURE/PRODUCT/legacy.tar.gz/" + testSHA,
+		"https://codeload.github.com/FIXTURE/PRODUCT/tar.gz/" + testSHA,
+	} {
+		got, err := c.archiveLocation(value, testSHA)
+		if err != nil || got != value {
+			t.Fatalf("mixed-case archive redirect %q rejected: got=%q err=%v", value, got, err)
+		}
+	}
+
+	mixed, err := New("Fixture/Product", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, value := range []string{
+		"https://codeload.github.com/fixture/product/legacy.tar.gz/" + testSHA,
+		"https://codeload.github.com/fixture/product/tar.gz/" + testSHA,
+	} {
+		got, err := mixed.archiveLocation(value, testSHA)
+		if err != nil || got != value {
+			t.Fatalf("lowercase archive redirect %q rejected: got=%q err=%v", value, got, err)
+		}
+	}
+
+	for _, value := range []string{
+		"http://codeload.github.com/Fixture/Product/legacy.tar.gz/" + testSHA,
+		"https://codeload.github.com.evil.invalid/Fixture/Product/legacy.tar.gz/" + testSHA,
+		"https://user@codeload.github.com/Fixture/Product/legacy.tar.gz/" + testSHA,
+		"https://codeload.github.com/Fixture/Product/legacy.tar.gz/" + testSHA + "#fragment",
+		"https://codeload.github.com/%46ixture/Product/legacy.tar.gz/" + testSHA,
+		"https://codeload.github.com/Other/Product/legacy.tar.gz/" + testSHA,
+		"https://codeload.github.com/Fixture/Product/LEGACY.TAR.GZ/" + testSHA,
+		"https://codeload.github.com/Fixture/Product/TAR.GZ/" + testSHA,
+		"https://codeload.github.com/Fixture/Product/zipball/" + testSHA,
+		"https://codeload.github.com/Fixture/Product/legacy.tar.gz/" + strings.ToUpper(testSHA),
+		"https://codeload.github.com/Fixture/Product/extra/legacy.tar.gz/" + testSHA,
+	} {
+		if _, err := c.archiveLocation(value, testSHA); !errors.Is(err, ErrSource) {
+			t.Fatalf("unsafe or non-matching redirect %q accepted: err=%v", value, err)
+		}
+	}
+
+	unicodeRepo, err := New("owner/stack", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, value := range []string{
+		"https://codeload.github.com/owner/\u017ftack/legacy.tar.gz/" + testSHA,
+		"https://codeload.github.com/owner/stac\u212a/legacy.tar.gz/" + testSHA,
+		// percent-encoded forms decode into Path without RawPath, so they reach the ASCII-only comparison
+		"https://codeload.github.com/owner/%C5%BFtack/legacy.tar.gz/" + testSHA,
+		"https://codeload.github.com/owner/stac%E2%84%AA/tar.gz/" + testSHA,
+	} {
+		if _, err := unicodeRepo.archiveLocation(value, testSHA); !errors.Is(err, ErrSource) {
+			t.Fatalf("non-ASCII case-fold confusable %q accepted: err=%v", value, err)
+		}
+	}
+}
+
+func TestAuthenticatedFetchFollowsCanonicalCaseRedirect(t *testing.T) {
+	raw := archiveFixture(t, nil)
+	token := "ghs_15368_" + strings.Repeat("a", 200)
+	var apiCalls, archiveCalls atomic.Int32
+	archive := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		archiveCalls.Add(1)
+		if r.Header.Get("Authorization") != "" {
+			t.Error("API credential reached archive")
+		}
+		if r.URL.Path != "/Fixture/Product/legacy.tar.gz/"+testSHA {
+			t.Errorf("unexpected archive path %q", r.URL.Path)
+		}
+		if r.URL.RawQuery != "ticket=private-fixture" {
+			t.Errorf("unexpected archive query %q", r.URL.RawQuery)
+		}
+		w.Write(raw)
+	}))
+	defer archive.Close()
+	api := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		apiCalls.Add(1)
+		if r.Header.Get("Authorization") != "Bearer "+token {
+			t.Error("missing API authentication")
+		}
+		switch r.URL.Path {
+		case "/repos/fixture/product/git/commits/" + testSHA:
+			json.NewEncoder(w).Encode(map[string]any{"sha": testSHA, "tree": map[string]string{"sha": "4b825dc642cb6eb9a060e54bf8d69288fbee4904"}})
+		case "/repos/fixture/product/git/trees/4b825dc642cb6eb9a060e54bf8d69288fbee4904":
+			if r.URL.RawQuery != "recursive=1" {
+				t.Error("recursive tree required")
+			}
+			json.NewEncoder(w).Encode(map[string]any{"sha": "4b825dc642cb6eb9a060e54bf8d69288fbee4904", "tree": []any{}, "truncated": false})
+		case "/repos/fixture/product/tarball/" + testSHA:
+			w.Header().Set("Location", archive.URL+"/Fixture/Product/legacy.tar.gz/"+testSHA+"?ticket=private-fixture")
+			w.WriteHeader(302)
+		default:
+			t.Errorf("unexpected API path %q", r.URL.Path)
+			w.WriteHeader(404)
+		}
+	}))
+	defer api.Close()
+
+	c, err := New("fixture/product", token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.api = api.URL
+	c.archive = archive.URL
+	c.http.Transport.(*http.Transport).TLSClientConfig.RootCAs = api.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs
+	if _, err := c.Fetch(context.Background(), testSHA); err != nil {
+		t.Fatalf("authenticated fetch with canonical-case redirect failed: %v", err)
+	}
+	if apiCalls.Load() != 3 || archiveCalls.Load() != 1 {
+		t.Fatalf("unexpected HTTP attempts: api=%d archive=%d", apiCalls.Load(), archiveCalls.Load())
 	}
 }
 
@@ -294,5 +417,60 @@ func TestCancellationDuringBackoffStopsRetrying(t *testing.T) {
 	started := time.Now()
 	if _, err := c.Fetch(ctx, testSHA); !errors.Is(err, ErrSource) || calls.Load() != 1 || time.Since(started) > 5*time.Second {
 		t.Fatalf("cancellation must end the backoff: calls=%d", calls.Load())
+	}
+}
+
+func TestAnonymousReadSkipsTheAPIRedirect(t *testing.T) {
+	raw := archiveFixture(t, nil)
+	var apiCalls, archiveCalls atomic.Int32
+	var archiveStatus atomic.Int32
+	archive := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		archiveCalls.Add(1)
+		if r.Header.Get("Authorization") != "" || r.URL.Path != "/fixture/product/legacy.tar.gz/"+testSHA || r.URL.RawQuery != "" {
+			t.Error("unexpected anonymous archive request")
+		}
+		if status := archiveStatus.Load(); status != 0 {
+			w.WriteHeader(int(status))
+			return
+		}
+		w.Write(raw)
+	}))
+	defer archive.Close()
+	api := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		apiCalls.Add(1)
+		switch r.URL.Path {
+		case "/repos/fixture/product/git/commits/" + testSHA:
+			json.NewEncoder(w).Encode(map[string]any{"sha": testSHA, "tree": map[string]string{"sha": "4b825dc642cb6eb9a060e54bf8d69288fbee4904"}})
+		case "/repos/fixture/product/git/trees/4b825dc642cb6eb9a060e54bf8d69288fbee4904":
+			json.NewEncoder(w).Encode(map[string]any{"sha": "4b825dc642cb6eb9a060e54bf8d69288fbee4904", "tree": []any{}, "truncated": false})
+		default:
+			t.Error("anonymous read reached the API tarball redirect")
+			w.WriteHeader(404)
+		}
+	}))
+	defer api.Close()
+	c, err := New("fixture/product", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.api = api.URL
+	c.archive = archive.URL
+	c.http.Transport.(*http.Transport).TLSClientConfig.RootCAs = api.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs
+	if _, err = c.Fetch(context.Background(), testSHA); err != nil {
+		t.Fatal(err)
+	}
+	if apiCalls.Load() != 2 || archiveCalls.Load() != 1 {
+		t.Fatalf("anonymous read: api=%d archive=%d", apiCalls.Load(), archiveCalls.Load())
+	}
+	// The archive is still verified against the manifest, and an archive host
+	// failure keeps the existing classification.
+	archiveStatus.Store(429)
+	if _, err = c.Fetch(context.Background(), testSHA); !RateLimited(err) {
+		t.Fatal("archive rate limit not classified", err)
+	}
+	archiveStatus.Store(0)
+	raw = archiveFixture(t, []*tar.Header{{Typeflag: tar.TypeReg, Name: testRoot + "README.md", Mode: 0644, Size: 3}})
+	if _, err = c.Fetch(context.Background(), testSHA); err == nil {
+		t.Fatal("an archive outside the manifest was accepted")
 	}
 }

@@ -1,0 +1,9 @@
+---
+# The Tekton CI catalog's image pipeline builds the bootstrap images.
+- name: Require the image pipeline
+  ansible.builtin.command:
+    argv: "{{ ai_sdlc_kubectl + ['get', 'pipeline.tekton.dev', 'ai-sdlc-maven-image', '-n', 'ai-sdlc-ci', '-o', 'name', '--ignore-not-found'] }}"
+  register: ai_sdlc_production_pipeline
+  changed_when: false
+  check_mode: false
+  failed_when: ai_sdlc_production_pipeline.rc != 0 or ai_sdlc_production_pipeline.stdout == ''

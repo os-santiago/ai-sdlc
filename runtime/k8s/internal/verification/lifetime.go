@@ -15,6 +15,19 @@ const LifetimeTest = "tests/ttl.test.mjs"
 const LifetimeBrowser = "tools/verify_browser.py"
 const LifetimeMarker = "AI-SDLC validation recipe: " + LifetimeRecipe
 
+// CurrentRecipeRevision is the recipe revision this build signs and accepts
+// for the repository, or "" when the repository has no recipe. Queue
+// selectors use it to skip historical work signed under another revision
+// (for example before an upgrade changed the rules), which no current proof
+// check would accept.
+func CurrentRecipeRevision(repository string) string {
+	recipe := RecipeForRepository(repository)
+	if recipe == "" {
+		return ""
+	}
+	return RevisionForRecipe(recipe)
+}
+
 func RecipeForRepository(repository string) string {
 	switch repository {
 	case project.Homedir:
@@ -23,8 +36,31 @@ func RecipeForRepository(repository string) string {
 		return LifetimeRecipe
 	}
 	// Any other repository is verified with its own tests when the policy
-	// binds an installed manifest that declares them.
+	// binds an installed manifest that declares them. Lookup (not Bound) is
+	// safe here: callers have no policy in scope, and the result is only the
+	// recipe name, which carries no manifest content. Every command signs the
+	// recipe and its revision under the authorizing policy, and the settings
+	// the recipe runs with are resolved by verificationflow through
+	// project.Bound, so another policy load's manifest can at worst make this
+	// return "" (a refusal), never different verification settings.
 	if m, ok := project.Lookup(repository); ok && m.Verification != nil {
+		return repositorytests.Recipe
+	}
+	return ""
+}
+
+// RecipeForManifest is RecipeForRepository for the manifest m a policy binds:
+// the reference recipe of a built-in repository, the repository-tests
+// recipe when m is the repository's manifest with verification, else "". It
+// never reads the manifest installed in this process.
+func RecipeForManifest(repository string, m project.Manifest) string {
+	switch repository {
+	case project.Homedir:
+		return LocaleRecipe
+	case project.Saferus:
+		return LifetimeRecipe
+	}
+	if m.Repository == repository && m.Verification != nil {
 		return repositorytests.Recipe
 	}
 	return ""

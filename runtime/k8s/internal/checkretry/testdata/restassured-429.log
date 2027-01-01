@@ -1,0 +1,13 @@
+2026-12-16T18:02:09.9001234Z [INFO] Running io.quarkus.sample.superheroes.villain.VillainRateLimitTest
+2026-12-16T18:02:10.2000000Z Request method:	GET
+2026-12-16T18:02:10.2000001Z Request URI:	http://localhost:8081/api/villains/random
+2026-12-16T18:02:10.3000000Z HTTP/1.1 429 Too Many Requests
+2026-12-16T18:02:10.3000001Z Retry-After: 1
+2026-12-16T18:02:10.3000002Z content-type: application/json
+2026-12-16T18:02:10.3000003Z {"error":"toomanyrequests","detail":"rate limit exceeded for client 127.0.0.1"}
+2026-12-16T18:02:10.4000000Z [ERROR] Tests run: 3, Failures: 1, Errors: 0, Skipped: 0, Time elapsed: 1.2 s <<< FAILURE! -- in io.quarkus.sample.superheroes.villain.VillainRateLimitTest
+2026-12-16T18:02:10.4100000Z [ERROR] io.quarkus.sample.superheroes.villain.VillainRateLimitTest.shouldServeUnderLimit -- Time elapsed: 0.3 s <<< FAILURE!
+2026-12-16T18:02:10.4200000Z java.lang.AssertionError: 1 expectation failed.
+2026-12-16T18:02:10.4300000Z Expected status code <200> but was <429>.
+2026-12-16T18:02:20.0000000Z [INFO] BUILD FAILURE
+2026-12-16T18:02:20.0100000Z ##[error]Process completed with exit code 1.

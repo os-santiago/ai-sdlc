@@ -1,0 +1,38 @@
+---
+# The --context arguments for an evaluation tool (ai_sdlc_tool_script, a
+# path under ai_sdlc_run_dir), as ai_sdlc_tool_context_args. The worktree
+# flow runs these playbooks with the tools of ai_sdlc_revision, which may
+# predate --context (#1621): the tool's --help says whether it has it.
+# Without it, kind omits the option (the tool uses the kubeconfig's current
+# context, as it always did); OpenShift is refused, because the tool could
+# not be bound to the context the installation record names.
+- name: Ask for the options of {{ ai_sdlc_tool_script | basename }}
+  ansible.builtin.command:
+    argv: [python3, "{{ ai_sdlc_tool_script }}", --help]
+    chdir: "{{ ai_sdlc_run_dir }}"
+  environment: "{{ ai_sdlc_environment }}"
+  register: ai_sdlc_tool_help
+  changed_when: false
+  check_mode: false
+  when: not ansible_check_mode
+
+- name: Record whether --context is an option of {{ ai_sdlc_tool_script | basename }}
+  ansible.builtin.set_fact:
+    ai_sdlc_tool_has_context: >-
+      {{ ansible_check_mode or ai_sdlc_tool_help.stdout is search('(^|\s)--context(\s|$)', multiline=true) }}
+
+- name: Refuse a tool that cannot be bound to the recorded OpenShift context
+  ansible.builtin.assert:
+    that: ai_sdlc_tool_has_context | bool
+    fail_msg: >-
+      {{ ai_sdlc_tool_script }} at {{ ai_sdlc_run_dir }} has no --context option (a revision before #1621), so it
+      cannot be bound to the context {{ ai_sdlc_openshift_record.context }} the OpenShift installation record names;
+      refusing to run it. Evaluate OpenShift with a release that includes #1621.
+    quiet: true
+  when: ai_sdlc_platform == 'openshift'
+
+- name: Choose the --context arguments
+  ansible.builtin.set_fact:
+    ai_sdlc_tool_context_args: >-
+      {{ ['--context', ai_sdlc_openshift_record.context if ai_sdlc_platform == 'openshift' else ai_sdlc_kube_context]
+         if ai_sdlc_tool_has_context | bool else [] }}

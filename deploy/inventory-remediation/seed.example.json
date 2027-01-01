@@ -1,0 +1,17 @@
+{
+ "schema": "ai-sdlc.inventory-remediation-seed/v1",
+ "comment": "What production runs, published to Ortelius by `install.sh apply --seed FILE`. Copy this file, fill in the release you deployed, and generate the SBOM next to it from the delivered image (docs/operations/inventory-driven-remediation.md#publish-what-production-runs). Paths are relative to this file.",
+ "releases": [
+  {
+   "name": "os-santiago/otel-example-quarkus",
+   "version": "1.0.3",
+   "commit": "0000000000000000000000000000000000000000",
+   "imageDigest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+   "imageRepository": "registry.example/ns/otel-example-quarkus",
+   "repository": "os-santiago/otel-example-quarkus",
+   "endpoint": "demo-cluster/otel-prod",
+   "environment": "production",
+   "sbom": "sbom.cdx.json"
+  }
+ ]
+}

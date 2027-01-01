@@ -28,16 +28,33 @@ type Result struct {
 	FinalSHA256 string
 }
 
-// BoundFinalSHA256 is the digest a provider observation must match. For an
-// approval, SCC's reported pre-redaction digest is accepted: an approval
-// carries no text into any later stage, and its verdict is still the
-// provider's. Any other verdict must bind its exact text, because a request
-// for changes forwards that text to the repair generator.
+// WithheldFeedback replaces a request for changes whose text could not be
+// bound to the provider response. It is ai-sdlc's own fixed text: repair
+// receives only the provider's verdict, never unbound reviewer text.
+const WithheldFeedback = "The independent reviewer requested changes, but its text could not be bound to the provider response, so only the request for changes is forwarded.\nVERDICT: request_changes"
+
+// BoundFinalSHA256 is the digest a provider observation must match. SCC's
+// reported pre-redaction digest is accepted for an approval, which carries no
+// text into any later stage, and for the fixed WithheldFeedback, which carries
+// none of the reviewer's text. In both cases the verdict is still the
+// provider's. Any other request for changes must bind its exact text, because
+// repair forwards it to the generator.
 func (r Result) BoundFinalSHA256() string {
-	if r.FinalSHA256 != "" && r.Verdict == "approve" {
+	if r.FinalSHA256 != "" && (r.Verdict == "approve" || (r.Verdict == "request_changes" && r.FinalMessage == WithheldFeedback)) {
 		return r.FinalSHA256
 	}
 	return authority.Digest([]byte(r.FinalMessage))
+}
+
+// WithholdUnboundFeedback replaces the text of a request for changes that
+// differs from SCC's pre-redaction digest (for example after secret
+// redaction) with WithheldFeedback. The binding then still requires the
+// provider digest and verdict.
+func (r Result) WithholdUnboundFeedback() Result {
+	if r.Verdict == "request_changes" && r.FinalSHA256 != "" && authority.Digest([]byte(r.FinalMessage)) != r.FinalSHA256 {
+		r.FinalMessage = WithheldFeedback
+	}
+	return r
 }
 
 // Parse requires a single completed reviewer phase on the expected model, no
@@ -130,8 +147,45 @@ var htmlBlock = regexp.MustCompile(`^ {0,3}<`)
 // final messages. A review may quote code in fenced blocks: the single
 // "verdict:" occurrence must still be the exact last line, outside any block.
 func Verdict(message string) (string, error) {
-	if len(message) == 0 || len(message) >= 4000 || !utf8.ValidString(message) || strings.ContainsAny(message, "\x00\r") || !balancedFences(message) || strings.Count(strings.ToLower(message), "verdict:") != 1 || len(verdictMarker.FindAllStringIndex(message, -1)) != 1 {
+	verdict, refusal := VerdictRefusal(message)
+	if refusal != "" {
 		return "", ErrInvalid
+	}
+	return verdict, nil
+}
+
+// Verdict refusal rules (VerdictRefusals): the first rule, in this order,
+// that refuses a final message. They name the rule, never the message:
+// empty or 4,000 bytes or more; invalid UTF-8, NUL or CR; unbalanced,
+// indented, inline or decorated code fences; not exactly one "verdict:" and
+// one verdict marker; a raw HTML block line; a last line that is not exactly
+// a verdict line.
+const (
+	VerdictLength           = "verdict-length"
+	VerdictControlCharacter = "verdict-control-character"
+	VerdictFence            = "verdict-fence"
+	VerdictMarkerCount      = "verdict-marker-count"
+	VerdictHTML             = "verdict-html"
+	VerdictLastLine         = "verdict-last-line"
+)
+
+// VerdictRefusals is the closed set of rules VerdictRefusal names.
+var VerdictRefusals = []string{VerdictLength, VerdictControlCharacter, VerdictFence, VerdictMarkerCount, VerdictHTML, VerdictLastLine}
+
+// VerdictRefusal is Verdict that names the rule refusing message (one of
+// VerdictRefusals), or returns the verdict and "" when it accepts it. It is
+// the only implementation of the verdict rules: Verdict accepts exactly the
+// messages it accepts.
+func VerdictRefusal(message string) (string, string) {
+	switch {
+	case len(message) == 0 || len(message) >= 4000:
+		return "", VerdictLength
+	case !utf8.ValidString(message) || strings.ContainsAny(message, "\x00\r"):
+		return "", VerdictControlCharacter
+	case !balancedFences(message):
+		return "", VerdictFence
+	case strings.Count(strings.ToLower(message), "verdict:") != 1 || len(verdictMarker.FindAllStringIndex(message, -1)) != 1:
+		return "", VerdictMarkerCount
 	}
 	lines := strings.Split(strings.TrimSpace(message), "\n")
 	last := lines[len(lines)-1]
@@ -139,15 +193,15 @@ func Verdict(message string) (string, error) {
 	// rendered as Markdown (an unclosed comment, <pre> or <script>).
 	for _, line := range lines {
 		if htmlBlock.MatchString(line) {
-			return "", ErrInvalid
+			return "", VerdictHTML
 		}
 	}
 	for _, verdict := range []string{"approve", "request_changes"} {
 		if last == "VERDICT: "+verdict {
-			return verdict, nil
+			return verdict, ""
 		}
 	}
-	return "", ErrInvalid
+	return "", VerdictLastLine
 }
 
 // balancedFences accepts code fences only as whole fence lines that open and

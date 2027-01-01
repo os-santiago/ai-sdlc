@@ -174,7 +174,7 @@ func (relay Relay) send(ctx context.Context, p authority.Policy, receipt authori
 	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
-		return "receiver_rejected"
+		return receiverRejected(response.Body)
 	}
 	ackRaw, err := io.ReadAll(io.LimitReader(response.Body, 2*1024*1024+1))
 	if err != nil || len(ackRaw) > 2*1024*1024 {
@@ -188,4 +188,21 @@ func (relay Relay) send(ctx context.Context, p authority.Policy, receipt authori
 		return "acknowledgement_invalid"
 	}
 	return ""
+}
+
+// receiverCodes are the closed error codes a receiver's boundary or inbox
+// answers with.
+var receiverCodes = map[string]bool{"runtime_in_maintenance": true, "unknown_operation": true, "policy_unavailable": true,
+	"identity_unavailable": true, "invalid_envelope": true, "authority_denied": true, "event_conflict": true, "delivery_unavailable": true}
+
+// receiverRejected names a refusal for the outbox's last_error. It appends the
+// receiver's code only when it is one of the closed codes, so the stored
+// diagnostic never carries response text.
+func receiverRejected(body io.Reader) string {
+	var answer map[string]string
+	raw, err := io.ReadAll(io.LimitReader(body, 1024))
+	if err == nil && json.Unmarshal(raw, &answer) == nil && receiverCodes[answer["error"]] {
+		return "receiver_rejected:" + answer["error"]
+	}
+	return "receiver_rejected"
 }

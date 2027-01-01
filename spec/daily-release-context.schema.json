@@ -1,0 +1,51 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/os-santiago/ai-sdlc/spec/daily-release-context.schema.json",
+  "title": "AI-SDLC daily release context v1",
+  "description": "Optional hand-written text for a daily pre-release (docs/operations/daily-release.md): highlights, known limitations and upgrade notes. Each entry is one plain sentence or short paragraph, without control, line-separator or bidirectional-override characters. Refer to issues as #N and to documents by repository path; tools/release/daily_release.py refuses URLs, hostnames, IP addresses, local paths and credentials in this text.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema"
+  ],
+  "properties": {
+    "schema": {
+      "const": "ai-sdlc/daily-release-context/v1"
+    },
+    "highlights": {
+      "$ref": "#/$defs/entries"
+    },
+    "limitations": {
+      "$ref": "#/$defs/entries"
+    },
+    "upgrade": {
+      "$ref": "#/$defs/entries"
+    },
+    "title_overrides": {
+      "description": "Replacement titles for commit subjects that cannot be published as they stand (the tool refuses a subject that matches its refusal list). Keys are full commit SHAs of the release range.",
+      "type": "object",
+      "propertyNames": {
+        "type": "string",
+        "pattern": "^[0-9a-f]{40}$"
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/text"
+      }
+    }
+  },
+  "$defs": {
+    "entries": {
+      "type": "array",
+      "maxItems": 12,
+      "items": {
+        "$ref": "#/$defs/text"
+      }
+    },
+    "text": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 600,
+      "pattern": "^[^\\u0000-\\u001f\\u007f\\u2028\\u2029\\u202a-\\u202e\\u2066-\\u2069]+$"
+    }
+  }
+}

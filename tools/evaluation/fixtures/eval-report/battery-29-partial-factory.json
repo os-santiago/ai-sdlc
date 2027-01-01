@@ -1,0 +1,2166 @@
+{
+  "version": "ai-sdlc.flow-factory/v1",
+  "window": {
+    "from": "2026-11-25T12:53:07.552Z",
+    "to": "2026-11-25T16:09:47.027Z",
+    "now": "2026-11-25T16:10:00Z",
+    "events": 592,
+    "source": "fixture"
+  },
+  "yield": {
+    "flows": 11,
+    "delivered": 5,
+    "failed": 5,
+    "inProgress": 1,
+    "blocked": 0,
+    "terminal": 10,
+    "firstPass": 5,
+    "repairedTerminal": 0,
+    "repairedDelivered": 0,
+    "successRate": 0.5,
+    "firstPassYield": 0.5,
+    "repairRecovery": null,
+    "inProduction": 0,
+    "deliveryInProgress": 0,
+    "deliveryStopped": 0
+  },
+  "failures": [
+    {
+      "category": "generation-stopped",
+      "station": "generation",
+      "cause": "worker-exit-22",
+      "count": 3
+    },
+    {
+      "category": "generation-stopped",
+      "station": "generation",
+      "cause": "uncertain",
+      "count": 2
+    }
+  ],
+  "flows": [
+    {
+      "lane": "os-santiago/ai-sdlc-sample#195",
+      "repository": "os-santiago/ai-sdlc-sample",
+      "issue": 195,
+      "outcome": "in-progress",
+      "category": "in-progress",
+      "station": "generation",
+      "state": "working",
+      "attempts": 1,
+      "path": [
+        "intake",
+        "admission",
+        "generation"
+      ],
+      "decided": {
+        "id": "43d76b49e15a48bff4e2763e",
+        "time": "2026-11-25T16:09:47.027Z",
+        "stage": "execution",
+        "step": "model-call",
+        "kind": "progressed",
+        "attempt": 1
+      },
+      "first": "2026-11-25T16:06:43.153Z",
+      "last": "2026-11-25T16:09:47.027Z",
+      "milestones": [
+        {
+          "name": "issue-received",
+          "state": "reached",
+          "at": "2026-11-25T16:06:43.153Z"
+        },
+        {
+          "name": "admitted",
+          "state": "reached",
+          "at": "2026-11-25T16:06:47.661Z"
+        },
+        {
+          "name": "generating",
+          "state": "reached",
+          "at": "2026-11-25T16:07:36.664Z",
+          "attempt": 1
+        },
+        {
+          "name": "verified",
+          "state": "current"
+        },
+        {
+          "name": "reviewed",
+          "state": "pending"
+        },
+        {
+          "name": "pr-published",
+          "state": "pending"
+        },
+        {
+          "name": "merged",
+          "state": "pending"
+        },
+        {
+          "name": "built",
+          "state": "not-configured"
+        },
+        {
+          "name": "released",
+          "state": "not-configured"
+        },
+        {
+          "name": "deployed",
+          "state": "not-configured"
+        },
+        {
+          "name": "production-verified",
+          "state": "not-configured"
+        }
+      ],
+      "progress": {
+        "reached": 3,
+        "total": 7,
+        "current": "verified"
+      },
+      "funnel": {
+        "dispatched": "2026-11-25T16:06:43.153Z",
+        "reached": "admitted"
+      }
+    },
+    {
+      "lane": "os-santiago/ai-sdlc-sample#194",
+      "repository": "os-santiago/ai-sdlc-sample",
+      "issue": 194,
+      "outcome": "delivered",
+      "category": "delivered",
+      "station": "merge",
+      "attempts": 1,
+      "path": [
+        "intake",
+        "admission",
+        "generation",
+        "verification",
+        "review",
+        "publication",
+        "merge"
+      ],
+      "decided": {
+        "id": "42a5393b65e0cd251096828b",
+        "time": "2026-11-25T15:42:10Z",
+        "stage": "merge",
+        "step": "verdict",
+        "kind": "completed",
+        "attempt": 1
+      },
+      "first": "2026-11-25T15:27:29.91Z",
+      "last": "2026-11-25T15:42:10Z",
+      "leadTimeMs": 880090,
+      "milestones": [
+        {
+          "name": "issue-received",
+          "state": "reached",
+          "at": "2026-11-25T15:27:29.91Z"
+        },
+        {
+          "name": "admitted",
+          "state": "reached",
+          "at": "2026-11-25T15:27:34.025Z"
+        },
+        {
+          "name": "generating",
+          "state": "reached",
+          "at": "2026-11-25T15:28:20.515Z",
+          "attempt": 1
+        },
+        {
+          "name": "verified",
+          "state": "reached",
+          "at": "2026-11-25T15:38:25.215Z",
+          "attempt": 1
+        },
+        {
+          "name": "reviewed",
+          "state": "reached",
+          "at": "2026-11-25T15:41:13.181Z",
+          "attempt": 1
+        },
+        {
+          "name": "pr-published",
+          "state": "reached",
+          "at": "2026-11-25T15:41:28.8Z",
+          "attempt": 1
+        },
+        {
+          "name": "merged",
+          "state": "reached",
+          "at": "2026-11-25T15:42:10Z",
+          "attempt": 1
+        },
+        {
+          "name": "built",
+          "state": "not-configured"
+        },
+        {
+          "name": "released",
+          "state": "not-configured"
+        },
+        {
+          "name": "deployed",
+          "state": "not-configured"
+        },
+        {
+          "name": "production-verified",
+          "state": "not-configured"
+        }
+      ],
+      "progress": {
+        "reached": 7,
+        "total": 7
+      },
+      "funnel": {
+        "dispatched": "2026-11-25T15:27:29.91Z",
+        "reached": "delivered",
+        "resolved": true,
+        "costMs": 880090
+      }
+    },
+    {
+      "lane": "os-santiago/ai-sdlc-sample#193",
+      "repository": "os-santiago/ai-sdlc-sample",
+      "issue": 193,
+      "outcome": "delivered",
+      "category": "delivered",
+      "station": "merge",
+      "attempts": 1,
+      "path": [
+        "intake",
+        "admission",
+        "generation",
+        "verification",
+        "review",
+        "publication",
+        "merge"
+      ],
+      "decided": {
+        "id": "c0aede58eb09c4b41845d4b7",
+        "time": "2026-11-25T15:29:16.39Z",
+        "stage": "merge",
+        "step": "verdict",
+        "kind": "completed",
+        "attempt": 1
+      },
+      "first": "2026-11-25T15:18:00.011Z",
+      "last": "2026-11-25T15:29:16.39Z",
+      "leadTimeMs": 676379,
+      "milestones": [
+        {
+          "name": "issue-received",
+          "state": "reached",
+          "at": "2026-11-25T15:18:00.011Z"
+        },
+        {
+          "name": "admitted",
+          "state": "reached",
+          "at": "2026-11-25T15:18:03.731Z"
+        },
+        {
+          "name": "generating",
+          "state": "reached",
+          "at": "2026-11-25T15:18:58.822Z",
+          "attempt": 1
+        },
+        {
+          "name": "verified",
+          "state": "reached",
+          "at": "2026-11-25T15:25:46.369Z",
+          "attempt": 1
+        },
+        {
+          "name": "reviewed",
+          "state": "reached",
+          "at": "2026-11-25T15:28:27.944Z",
+          "attempt": 1
+        },
+        {
+          "name": "pr-published",
+          "state": "reached",
+          "at": "2026-11-25T15:28:44.39Z",
+          "attempt": 1
+        },
+        {
+          "name": "merged",
+          "state": "reached",
+          "at": "2026-11-25T15:29:16.39Z",
+          "attempt": 1
+        },
+        {
+          "name": "built",
+          "state": "not-configured"
+        },
+        {
+          "name": "released",
+          "state": "not-configured"
+        },
+        {
+          "name": "deployed",
+          "state": "not-configured"
+        },
+        {
+          "name": "production-verified",
+          "state": "not-configured"
+        }
+      ],
+      "progress": {
+        "reached": 7,
+        "total": 7
+      },
+      "funnel": {
+        "dispatched": "2026-11-25T15:18:00.011Z",
+        "reached": "delivered",
+        "resolved": true,
+        "costMs": 676379
+      }
+    },
+    {
+      "lane": "os-santiago/ai-sdlc-sample#192",
+      "repository": "os-santiago/ai-sdlc-sample",
+      "issue": 192,
+      "outcome": "delivered",
+      "category": "delivered",
+      "station": "merge",
+      "attempts": 1,
+      "path": [
+        "intake",
+        "admission",
+        "generation",
+        "verification",
+        "review",
+        "publication",
+        "merge"
+      ],
+      "decided": {
+        "id": "5ad02f2175e10ed8106a9aba",
+        "time": "2026-11-25T15:21:14.987Z",
+        "stage": "merge",
+        "step": "verdict",
+        "kind": "completed",
+        "attempt": 1
+      },
+      "first": "2026-11-25T15:09:27.469Z",
+      "last": "2026-11-25T15:21:14.987Z",
+      "leadTimeMs": 707518,
+      "milestones": [
+        {
+          "name": "issue-received",
+          "state": "reached",
+          "at": "2026-11-25T15:09:27.469Z"
+        },
+        {
+          "name": "admitted",
+          "state": "reached",
+          "at": "2026-11-25T15:09:33.4Z"
+        },
+        {
+          "name": "generating",
+          "state": "reached",
+          "at": "2026-11-25T15:10:17.018Z",
+          "attempt": 1
+        },
+        {
+          "name": "verified",
+          "state": "reached",
+          "at": "2026-11-25T15:16:38.218Z",
+          "attempt": 1
+        },
+        {
+          "name": "reviewed",
+          "state": "reached",
+          "at": "2026-11-25T15:20:26.417Z",
+          "attempt": 1
+        },
+        {
+          "name": "pr-published",
+          "state": "reached",
+          "at": "2026-11-25T15:20:42.987Z",
+          "attempt": 1
+        },
+        {
+          "name": "merged",
+          "state": "reached",
+          "at": "2026-11-25T15:21:14.987Z",
+          "attempt": 1
+        },
+        {
+          "name": "built",
+          "state": "not-configured"
+        },
+        {
+          "name": "released",
+          "state": "not-configured"
+        },
+        {
+          "name": "deployed",
+          "state": "not-configured"
+        },
+        {
+          "name": "production-verified",
+          "state": "not-configured"
+        }
+      ],
+      "progress": {
+        "reached": 7,
+        "total": 7
+      },
+      "funnel": {
+        "dispatched": "2026-11-25T15:09:27.469Z",
+        "reached": "delivered",
+        "resolved": true,
+        "costMs": 707518
+      }
+    },
+    {
+      "lane": "os-santiago/ai-sdlc-sample#191",
+      "repository": "os-santiago/ai-sdlc-sample",
+      "issue": 191,
+      "outcome": "delivered",
+      "category": "delivered",
+      "station": "merge",
+      "attempts": 1,
+      "path": [
+        "intake",
+        "admission",
+        "generation",
+        "verification",
+        "review",
+        "publication",
+        "merge"
+      ],
+      "decided": {
+        "id": "6df20c77e24014013829c8b1",
+        "time": "2026-11-25T15:11:22.69Z",
+        "stage": "merge",
+        "step": "verdict",
+        "kind": "completed",
+        "attempt": 1
+      },
+      "first": "2026-11-25T14:55:43.787Z",
+      "last": "2026-11-25T15:11:22.69Z",
+      "leadTimeMs": 938903,
+      "milestones": [
+        {
+          "name": "issue-received",
+          "state": "reached",
+          "at": "2026-11-25T14:55:43.787Z"
+        },
+        {
+          "name": "admitted",
+          "state": "reached",
+          "at": "2026-11-25T14:55:47.683Z"
+        },
+        {
+          "name": "generating",
+          "state": "reached",
+          "at": "2026-11-25T14:56:38.512Z",
+          "attempt": 1
+        },
+        {
+          "name": "verified",
+          "state": "reached",
+          "at": "2026-11-25T15:06:11.248Z",
+          "attempt": 1
+        },
+        {
+          "name": "reviewed",
+          "state": "reached",
+          "at": "2026-11-25T15:10:35.208Z",
+          "attempt": 1
+        },
+        {
+          "name": "pr-published",
+          "state": "reached",
+          "at": "2026-11-25T15:10:50.69Z",
+          "attempt": 1
+        },
+        {
+          "name": "merged",
+          "state": "reached",
+          "at": "2026-11-25T15:11:22.69Z",
+          "attempt": 1
+        },
+        {
+          "name": "built",
+          "state": "not-configured"
+        },
+        {
+          "name": "released",
+          "state": "not-configured"
+        },
+        {
+          "name": "deployed",
+          "state": "not-configured"
+        },
+        {
+          "name": "production-verified",
+          "state": "not-configured"
+        }
+      ],
+      "progress": {
+        "reached": 7,
+        "total": 7
+      },
+      "funnel": {
+        "dispatched": "2026-11-25T14:55:43.787Z",
+        "reached": "delivered",
+        "resolved": true,
+        "costMs": 938903
+      }
+    },
+    {
+      "lane": "os-santiago/ai-sdlc-sample#190",
+      "repository": "os-santiago/ai-sdlc-sample",
+      "issue": 190,
+      "outcome": "failed",
+      "category": "generation-stopped",
+      "station": "generation",
+      "cause": "worker-exit-22",
+      "attempts": 2,
+      "interruptions": 1,
+      "path": [
+        "intake",
+        "admission",
+        "generation",
+        "intake",
+        "admission",
+        "generation"
+      ],
+      "decided": {
+        "id": "8112153615be8f78bf60b5b2",
+        "time": "2026-11-25T14:55:50Z",
+        "stage": "execution",
+        "step": "stop",
+        "kind": "stopped-safely",
+        "diagnostic": "worker-exit-22",
+        "attempt": 2
+      },
+      "first": "2026-11-25T14:33:58.665Z",
+      "last": "2026-11-25T14:55:50Z",
+      "milestones": [
+        {
+          "name": "issue-received",
+          "state": "reached",
+          "at": "2026-11-25T14:33:58.665Z"
+        },
+        {
+          "name": "admitted",
+          "state": "reached",
+          "at": "2026-11-25T14:34:02.792Z"
+        },
+        {
+          "name": "generating",
+          "state": "stopped",
+          "at": "2026-11-25T14:55:50Z",
+          "attempt": 2,
+          "diagnostic": "worker-exit-22"
+        },
+        {
+          "name": "verified",
+          "state": "pending"
+        },
+        {
+          "name": "reviewed",
+          "state": "pending"
+        },
+        {
+          "name": "pr-published",
+          "state": "pending"
+        },
+        {
+          "name": "merged",
+          "state": "pending"
+        },
+        {
+          "name": "built",
+          "state": "not-configured"
+        },
+        {
+          "name": "released",
+          "state": "not-configured"
+        },
+        {
+          "name": "deployed",
+          "state": "not-configured"
+        },
+        {
+          "name": "production-verified",
+          "state": "not-configured"
+        }
+      ],
+      "progress": {
+        "reached": 2,
+        "total": 7,
+        "stoppedAt": "generating",
+        "cause": "worker-exit-22",
+        "attempt": 2
+      },
+      "funnel": {
+        "dispatched": "2026-11-25T14:40:33.764Z",
+        "reached": "admitted",
+        "class": "generation-stopped",
+        "phase": "late",
+        "costMs": 916236
+      }
+    },
+    {
+      "lane": "os-santiago/ai-sdlc-sample#189",
+      "repository": "os-santiago/ai-sdlc-sample",
+      "issue": 189,
+      "outcome": "failed",
+      "category": "generation-stopped",
+      "station": "generation",
+      "cause": "worker-exit-22",
+      "attempts": 2,
+      "interruptions": 1,
+      "path": [
+        "intake",
+        "admission",
+        "generation",
+        "intake",
+        "generation",
+        "admission",
+        "generation"
+      ],
+      "decided": {
+        "id": "6a0b14bde89b58c06d8215d6",
+        "time": "2026-11-25T14:33:49Z",
+        "stage": "execution",
+        "step": "stop",
+        "kind": "stopped-safely",
+        "diagnostic": "worker-exit-22",
+        "attempt": 2
+      },
+      "first": "2026-11-25T13:59:18.231Z",
+      "last": "2026-11-25T14:33:49Z",
+      "milestones": [
+        {
+          "name": "issue-received",
+          "state": "reached",
+          "at": "2026-11-25T13:59:18.231Z"
+        },
+        {
+          "name": "admitted",
+          "state": "reached",
+          "at": "2026-11-25T13:59:22.311Z"
+        },
+        {
+          "name": "generating",
+          "state": "stopped",
+          "at": "2026-11-25T14:33:49Z",
+          "attempt": 2,
+          "diagnostic": "worker-exit-22"
+        },
+        {
+          "name": "verified",
+          "state": "pending"
+        },
+        {
+          "name": "reviewed",
+          "state": "pending"
+        },
+        {
+          "name": "pr-published",
+          "state": "pending"
+        },
+        {
+          "name": "merged",
+          "state": "pending"
+        },
+        {
+          "name": "built",
+          "state": "not-configured"
+        },
+        {
+          "name": "released",
+          "state": "not-configured"
+        },
+        {
+          "name": "deployed",
+          "state": "not-configured"
+        },
+        {
+          "name": "production-verified",
+          "state": "not-configured"
+        }
+      ],
+      "progress": {
+        "reached": 2,
+        "total": 7,
+        "stoppedAt": "generating",
+        "cause": "worker-exit-22",
+        "attempt": 2
+      },
+      "funnel": {
+        "dispatched": "2026-11-25T14:18:51.433Z",
+        "reached": "admitted",
+        "class": "generation-stopped",
+        "phase": "late",
+        "costMs": 897567
+      }
+    },
+    {
+      "lane": "os-santiago/ai-sdlc-sample#188",
+      "repository": "os-santiago/ai-sdlc-sample",
+      "issue": 188,
+      "outcome": "failed",
+      "category": "generation-stopped",
+      "station": "generation",
+      "cause": "uncertain",
+      "attempts": 2,
+      "interruptions": 1,
+      "path": [
+        "intake",
+        "admission",
+        "generation",
+        "intake",
+        "admission",
+        "generation"
+      ],
+      "decided": {
+        "id": "4c7cb9de0c7b5fdc0bd2f128",
+        "time": "2026-11-25T13:59:16.107Z",
+        "stage": "execution",
+        "step": "stop",
+        "kind": "stopped-safely",
+        "diagnostic": "uncertain",
+        "attempt": 2
+      },
+      "first": "2026-11-25T13:46:59.719Z",
+      "last": "2026-11-25T13:59:16.107Z",
+      "milestones": [
+        {
+          "name": "issue-received",
+          "state": "reached",
+          "at": "2026-11-25T13:46:59.719Z"
+        },
+        {
+          "name": "admitted",
+          "state": "reached",
+          "at": "2026-11-25T13:47:04.748Z"
+        },
+        {
+          "name": "generating",
+          "state": "stopped",
+          "at": "2026-11-25T13:59:16.107Z",
+          "attempt": 2,
+          "diagnostic": "uncertain"
+        },
+        {
+          "name": "verified",
+          "state": "pending"
+        },
+        {
+          "name": "reviewed",
+          "state": "pending"
+        },
+        {
+          "name": "pr-published",
+          "state": "pending"
+        },
+        {
+          "name": "merged",
+          "state": "pending"
+        },
+        {
+          "name": "built",
+          "state": "not-configured"
+        },
+        {
+          "name": "released",
+          "state": "not-configured"
+        },
+        {
+          "name": "deployed",
+          "state": "not-configured"
+        },
+        {
+          "name": "production-verified",
+          "state": "not-configured"
+        }
+      ],
+      "progress": {
+        "reached": 2,
+        "total": 7,
+        "stoppedAt": "generating",
+        "cause": "uncertain",
+        "attempt": 2
+      },
+      "funnel": {
+        "dispatched": "2026-11-25T13:57:32.267Z",
+        "reached": "admitted",
+        "class": "generation-stopped",
+        "phase": "late",
+        "costMs": 103840
+      }
+    },
+    {
+      "lane": "os-santiago/ai-sdlc-sample#187",
+      "repository": "os-santiago/ai-sdlc-sample",
+      "issue": 187,
+      "outcome": "failed",
+      "category": "generation-stopped",
+      "station": "generation",
+      "cause": "worker-exit-22",
+      "attempts": 2,
+      "interruptions": 1,
+      "path": [
+        "intake",
+        "admission",
+        "generation",
+        "intake",
+        "admission",
+        "generation",
+        "admission",
+        "generation"
+      ],
+      "decided": {
+        "id": "9e64c0953e266961a0dc878f",
+        "time": "2026-11-25T13:46:54Z",
+        "stage": "execution",
+        "step": "stop",
+        "kind": "stopped-safely",
+        "diagnostic": "worker-exit-22",
+        "attempt": 2
+      },
+      "first": "2026-11-25T13:25:38.535Z",
+      "last": "2026-11-25T13:46:54Z",
+      "milestones": [
+        {
+          "name": "issue-received",
+          "state": "reached",
+          "at": "2026-11-25T13:25:38.535Z"
+        },
+        {
+          "name": "admitted",
+          "state": "reached",
+          "at": "2026-11-25T13:25:44.07Z"
+        },
+        {
+          "name": "generating",
+          "state": "stopped",
+          "at": "2026-11-25T13:46:54Z",
+          "attempt": 2,
+          "diagnostic": "worker-exit-22"
+        },
+        {
+          "name": "verified",
+          "state": "pending"
+        },
+        {
+          "name": "reviewed",
+          "state": "pending"
+        },
+        {
+          "name": "pr-published",
+          "state": "pending"
+        },
+        {
+          "name": "merged",
+          "state": "pending"
+        },
+        {
+          "name": "built",
+          "state": "not-configured"
+        },
+        {
+          "name": "released",
+          "state": "not-configured"
+        },
+        {
+          "name": "deployed",
+          "state": "not-configured"
+        },
+        {
+          "name": "production-verified",
+          "state": "not-configured"
+        }
+      ],
+      "progress": {
+        "reached": 2,
+        "total": 7,
+        "stoppedAt": "generating",
+        "cause": "worker-exit-22",
+        "attempt": 2
+      },
+      "funnel": {
+        "dispatched": "2026-11-25T13:32:04.744Z",
+        "reached": "admitted",
+        "class": "generation-stopped",
+        "phase": "late",
+        "costMs": 889256
+      }
+    },
+    {
+      "lane": "os-santiago/ai-sdlc-sample#186",
+      "repository": "os-santiago/ai-sdlc-sample",
+      "issue": 186,
+      "outcome": "failed",
+      "category": "generation-stopped",
+      "station": "generation",
+      "cause": "uncertain",
+      "attempts": 2,
+      "interruptions": 1,
+      "path": [
+        "intake",
+        "admission",
+        "generation",
+        "intake",
+        "admission",
+        "generation"
+      ],
+      "decided": {
+        "id": "08408a434b397ac42148b67f",
+        "time": "2026-11-25T13:25:30Z",
+        "stage": "execution",
+        "step": "stop",
+        "kind": "stopped-safely",
+        "diagnostic": "uncertain",
+        "attempt": 2
+      },
+      "first": "2026-11-25T13:06:17.017Z",
+      "last": "2026-11-25T13:25:30Z",
+      "milestones": [
+        {
+          "name": "issue-received",
+          "state": "reached",
+          "at": "2026-11-25T13:06:17.017Z"
+        },
+        {
+          "name": "admitted",
+          "state": "reached",
+          "at": "2026-11-25T13:06:22.869Z"
+        },
+        {
+          "name": "generating",
+          "state": "stopped",
+          "at": "2026-11-25T13:25:30Z",
+          "attempt": 2,
+          "diagnostic": "uncertain"
+        },
+        {
+          "name": "verified",
+          "state": "pending"
+        },
+        {
+          "name": "reviewed",
+          "state": "pending"
+        },
+        {
+          "name": "pr-published",
+          "state": "pending"
+        },
+        {
+          "name": "merged",
+          "state": "pending"
+        },
+        {
+          "name": "built",
+          "state": "not-configured"
+        },
+        {
+          "name": "released",
+          "state": "not-configured"
+        },
+        {
+          "name": "deployed",
+          "state": "not-configured"
+        },
+        {
+          "name": "production-verified",
+          "state": "not-configured"
+        }
+      ],
+      "progress": {
+        "reached": 2,
+        "total": 7,
+        "stoppedAt": "generating",
+        "cause": "uncertain",
+        "attempt": 2
+      },
+      "funnel": {
+        "dispatched": "2026-11-25T13:13:44.877Z",
+        "reached": "admitted",
+        "class": "generation-stopped",
+        "phase": "late",
+        "costMs": 705123
+      }
+    },
+    {
+      "lane": "os-santiago/ai-sdlc-sample#185",
+      "repository": "os-santiago/ai-sdlc-sample",
+      "issue": 185,
+      "outcome": "delivered",
+      "category": "delivered",
+      "station": "merge",
+      "attempts": 1,
+      "path": [
+        "intake",
+        "admission",
+        "generation",
+        "verification",
+        "review",
+        "publication",
+        "merge"
+      ],
+      "decided": {
+        "id": "535ad3f6c9ebbf2d6d979a56",
+        "time": "2026-11-25T13:06:42.255Z",
+        "stage": "merge",
+        "step": "verdict",
+        "kind": "completed",
+        "attempt": 1
+      },
+      "first": "2026-11-25T12:53:07.552Z",
+      "last": "2026-11-25T13:06:42.255Z",
+      "leadTimeMs": 814703,
+      "milestones": [
+        {
+          "name": "issue-received",
+          "state": "reached",
+          "at": "2026-11-25T12:53:07.552Z"
+        },
+        {
+          "name": "admitted",
+          "state": "reached",
+          "at": "2026-11-25T12:53:12.077Z"
+        },
+        {
+          "name": "generating",
+          "state": "reached",
+          "at": "2026-11-25T12:54:00.804Z",
+          "attempt": 1
+        },
+        {
+          "name": "verified",
+          "state": "reached",
+          "at": "2026-11-25T13:03:10.323Z",
+          "attempt": 1
+        },
+        {
+          "name": "reviewed",
+          "state": "reached",
+          "at": "2026-11-25T13:05:56.214Z",
+          "attempt": 1
+        },
+        {
+          "name": "pr-published",
+          "state": "reached",
+          "at": "2026-11-25T13:06:10.255Z",
+          "attempt": 1
+        },
+        {
+          "name": "merged",
+          "state": "reached",
+          "at": "2026-11-25T13:06:42.255Z",
+          "attempt": 1
+        },
+        {
+          "name": "built",
+          "state": "not-configured"
+        },
+        {
+          "name": "released",
+          "state": "not-configured"
+        },
+        {
+          "name": "deployed",
+          "state": "not-configured"
+        },
+        {
+          "name": "production-verified",
+          "state": "not-configured"
+        }
+      ],
+      "progress": {
+        "reached": 7,
+        "total": 7
+      },
+      "funnel": {
+        "dispatched": "2026-11-25T12:53:07.552Z",
+        "reached": "delivered",
+        "resolved": true,
+        "costMs": 814703
+      }
+    }
+  ],
+  "stations": [
+    {
+      "station": "intake",
+      "work": "automated",
+      "measured": false,
+      "completed": 16,
+      "refused": 0,
+      "stopped": 0,
+      "wip": 0,
+      "waits": 0,
+      "waiting": 0,
+      "staleWaiting": 0,
+      "queueP50Ms": null,
+      "queueP90Ms": null,
+      "queueTotalMs": 0,
+      "runs": 0,
+      "processingP50Ms": null,
+      "processingP90Ms": null,
+      "processingTotalMs": 0
+    },
+    {
+      "station": "admission",
+      "work": "automated",
+      "measured": false,
+      "completed": 16,
+      "refused": 0,
+      "stopped": 0,
+      "wip": 0,
+      "waits": 0,
+      "waiting": 0,
+      "staleWaiting": 0,
+      "queueP50Ms": null,
+      "queueP90Ms": null,
+      "queueTotalMs": 0,
+      "runs": 0,
+      "processingP50Ms": null,
+      "processingP90Ms": null,
+      "processingTotalMs": 0
+    },
+    {
+      "station": "generation",
+      "work": "generative",
+      "measured": true,
+      "completed": 5,
+      "refused": 0,
+      "stopped": 10,
+      "wip": 1,
+      "waits": 16,
+      "waiting": 0,
+      "staleWaiting": 0,
+      "queueP50Ms": 3512,
+      "queueP90Ms": 5515,
+      "queueTotalMs": 61042,
+      "runs": 15,
+      "processingP50Ms": 472334,
+      "processingP90Ms": 861833,
+      "processingTotalMs": 8032950
+    },
+    {
+      "station": "verification",
+      "work": "automated",
+      "measured": true,
+      "completed": 5,
+      "refused": 0,
+      "stopped": 0,
+      "wip": 0,
+      "waits": 5,
+      "waiting": 0,
+      "staleWaiting": 0,
+      "queueP50Ms": 3372,
+      "queueP90Ms": 4576,
+      "queueTotalMs": 17558,
+      "runs": 5,
+      "processingP50Ms": 107664,
+      "processingP90Ms": 124052,
+      "processingTotalMs": 556592
+    },
+    {
+      "station": "review",
+      "work": "generative",
+      "measured": true,
+      "completed": 5,
+      "refused": 0,
+      "stopped": 0,
+      "wip": 0,
+      "waits": 5,
+      "waiting": 0,
+      "staleWaiting": 0,
+      "queueP50Ms": 5435,
+      "queueP90Ms": 6794,
+      "queueTotalMs": 25242,
+      "runs": 5,
+      "processingP50Ms": 163023,
+      "processingP90Ms": 256524,
+      "processingTotalMs": 952346
+    },
+    {
+      "station": "publication",
+      "work": "automated",
+      "measured": true,
+      "completed": 5,
+      "refused": 0,
+      "stopped": 0,
+      "wip": 0,
+      "waits": 5,
+      "waiting": 0,
+      "staleWaiting": 0,
+      "queueP50Ms": 1621,
+      "queueP90Ms": 2497,
+      "queueTotalMs": 8679,
+      "runs": 5,
+      "processingP50Ms": 11948,
+      "processingP90Ms": 12949,
+      "processingTotalMs": 59476
+    },
+    {
+      "station": "external-review",
+      "work": "automated",
+      "measured": false,
+      "completed": 0,
+      "refused": 0,
+      "stopped": 0,
+      "wip": 0,
+      "waits": 0,
+      "waiting": 0,
+      "staleWaiting": 0,
+      "queueP50Ms": null,
+      "queueP90Ms": null,
+      "queueTotalMs": 0,
+      "runs": 0,
+      "processingP50Ms": null,
+      "processingP90Ms": null,
+      "processingTotalMs": 0
+    },
+    {
+      "station": "repair",
+      "work": "automated",
+      "measured": false,
+      "completed": 0,
+      "refused": 0,
+      "stopped": 0,
+      "wip": 0,
+      "waits": 0,
+      "waiting": 0,
+      "staleWaiting": 0,
+      "queueP50Ms": null,
+      "queueP90Ms": null,
+      "queueTotalMs": 0,
+      "runs": 0,
+      "processingP50Ms": null,
+      "processingP90Ms": null,
+      "processingTotalMs": 0
+    },
+    {
+      "station": "merge",
+      "work": "automated",
+      "measured": true,
+      "completed": 5,
+      "refused": 0,
+      "stopped": 0,
+      "wip": 0,
+      "waits": 5,
+      "waiting": 0,
+      "staleWaiting": 0,
+      "queueP50Ms": 24599,
+      "queueP90Ms": 32143,
+      "queueTotalMs": 130539,
+      "runs": 5,
+      "processingP50Ms": 5400,
+      "processingP90Ms": 7056,
+      "processingTotalMs": 28656
+    }
+  ],
+  "bottleneck": {
+    "station": "generation",
+    "metric": "load-share",
+    "share": 0.8198041543267147,
+    "loadMs": 8093992,
+    "wip": 1
+  },
+  "lots": {
+    "bucket": "hour",
+    "buckets": [
+      {
+        "start": "2026-11-25T12:00:00Z",
+        "count": 0
+      },
+      {
+        "start": "2026-11-25T13:00:00Z",
+        "count": 1
+      },
+      {
+        "start": "2026-11-25T14:00:00Z",
+        "count": 0
+      },
+      {
+        "start": "2026-11-25T15:00:00Z",
+        "count": 4
+      },
+      {
+        "start": "2026-11-25T16:00:00Z",
+        "count": 0
+      }
+    ],
+    "deliveries": [
+      {
+        "id": "42a5393b65e0cd251096828b",
+        "lane": "os-santiago/ai-sdlc-sample#194",
+        "issue": 194,
+        "time": "2026-11-25T15:42:10Z",
+        "leadTimeMs": 880090,
+        "attempt": 1
+      },
+      {
+        "id": "c0aede58eb09c4b41845d4b7",
+        "lane": "os-santiago/ai-sdlc-sample#193",
+        "issue": 193,
+        "time": "2026-11-25T15:29:16.39Z",
+        "leadTimeMs": 676379,
+        "attempt": 1
+      },
+      {
+        "id": "5ad02f2175e10ed8106a9aba",
+        "lane": "os-santiago/ai-sdlc-sample#192",
+        "issue": 192,
+        "time": "2026-11-25T15:21:14.987Z",
+        "leadTimeMs": 707518,
+        "attempt": 1
+      },
+      {
+        "id": "6df20c77e24014013829c8b1",
+        "lane": "os-santiago/ai-sdlc-sample#191",
+        "issue": 191,
+        "time": "2026-11-25T15:11:22.69Z",
+        "leadTimeMs": 938903,
+        "attempt": 1
+      },
+      {
+        "id": "535ad3f6c9ebbf2d6d979a56",
+        "lane": "os-santiago/ai-sdlc-sample#185",
+        "issue": 185,
+        "time": "2026-11-25T13:06:42.255Z",
+        "leadTimeMs": 814703,
+        "attempt": 1
+      }
+    ],
+    "count": 5,
+    "leadP50Ms": 814703,
+    "leadP90Ms": 938903
+  },
+  "incidents": {
+    "total": 9,
+    "open": 3,
+    "items": [
+      {
+        "id": "4c7cb9de0c7b5fdc0bd2f128",
+        "time": "2026-11-25T13:59:16.107Z",
+        "lane": "os-santiago/ai-sdlc-sample#188",
+        "issue": 188,
+        "attempt": 2,
+        "station": "generation",
+        "kind": "stopped-safely",
+        "diagnostic": "uncertain",
+        "resolved": false
+      },
+      {
+        "id": "08408a434b397ac42148b67f",
+        "time": "2026-11-25T13:25:30Z",
+        "lane": "os-santiago/ai-sdlc-sample#186",
+        "issue": 186,
+        "attempt": 2,
+        "station": "generation",
+        "kind": "stopped-safely",
+        "diagnostic": "uncertain",
+        "resolved": false
+      },
+      {
+        "id": "89cc3bfbc3ae47862cab20d2",
+        "time": "2026-11-25T13:24:45.79Z",
+        "lane": "os-santiago/ai-sdlc-sample#186",
+        "issue": 186,
+        "attempt": 2,
+        "station": "generation",
+        "kind": "degraded",
+        "diagnostic": "model-status-502",
+        "resolved": false
+      },
+      {
+        "id": "65a1d53bbfdacb156c940208",
+        "time": "2026-11-25T14:40:43Z",
+        "lane": "os-santiago/ai-sdlc-sample#190",
+        "issue": 190,
+        "attempt": 1,
+        "station": "generation",
+        "kind": "stopped-safely",
+        "diagnostic": "uncertain",
+        "resolved": true,
+        "resolvedAt": "2026-11-25T14:41:28.167Z"
+      },
+      {
+        "id": "170b882e5e6fa71af1b54d46",
+        "time": "2026-11-25T14:18:46Z",
+        "lane": "os-santiago/ai-sdlc-sample#189",
+        "issue": 189,
+        "attempt": 1,
+        "station": "generation",
+        "kind": "stopped-safely",
+        "diagnostic": "uncertain",
+        "resolved": true,
+        "resolvedAt": "2026-11-25T14:18:51.433Z"
+      },
+      {
+        "id": "6397081ae098bd5c602a03b0",
+        "time": "2026-11-25T14:18:24.886Z",
+        "lane": "os-santiago/ai-sdlc-sample#189",
+        "issue": 189,
+        "attempt": 1,
+        "station": "generation",
+        "kind": "degraded",
+        "diagnostic": "model-status-502",
+        "resolved": true,
+        "resolvedAt": "2026-11-25T14:18:51.433Z"
+      },
+      {
+        "id": "270a0d12fdbb733778f31e23",
+        "time": "2026-11-25T13:31:56Z",
+        "lane": "os-santiago/ai-sdlc-sample#187",
+        "issue": 187,
+        "attempt": 1,
+        "station": "generation",
+        "kind": "stopped-safely",
+        "diagnostic": "uncertain",
+        "resolved": true,
+        "resolvedAt": "2026-11-25T13:32:10.124Z"
+      },
+      {
+        "id": "f07cbd30a20727d952cc27b9",
+        "time": "2026-11-25T13:14:26.479Z",
+        "lane": "os-santiago/ai-sdlc-sample#186",
+        "issue": 186,
+        "attempt": 1,
+        "station": "generation",
+        "kind": "degraded",
+        "diagnostic": "model-status-502",
+        "resolved": true,
+        "resolvedAt": "2026-11-25T13:14:40.338Z"
+      },
+      {
+        "id": "2e3d1534abc9913342822128",
+        "time": "2026-11-25T13:13:53Z",
+        "lane": "os-santiago/ai-sdlc-sample#186",
+        "issue": 186,
+        "attempt": 1,
+        "station": "generation",
+        "kind": "stopped-safely",
+        "diagnostic": "uncertain",
+        "resolved": true,
+        "resolvedAt": "2026-11-25T13:14:40.338Z"
+      }
+    ]
+  },
+  "dora": {
+    "windowDays": 0,
+    "deployments": 0,
+    "deploymentFrequency": null,
+    "productionChanges": 0,
+    "changeFailures": 0,
+    "pendingChanges": 0,
+    "changeFailureRate": null,
+    "restored": 0,
+    "openFailures": 0,
+    "mttrP50Seconds": null,
+    "mttrP90Seconds": null,
+    "leadChanges": 0,
+    "leadUnmeasured": 0,
+    "leadTimeForChangesP50Seconds": null,
+    "leadTimeForChangesP90Seconds": null
+  },
+  "outerLoop": false,
+  "funnel": {
+    "total": {
+      "dispatched": 11,
+      "delivered": 5,
+      "alreadySatisfied": 0,
+      "stopped": 5,
+      "inProgress": 1,
+      "held": 0,
+      "decided": 10,
+      "rate": 0.45454545454545453,
+      "decidedRate": 0.5,
+      "earlyStops": 0,
+      "lateStops": 5,
+      "earlyShare": 0,
+      "earlyCostMs": 0,
+      "lateCostMs": 3512022,
+      "stages": [
+        {
+          "stage": "admitted",
+          "reached": 11
+        },
+        {
+          "stage": "probed",
+          "reached": 0
+        },
+        {
+          "stage": "generated",
+          "reached": 5
+        },
+        {
+          "stage": "verified",
+          "reached": 5
+        },
+        {
+          "stage": "reviewed",
+          "reached": 5
+        },
+        {
+          "stage": "merged",
+          "reached": 5
+        },
+        {
+          "stage": "delivered",
+          "reached": 5
+        }
+      ],
+      "stops": [
+        {
+          "class": "already-satisfied",
+          "phase": "either",
+          "resolved": true,
+          "held": 0,
+          "count": 0,
+          "early": 0,
+          "late": 0,
+          "costTotalMs": 0,
+          "costP50Ms": null,
+          "costP90Ms": null,
+          "causes": []
+        },
+        {
+          "class": "admission-refused",
+          "phase": "early",
+          "resolved": false,
+          "held": 0,
+          "count": 0,
+          "early": 0,
+          "late": 0,
+          "costTotalMs": 0,
+          "costP50Ms": null,
+          "costP90Ms": null,
+          "causes": []
+        },
+        {
+          "class": "probe-refused",
+          "phase": "early",
+          "resolved": false,
+          "held": 0,
+          "count": 0,
+          "early": 0,
+          "late": 0,
+          "costTotalMs": 0,
+          "costP50Ms": null,
+          "costP90Ms": null,
+          "causes": []
+        },
+        {
+          "class": "not-started",
+          "phase": "early",
+          "resolved": false,
+          "held": 0,
+          "count": 0,
+          "early": 0,
+          "late": 0,
+          "costTotalMs": 0,
+          "costP50Ms": null,
+          "costP90Ms": null,
+          "causes": []
+        },
+        {
+          "class": "generation-no-change",
+          "phase": "late",
+          "resolved": false,
+          "held": 0,
+          "count": 0,
+          "early": 0,
+          "late": 0,
+          "costTotalMs": 0,
+          "costP50Ms": null,
+          "costP90Ms": null,
+          "causes": []
+        },
+        {
+          "class": "baseline-passes-unconfirmed",
+          "phase": "late",
+          "resolved": false,
+          "held": 0,
+          "count": 0,
+          "early": 0,
+          "late": 0,
+          "costTotalMs": 0,
+          "costP50Ms": null,
+          "costP90Ms": null,
+          "causes": []
+        },
+        {
+          "class": "generation-stopped",
+          "phase": "late",
+          "resolved": false,
+          "held": 0,
+          "count": 5,
+          "early": 0,
+          "late": 5,
+          "costTotalMs": 3512022,
+          "costP50Ms": 889256,
+          "costP90Ms": 916236,
+          "causes": [
+            {
+              "cause": "worker-exit-22",
+              "count": 3
+            },
+            {
+              "cause": "uncertain",
+              "count": 2
+            }
+          ]
+        },
+        {
+          "class": "verification-refused",
+          "phase": "late",
+          "resolved": false,
+          "held": 0,
+          "count": 0,
+          "early": 0,
+          "late": 0,
+          "costTotalMs": 0,
+          "costP50Ms": null,
+          "costP90Ms": null,
+          "causes": []
+        },
+        {
+          "class": "repair-stopped",
+          "phase": "late",
+          "resolved": false,
+          "held": 0,
+          "count": 0,
+          "early": 0,
+          "late": 0,
+          "costTotalMs": 0,
+          "costP50Ms": null,
+          "costP90Ms": null,
+          "causes": []
+        },
+        {
+          "class": "review-rejected",
+          "phase": "late",
+          "resolved": false,
+          "held": 0,
+          "count": 0,
+          "early": 0,
+          "late": 0,
+          "costTotalMs": 0,
+          "costP50Ms": null,
+          "costP90Ms": null,
+          "causes": []
+        },
+        {
+          "class": "review-provider-stopped",
+          "phase": "late",
+          "resolved": false,
+          "held": 0,
+          "count": 0,
+          "early": 0,
+          "late": 0,
+          "costTotalMs": 0,
+          "costP50Ms": null,
+          "costP90Ms": null,
+          "causes": []
+        },
+        {
+          "class": "criterion-conflict",
+          "phase": "late",
+          "resolved": false,
+          "held": 0,
+          "count": 0,
+          "early": 0,
+          "late": 0,
+          "costTotalMs": 0,
+          "costP50Ms": null,
+          "costP90Ms": null,
+          "causes": []
+        },
+        {
+          "class": "publication-refused",
+          "phase": "late",
+          "resolved": false,
+          "held": 0,
+          "count": 0,
+          "early": 0,
+          "late": 0,
+          "costTotalMs": 0,
+          "costP50Ms": null,
+          "costP90Ms": null,
+          "causes": []
+        },
+        {
+          "class": "merge-refused",
+          "phase": "late",
+          "resolved": false,
+          "held": 0,
+          "count": 0,
+          "early": 0,
+          "late": 0,
+          "costTotalMs": 0,
+          "costP50Ms": null,
+          "costP90Ms": null,
+          "causes": []
+        },
+        {
+          "class": "quarantined",
+          "phase": "either",
+          "resolved": false,
+          "held": 0,
+          "count": 0,
+          "early": 0,
+          "late": 0,
+          "costTotalMs": 0,
+          "costP50Ms": null,
+          "costP90Ms": null,
+          "causes": []
+        },
+        {
+          "class": "repository-not-ready",
+          "phase": "early",
+          "resolved": false,
+          "held": 0,
+          "count": 0,
+          "early": 0,
+          "late": 0,
+          "costTotalMs": 0,
+          "costP50Ms": null,
+          "costP90Ms": null,
+          "causes": []
+        },
+        {
+          "class": "other",
+          "phase": "either",
+          "resolved": false,
+          "held": 0,
+          "count": 0,
+          "early": 0,
+          "late": 0,
+          "costTotalMs": 0,
+          "costP50Ms": null,
+          "costP90Ms": null,
+          "causes": []
+        }
+      ]
+    },
+    "repositories": [
+      {
+        "repository": "os-santiago/ai-sdlc-sample",
+        "dispatched": 11,
+        "delivered": 5,
+        "alreadySatisfied": 0,
+        "stopped": 5,
+        "inProgress": 1,
+        "held": 0,
+        "decided": 10,
+        "rate": 0.45454545454545453,
+        "decidedRate": 0.5,
+        "earlyStops": 0,
+        "lateStops": 5,
+        "earlyShare": 0,
+        "earlyCostMs": 0,
+        "lateCostMs": 3512022,
+        "stages": [
+          {
+            "stage": "admitted",
+            "reached": 11
+          },
+          {
+            "stage": "probed",
+            "reached": 0
+          },
+          {
+            "stage": "generated",
+            "reached": 5
+          },
+          {
+            "stage": "verified",
+            "reached": 5
+          },
+          {
+            "stage": "reviewed",
+            "reached": 5
+          },
+          {
+            "stage": "merged",
+            "reached": 5
+          },
+          {
+            "stage": "delivered",
+            "reached": 5
+          }
+        ],
+        "stops": [
+          {
+            "class": "already-satisfied",
+            "phase": "either",
+            "resolved": true,
+            "held": 0,
+            "count": 0,
+            "early": 0,
+            "late": 0,
+            "costTotalMs": 0,
+            "costP50Ms": null,
+            "costP90Ms": null,
+            "causes": []
+          },
+          {
+            "class": "admission-refused",
+            "phase": "early",
+            "resolved": false,
+            "held": 0,
+            "count": 0,
+            "early": 0,
+            "late": 0,
+            "costTotalMs": 0,
+            "costP50Ms": null,
+            "costP90Ms": null,
+            "causes": []
+          },
+          {
+            "class": "probe-refused",
+            "phase": "early",
+            "resolved": false,
+            "held": 0,
+            "count": 0,
+            "early": 0,
+            "late": 0,
+            "costTotalMs": 0,
+            "costP50Ms": null,
+            "costP90Ms": null,
+            "causes": []
+          },
+          {
+            "class": "not-started",
+            "phase": "early",
+            "resolved": false,
+            "held": 0,
+            "count": 0,
+            "early": 0,
+            "late": 0,
+            "costTotalMs": 0,
+            "costP50Ms": null,
+            "costP90Ms": null,
+            "causes": []
+          },
+          {
+            "class": "generation-no-change",
+            "phase": "late",
+            "resolved": false,
+            "held": 0,
+            "count": 0,
+            "early": 0,
+            "late": 0,
+            "costTotalMs": 0,
+            "costP50Ms": null,
+            "costP90Ms": null,
+            "causes": []
+          },
+          {
+            "class": "baseline-passes-unconfirmed",
+            "phase": "late",
+            "resolved": false,
+            "held": 0,
+            "count": 0,
+            "early": 0,
+            "late": 0,
+            "costTotalMs": 0,
+            "costP50Ms": null,
+            "costP90Ms": null,
+            "causes": []
+          },
+          {
+            "class": "generation-stopped",
+            "phase": "late",
+            "resolved": false,
+            "held": 0,
+            "count": 5,
+            "early": 0,
+            "late": 5,
+            "costTotalMs": 3512022,
+            "costP50Ms": 889256,
+            "costP90Ms": 916236,
+            "causes": [
+              {
+                "cause": "worker-exit-22",
+                "count": 3
+              },
+              {
+                "cause": "uncertain",
+                "count": 2
+              }
+            ]
+          },
+          {
+            "class": "verification-refused",
+            "phase": "late",
+            "resolved": false,
+            "held": 0,
+            "count": 0,
+            "early": 0,
+            "late": 0,
+            "costTotalMs": 0,
+            "costP50Ms": null,
+            "costP90Ms": null,
+            "causes": []
+          },
+          {
+            "class": "repair-stopped",
+            "phase": "late",
+            "resolved": false,
+            "held": 0,
+            "count": 0,
+            "early": 0,
+            "late": 0,
+            "costTotalMs": 0,
+            "costP50Ms": null,
+            "costP90Ms": null,
+            "causes": []
+          },
+          {
+            "class": "review-rejected",
+            "phase": "late",
+            "resolved": false,
+            "held": 0,
+            "count": 0,
+            "early": 0,
+            "late": 0,
+            "costTotalMs": 0,
+            "costP50Ms": null,
+            "costP90Ms": null,
+            "causes": []
+          },
+          {
+            "class": "review-provider-stopped",
+            "phase": "late",
+            "resolved": false,
+            "held": 0,
+            "count": 0,
+            "early": 0,
+            "late": 0,
+            "costTotalMs": 0,
+            "costP50Ms": null,
+            "costP90Ms": null,
+            "causes": []
+          },
+          {
+            "class": "criterion-conflict",
+            "phase": "late",
+            "resolved": false,
+            "held": 0,
+            "count": 0,
+            "early": 0,
+            "late": 0,
+            "costTotalMs": 0,
+            "costP50Ms": null,
+            "costP90Ms": null,
+            "causes": []
+          },
+          {
+            "class": "publication-refused",
+            "phase": "late",
+            "resolved": false,
+            "held": 0,
+            "count": 0,
+            "early": 0,
+            "late": 0,
+            "costTotalMs": 0,
+            "costP50Ms": null,
+            "costP90Ms": null,
+            "causes": []
+          },
+          {
+            "class": "merge-refused",
+            "phase": "late",
+            "resolved": false,
+            "held": 0,
+            "count": 0,
+            "early": 0,
+            "late": 0,
+            "costTotalMs": 0,
+            "costP50Ms": null,
+            "costP90Ms": null,
+            "causes": []
+          },
+          {
+            "class": "quarantined",
+            "phase": "either",
+            "resolved": false,
+            "held": 0,
+            "count": 0,
+            "early": 0,
+            "late": 0,
+            "costTotalMs": 0,
+            "costP50Ms": null,
+            "costP90Ms": null,
+            "causes": []
+          },
+          {
+            "class": "repository-not-ready",
+            "phase": "early",
+            "resolved": false,
+            "held": 0,
+            "count": 0,
+            "early": 0,
+            "late": 0,
+            "costTotalMs": 0,
+            "costP50Ms": null,
+            "costP90Ms": null,
+            "causes": []
+          },
+          {
+            "class": "other",
+            "phase": "either",
+            "resolved": false,
+            "held": 0,
+            "count": 0,
+            "early": 0,
+            "late": 0,
+            "costTotalMs": 0,
+            "costP50Ms": null,
+            "costP90Ms": null,
+            "causes": []
+          }
+        ]
+      }
+    ]
+  },
+  "engine": {
+    "selfReported": true,
+    "attempts": 0,
+    "withoutTelemetry": 0,
+    "byStatus": {},
+    "byLauncherEnd": {},
+    "agreement": {},
+    "modelCalls": null,
+    "toolCalls": null,
+    "mcpCalls": null,
+    "usageInput": null,
+    "usageOutput": null,
+    "modelWaitMs": null,
+    "totalMs": null,
+    "efficiency": {
+      "version": "ai-sdlc.flow-factory.engine-efficiency/v1",
+      "selfReported": true,
+      "metrics": {
+        "flows": 11,
+        "delivered": 5,
+        "attempts": 0,
+        "withoutTelemetry": 0,
+        "toolCallEfficiency": {
+          "unit": "tool call",
+          "numerator": 0,
+          "denominator": 0,
+          "value": null,
+          "unavailable": 0
+        },
+        "budgetExhaustionRate": {
+          "unit": "attempt",
+          "numerator": 0,
+          "denominator": 0,
+          "value": null,
+          "unavailable": 0,
+          "byKind": {
+            "steps": {
+              "unit": "attempt",
+              "numerator": 0,
+              "denominator": 0,
+              "value": null,
+              "unavailable": 0
+            },
+            "seconds": {
+              "unit": "attempt",
+              "numerator": 0,
+              "denominator": 0,
+              "value": null,
+              "unavailable": 0
+            }
+          }
+        },
+        "noChangeRate": {
+          "unit": "attempt",
+          "numerator": 0,
+          "denominator": 0,
+          "value": null,
+          "unavailable": 0
+        },
+        "usagePerDeliveredChange": {
+          "unit": "input+output units per delivered flow",
+          "numerator": 0,
+          "denominator": 5,
+          "value": null,
+          "unavailable": 11
+        },
+        "modelWaitShare": {
+          "unit": "attempt",
+          "median": null,
+          "samples": 0,
+          "unavailable": 0
+        }
+      },
+      "byRevision": [
+        {
+          "revision": "none",
+          "metrics": {
+            "flows": 11,
+            "delivered": 5,
+            "attempts": 0,
+            "withoutTelemetry": 0,
+            "toolCallEfficiency": {
+              "unit": "tool call",
+              "numerator": 0,
+              "denominator": 0,
+              "value": null,
+              "unavailable": 0
+            },
+            "budgetExhaustionRate": {
+              "unit": "attempt",
+              "numerator": 0,
+              "denominator": 0,
+              "value": null,
+              "unavailable": 0,
+              "byKind": {
+                "steps": {
+                  "unit": "attempt",
+                  "numerator": 0,
+                  "denominator": 0,
+                  "value": null,
+                  "unavailable": 0
+                },
+                "seconds": {
+                  "unit": "attempt",
+                  "numerator": 0,
+                  "denominator": 0,
+                  "value": null,
+                  "unavailable": 0
+                }
+              }
+            },
+            "noChangeRate": {
+              "unit": "attempt",
+              "numerator": 0,
+              "denominator": 0,
+              "value": null,
+              "unavailable": 0
+            },
+            "usagePerDeliveredChange": {
+              "unit": "input+output units per delivered flow",
+              "numerator": 0,
+              "denominator": 5,
+              "value": null,
+              "unavailable": 11
+            },
+            "modelWaitShare": {
+              "unit": "attempt",
+              "median": null,
+              "samples": 0,
+              "unavailable": 0
+            }
+          }
+        }
+      ]
+    }
+  }
+}

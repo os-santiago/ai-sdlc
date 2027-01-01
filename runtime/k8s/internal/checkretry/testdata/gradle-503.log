@@ -1,0 +1,3 @@
+2026-12-16T18:02:11.0000000Z > Could not resolve all files for configuration ':compileClasspath'.
+2026-12-16T18:02:41.0000000Z    > Could not GET 'https://repo.maven.apache.org/maven2/io/quarkus/quarkus-bom/3.30.1/quarkus-bom-3.30.1.pom'. Received status code 503 from server: Service Unavailable
+2026-12-16T18:02:41.1000000Z ##[error]Process completed with exit code 1.

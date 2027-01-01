@@ -69,7 +69,13 @@ API configuration contains explicit HTTPS endpoint, CA bytes and either a
 bearer token or client certificate/key. It cannot load kubeconfig auth plugins,
 ambient proxies, insecure TLS overrides or caller transport callbacks. API
 observations have a five-second limit and a 1-MiB response cap. There is no
-SPDY/protocol fallback, redirect following or automatic retry. Raw API errors,
+SPDY/protocol fallback or redirect following. The only automatic retries are
+bounded repeats of idempotent reads: pod observations after a transport
+failure or a 429/5xx answer, and a `/model-mailbox read` exchange interrupted
+by an exec error, a 429/5xx upgrade answer with a `Status` body, a failed API
+server relay to the kubelet, or its deadline (see
+[mailbox read stops](../operations/executor-failure-diagnostics.md#mailbox-read-stops)).
+`respond` and every other helper are never repeated. Raw API errors,
 credentials and provider bodies are not returned in diagnostics.
 
 ## Permissions and actual validation
@@ -111,12 +117,29 @@ expected file count and bundle digest. `Start` invokes `/executor-control start`
 with the assignment digest, source tree and Pod UID; the helper exclusively
 creates the start marker, while the launcher independently validates its input.
 A successful marker acknowledgement is not proof of successful SCC execution.
+`StopWorker` invokes `/executor-control stop` with the Pod UID and assignment
+digest after observing the original instances, once, only after a model call
+failed at the provider or its deadline; it ends SCC's run and grants nothing
+([model-failure exit 27](../operations/executor-failure-diagnostics.md#model-failure-exit-27)).
 
 `ExportCandidate` requires the original worker instance to have terminated both
 before and after `/workspace-transfer export`. The exit code must remain the
 same. It returns bounded, decoded candidate bytes through a copying accessor.
 Nonzero worker exits are retained for diagnostics, never accepted as successful
-software. A valid bundle and zero exit still require independent validation,
+software. Four nonzero codes are exported and captured for verification: the
+launcher's step-budget exit 25, time-budget exit 26 and unbuilt-final-edit
+exit 28, and SCC's livelock exit 23, only after the
+controller has retained the worker-exit observation for the same Pod and code
+and only when the workspace holds a change, through the same capture bounds as
+exit zero. They are not success either: the same independent verification and
+review decide. See
+[step-budget exit 25](../operations/executor-failure-diagnostics.md#step-budget-exit-25),
+[time-budget exit 26](../operations/executor-failure-diagnostics.md#time-budget-exit-26),
+[livelock exit 23](../operations/executor-failure-diagnostics.md#livelock-exit-23)
+and [unbuilt-final-edit exit 28](../operations/executor-failure-diagnostics.md#unbuilt-final-edit-exit-28).
+The launcher's model-failure exit 27 is exported the same way only after the
+controller's own `StopWorker`, with the failed call's durable ledger state
+([model-failure exit 27](../operations/executor-failure-diagnostics.md#model-failure-exit-27)). A valid bundle and zero exit still require independent validation,
 review and release policy. A new session cannot bind an already terminated
 worker; durable recovery/reconciliation is not implemented by this library.
 

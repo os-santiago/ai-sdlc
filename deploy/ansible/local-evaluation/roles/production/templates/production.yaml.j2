@@ -1,0 +1,11 @@
+{# The production namespace's default-deny policy. #}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny
+  namespace: {{ ai_sdlc_production_namespace }}
+  labels:
+    app.kubernetes.io/part-of: ai-sdlc
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]

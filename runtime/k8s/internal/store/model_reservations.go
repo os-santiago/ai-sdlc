@@ -87,7 +87,7 @@ func (db *DB) CreateModelBudget(ctx context.Context, b ModelBudget) error {
 func (db *DB) CreateModelAllocation(ctx context.Context, a ModelAllocation) error {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	if !modelUUID.MatchString(a.ID) || !modelUUID.MatchString(a.WorkItem) || !modelUUID.MatchString(a.PodUID) || a.Attempt < 1 || a.Attempt > 16 || a.ResponseLimit < 1 || a.ResponseLimit > modelmailbox.MaxResponseBytes || !validModelLimits(a.Limits, 32, 4194304, 8388608) || int64(a.ResponseLimit) > a.Limits.OutputBytes {
+	if !modelUUID.MatchString(a.ID) || !modelUUID.MatchString(a.WorkItem) || !modelUUID.MatchString(a.PodUID) || a.Attempt < 1 || a.Attempt > 16 || a.ResponseLimit < 1 || a.ResponseLimit > modelmailbox.MaxResponseBytes || !validModelLimits(a.Limits, modelmailbox.MaxRequests, modelmailbox.MaxAllocationInputBytes, modelmailbox.MaxAllocationOutputBytes) || int64(a.ResponseLimit) > a.Limits.OutputBytes {
 		return errModelPolicy
 	}
 	return db.WithTx(ctx, func(tx *sql.Tx) error {
@@ -98,7 +98,7 @@ func (db *DB) CreateModelAllocation(ctx context.Context, a ModelAllocation) erro
 			return err
 		}
 		var reservedChild bool
-		if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM execution_repairs WHERE child_allocation_id=$1)`, a.ID).Scan(&reservedChild); err != nil || reservedChild {
+		if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM execution_repairs WHERE child_allocation_id=$1) OR EXISTS(SELECT 1 FROM external_repair_executions WHERE child_allocation_id=$1)`, a.ID).Scan(&reservedChild); err != nil || reservedChild {
 			return errModelPolicy
 		}
 		var now time.Time
@@ -126,7 +126,7 @@ func (db *DB) CreateModelAllocation(ctx context.Context, a ModelAllocation) erro
 type lockedModel struct {
 	workItem, model, state, podUID      string
 	allocationID                        string
-	derived                             bool
+	derived, external                   bool
 	budget, allocation                  ModelLimits
 	budgetUsed, allocationUsed          ModelLimits
 	responseLimit                       int
@@ -168,7 +168,7 @@ func refreshModelTime(ctx context.Context, tx *sql.Tx, l *lockedModel) error {
 	// immediately, even if the periodic recovery sweep has not run. The parent
 	// lock serializes all call transitions; this observation needs no call lock.
 	var expired bool
-	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM model_calls c JOIN model_allocations a ON a.id=c.allocation_id WHERE a.work_item_uuid=$1 AND (c.state IN ('reserved','started') OR (c.state='completed' AND c.response_handed_off_at IS NULL)) AND c.expires_at<=$2 AND (($3 AND a.id=$4::uuid) OR (NOT $3 AND NOT EXISTS(SELECT 1 FROM repair_model_budgets rb WHERE rb.allocation_id=a.id))))`, l.workItem, l.now, l.derived, l.allocationID).Scan(&expired); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM model_calls c JOIN model_allocations a ON a.id=c.allocation_id WHERE a.work_item_uuid=$1 AND (c.state IN ('reserved','started') OR (c.state='completed' AND c.response_handed_off_at IS NULL)) AND c.expires_at<=$2 AND (($3 AND a.id=$4::uuid) OR (NOT $3 AND NOT EXISTS(SELECT 1 FROM repair_model_budgets rb WHERE rb.allocation_id=a.id) AND NOT EXISTS(SELECT 1 FROM external_repair_model_budgets xb WHERE xb.allocation_id=a.id))))`, l.workItem, l.now, l.derived, l.allocationID).Scan(&expired); err != nil {
 		return err
 	}
 	if expired && l.state == "active" {
@@ -183,7 +183,8 @@ func (l lockedModel) active() bool {
 	return l.state == "active" && l.now.Before(l.budgetExpiry) && l.now.Before(l.allocationExpiry)
 }
 func stopModel(ctx context.Context, tx *sql.Tx, l lockedModel, reason string) error {
-	_, err := tx.ExecContext(ctx, `UPDATE `+l.budgetTable()+` SET state='stopped',stop_reason=$2 WHERE work_item_uuid=$1 AND state='active'`, l.workItem, reason)
+	column, key := l.budgetKey()
+	_, err := tx.ExecContext(ctx, `UPDATE `+l.budgetTable()+` SET state='stopped',stop_reason=$2 WHERE `+column+`=$1 AND state='active'`, key, reason)
 	return err
 }
 func readModelCall(ctx context.Context, tx *sql.Tx, r ModelCallRef) (ModelCall, error) {
@@ -196,11 +197,11 @@ func readModelCall(ctx context.Context, tx *sql.Tx, r ModelCallRef) (ModelCall, 
 // both before reservation and before claiming a previously reserved call.
 func pendingModelHandoff(ctx context.Context, tx *sql.Tx, l lockedModel) (bool, error) {
 	var pending bool
-	err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM model_calls c JOIN model_allocations a ON a.id=c.allocation_id WHERE a.work_item_uuid=$1 AND c.state='completed' AND c.response_handed_off_at IS NULL AND (($2 AND a.id=$3::uuid) OR (NOT $2 AND NOT EXISTS(SELECT 1 FROM repair_model_budgets rb WHERE rb.allocation_id=a.id))))`, l.workItem, l.derived, l.allocationID).Scan(&pending)
+	err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM model_calls c JOIN model_allocations a ON a.id=c.allocation_id WHERE a.work_item_uuid=$1 AND c.state='completed' AND c.response_handed_off_at IS NULL AND (($2 AND a.id=$3::uuid) OR (NOT $2 AND NOT EXISTS(SELECT 1 FROM repair_model_budgets rb WHERE rb.allocation_id=a.id) AND NOT EXISTS(SELECT 1 FROM external_repair_model_budgets xb WHERE xb.allocation_id=a.id))))`, l.workItem, l.derived, l.allocationID).Scan(&pending)
 	return pending, err
 }
 func validModelRef(r ModelCallRef) bool {
-	return modelUUID.MatchString(r.AllocationID) && modelUUID.MatchString(r.PodUID) && r.Sequence >= 1 && r.Sequence <= 32 && modelDigest.MatchString(r.RequestSHA256)
+	return modelUUID.MatchString(r.AllocationID) && modelUUID.MatchString(r.PodUID) && r.Sequence >= 1 && r.Sequence <= modelmailbox.MaxRequests && modelDigest.MatchString(r.RequestSHA256)
 }
 func room(l, u ModelLimits, input, output int64) bool {
 	return u.Calls < l.Calls && input <= l.InputBytes-u.InputBytes && output <= l.OutputBytes-u.OutputBytes
@@ -216,24 +217,30 @@ func (db *DB) ReserveModelCall(ctx context.Context, allocation, podUID string, s
 // ReserveModelCallWithin reserves one call whose expiry is bounded by window
 // (the profile's per-call window, 60-600 s), the allocation and the budget.
 func (db *DB) ReserveModelCallWithin(ctx context.Context, allocation, podUID string, sequence int, payload []byte, window time.Duration) (ModelDecision, error) {
+	// These checks read only the arguments: a refusal here is deterministic
+	// (ModelRefusal), never a storage outcome.
+	refused := ModelRefusal{RefusalModelPolicy}
 	if window < time.Minute || window > 10*time.Minute {
-		return ModelDecision{}, errModelPolicy
+		return ModelDecision{}, refused
 	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	var d ModelDecision
+	if len(payload) > modelmailbox.MaxRequestBytes {
+		return d, ModelRefusal{RefusalRequestTooLarge}
+	}
 	if modelmailbox.ValidateRequest(payload) != nil {
-		return d, errModelPolicy
+		return d, refused
 	}
 	r := ModelCallRef{allocation, podUID, modelmailbox.Digest(payload), sequence}
 	if !validModelRef(r) {
-		return d, errModelPolicy
+		return d, refused
 	}
 	var request struct {
 		Model string `json:"model"`
 	}
 	if err := json.Unmarshal(payload, &request); err != nil {
-		return d, errModelPolicy
+		return d, refused
 	}
 	err := db.WithTx(ctx, func(tx *sql.Tx) error {
 		l, err := lockModel(ctx, tx, allocation)
@@ -305,7 +312,8 @@ func (db *DB) ReserveModelCallWithin(ctx context.Context, allocation, podUID str
 		if err != nil {
 			return err
 		}
-		_, err = tx.ExecContext(ctx, `UPDATE `+l.budgetTable()+` SET reserved_calls=reserved_calls+1,reserved_input_bytes=reserved_input_bytes+$2,reserved_output_bytes=reserved_output_bytes+$3 WHERE work_item_uuid=$1`, l.workItem, input, output)
+		column, key := l.budgetKey()
+		_, err = tx.ExecContext(ctx, `UPDATE `+l.budgetTable()+` SET reserved_calls=reserved_calls+1,reserved_input_bytes=reserved_input_bytes+$2,reserved_output_bytes=reserved_output_bytes+$3 WHERE `+column+`=$1`, key, input, output)
 		if err != nil {
 			return err
 		}
@@ -316,6 +324,12 @@ func (db *DB) ReserveModelCallWithin(ctx context.Context, allocation, podUID str
 		d = ModelDecision{Reason: "reserved", Call: ModelCall{ModelCallRef: r, State: "reserved", InputBytes: len(payload), ResponseLimit: l.responseLimit, ExpiresAt: expires}}
 		return nil
 	})
+	// errModelPolicy from the transaction is a ledger binding the policy
+	// refuses (lockModel never returns it for a database error), and the
+	// transaction rolled back: a deterministic refusal, nothing reserved.
+	if errors.Is(err, errModelPolicy) {
+		return ModelDecision{}, refused
+	}
 	if err != nil {
 		return ModelDecision{}, err
 	}
@@ -445,6 +459,23 @@ func (db *DB) FinishModelCall(ctx context.Context, r ModelCallRef, status int, r
 		return ModelDecision{}, err
 	}
 	return d, nil
+}
+
+// CountModelResponses counts one allocation's calls completed with exactly
+// this response digest (any later state keeps the count: a completed call is
+// never reopened). The broker counts a generation's truncated turns with it
+// (modelmailbox.TruncatedTurnDigest, issue #1846), from the durable ledger
+// rather than its own memory, so a controller restart never resets the
+// count. It reads only bounded metadata, never a response.
+func (db *DB) CountModelResponses(ctx context.Context, allocation, responseSHA256 string) (int, error) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if !modelUUID.MatchString(allocation) || !modelDigest.MatchString(responseSHA256) {
+		return 0, errModelPolicy
+	}
+	var n int
+	err := db.Pool.QueryRowContext(ctx, `SELECT count(*) FROM model_calls WHERE allocation_id=$1 AND response_sha256=$2`, allocation, responseSHA256).Scan(&n)
+	return n, err
 }
 
 // StopModelCall is the explicit uncertain-outcome/recovery path. It never

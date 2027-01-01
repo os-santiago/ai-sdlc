@@ -60,6 +60,112 @@
         }
       }
     },
+    "probes": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "readinessTimeoutSeconds": {
+          "description": "Readiness probe timeoutSeconds of every runtime component; 0 omits it (kubelet default).",
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 30
+        }
+      }
+    },
+    "metrics": {
+      "description": "Prometheus metrics on a separate listener; off by default (renders nothing).",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "port": {
+          "description": "Metrics listener port of every runtime component.",
+          "type": "integer",
+          "minimum": 1024,
+          "maximum": 65535
+        },
+        "scrapeFrom": {
+          "description": "NetworkPolicy peers admitted to the metrics port; required when enabled.",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "minProperties": 1,
+            "properties": {
+              "namespaceSelector": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "matchLabels": {
+                    "type": "object",
+                    "additionalProperties": {
+                      "type": "string"
+                    }
+                  },
+                  "matchExpressions": {
+                    "type": "array",
+                    "items": {
+                      "type": "object"
+                    }
+                  }
+                }
+              },
+              "podSelector": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "matchLabels": {
+                    "type": "object",
+                    "additionalProperties": {
+                      "type": "string"
+                    }
+                  },
+                  "matchExpressions": {
+                    "type": "array",
+                    "items": {
+                      "type": "object"
+                    }
+                  }
+                }
+              },
+              "ipBlock": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "cidr"
+                ],
+                "properties": {
+                  "cidr": {
+                    "type": "string"
+                  },
+                  "except": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "podMonitor": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "interval": {
+              "type": "string",
+              "pattern": "^[1-9][0-9]*(s|m)$"
+            }
+          }
+        }
+      }
+    },
     "serviceAccount": {
       "type": "object",
       "additionalProperties": false,
@@ -90,6 +196,10 @@
           ]
         },
         "paused": {
+          "type": "boolean",
+          "default": false
+        },
+        "unbound": {
           "type": "boolean",
           "default": false
         },
@@ -135,14 +245,17 @@
               "type": "string"
             },
             "storageClass": {
-              "type": "string"
-            }
+              "type": "string",
+              "pattern": "^(|[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?)$"
+            },
+            "accessMode": {"description": "Access mode of a claim one pod writes (docs/operations/storage.md).", "enum": ["ReadWriteOnce", "ReadWriteOncePod", "ReadWriteMany"]}
           },
           "required": [
             "enabled",
             "image",
             "storageSize",
-            "storageClass"
+            "storageClass",
+            "accessMode"
           ]
         },
         "cloudNativePG": {
@@ -162,16 +275,22 @@
             },
             "storageSize": {
               "type": "string"
+            },
+            "storageClass": {
+              "type": "string",
+              "pattern": "^(|[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?)$"
             }
           },
           "required": [
             "enabled",
             "clusterName",
             "instances",
-            "storageSize"
+            "storageSize",
+            "storageClass"
           ]
         },
         "databaseURLSecret": {
+          "description": "Existing Secret whose key holds the bootstrap owner's postgresql:// URL for the migrator (the bundled PostgreSQL also reads its password key). Ignored when CloudNativePG is enabled: its generated <clusterName>-app Secret is used. See docs/operations/helm-chart-secret-contract.md.",
           "type": "object",
           "additionalProperties": false,
           "properties": {
@@ -194,6 +313,269 @@
         "databaseURLSecret"
       ]
     },
+    "backup": {
+      "description": "Scheduled pg_dump of the runtime database to a volume; off by default (renders nothing). See docs/operations/backup-and-restore.md.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "schedule": {
+          "description": "Cron schedule of the backup, five fields.",
+          "type": "string",
+          "pattern": "^\\S+( \\S+){4}$"
+        },
+        "timeZone": {
+          "description": "IANA time zone of the schedule; empty uses the controller's.",
+          "type": "string"
+        },
+        "retention": {
+          "description": "Complete backups kept on the volume.",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000
+        },
+        "image": {
+          "description": "pg_dump image pinned by digest; empty uses postgres.local.image.",
+          "type": "string",
+          "pattern": "^$|^[^\\s@]+@sha256:[0-9a-f]{64}$"
+        },
+        "storage": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "existingClaim": {
+              "description": "Existing PersistentVolumeClaim; empty creates <fullname>-backup.",
+              "type": "string"
+            },
+            "size": {
+              "type": "string",
+              "minLength": 1
+            },
+            "storageClass": {
+              "type": "string",
+              "pattern": "^(|[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?)$"
+            },
+            "accessMode": {"description": "Access mode of a claim one pod writes (docs/operations/storage.md).", "enum": ["ReadWriteOnce", "ReadWriteOncePod", "ReadWriteMany"]}
+          },
+          "required": [
+            "existingClaim",
+            "size",
+            "storageClass",
+            "accessMode"
+          ]
+        },
+        "startingDeadlineSeconds": {
+          "type": "integer",
+          "minimum": 10
+        },
+        "backoffLimit": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 10
+        },
+        "activeDeadlineSeconds": {
+          "type": "integer",
+          "minimum": 60
+        },
+        "resources": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "requests": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "cpu": {
+                  "type": "string"
+                },
+                "memory": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "cpu",
+                "memory"
+              ]
+            },
+            "limits": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "cpu": {
+                  "type": "string"
+                },
+                "memory": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "cpu",
+                "memory"
+              ]
+            }
+          },
+          "required": [
+            "requests",
+            "limits"
+          ]
+        }
+      },
+      "required": [
+        "enabled",
+        "schedule",
+        "timeZone",
+        "retention",
+        "image",
+        "storage",
+        "startingDeadlineSeconds",
+        "backoffLimit",
+        "activeDeadlineSeconds",
+        "resources"
+      ]
+    },
+    "console": {
+      "description": "Read-only flow console; off by default (renders nothing). See docs/operations/flow-console.md.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "digest": {
+          "type": "string",
+          "pattern": "^(sha256:[0-9a-f]{64})?$"
+        },
+        "port": {
+          "type": "integer",
+          "minimum": 1024,
+          "maximum": 65535
+        },
+        "databaseSecret": {
+          "description": "Secret with the aisdlc_flow_console role's postgresql:// URL under key uri.",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 253
+        },
+        "accessFrom": {
+          "description": "NetworkPolicy peers admitted to the console port; empty admits none (use kubectl port-forward).",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "minProperties": 1,
+            "properties": {
+              "namespaceSelector": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "matchLabels": {
+                    "type": "object",
+                    "additionalProperties": {
+                      "type": "string"
+                    }
+                  },
+                  "matchExpressions": {
+                    "type": "array",
+                    "items": {
+                      "type": "object"
+                    }
+                  }
+                }
+              },
+              "podSelector": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "matchLabels": {
+                    "type": "object",
+                    "additionalProperties": {
+                      "type": "string"
+                    }
+                  },
+                  "matchExpressions": {
+                    "type": "array",
+                    "items": {
+                      "type": "object"
+                    }
+                  }
+                }
+              },
+              "ipBlock": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "cidr"
+                ],
+                "properties": {
+                  "cidr": {
+                    "type": "string"
+                  },
+                  "except": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "pollSeconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 60
+        },
+        "windowHours": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 168
+        },
+        "apiServerCIDRs": {
+          "description": "Kubernetes API egress of the controller; empty uses candidate.apiServerCIDRs.",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^([0-9]{1,3}\\.){3}[0-9]{1,3}/[0-9]{1,2}$"
+          }
+        },
+        "staleWaitMinutes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1440
+        },
+        "outerLoop": {
+          "type": "boolean"
+        },
+        "productionUrl": {
+          "type": "string",
+          "maxLength": 512,
+          "pattern": "^$|^https?://[A-Za-z0-9.-]+(:([1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))?(/([-A-Za-z0-9._~!$&()*+,;=:@/?]|%[0-9A-Fa-f]{2})*)?$"
+        },
+        "route": {
+          "description": "OpenShift only: Route to the console behind the oauth-proxy sidecar (docs/operations/openshift.md#flow-console-route); off renders nothing.",
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {"type": "boolean"},
+            "host": {"type": "string", "maxLength": 253, "pattern": "^([a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)+)?$"},
+            "group": {"description": "OpenShift group granted the console (required when enabled).", "type": "string", "maxLength": 253, "pattern": "^([A-Za-z0-9]([A-Za-z0-9._@-]{0,251}[A-Za-z0-9])?)?$"},
+            "proxyImage": {"description": "oauth-proxy image pinned by digest (required when enabled).", "type": "string", "maxLength": 512, "pattern": "^([a-z0-9.-]+(:[0-9]+)?/[a-z0-9._/-]+(:[A-Za-z0-9._-]+)?@sha256:[a-f0-9]{64})?$"},
+            "cookieSecret": {"description": "Operator-created Secret with key session_secret; referenced by name only.", "type": "string", "pattern": "^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$"},
+            "cookieExpireHours": {"description": "Session lifetime; the group check runs only at login.", "type": "integer", "minimum": 1, "maximum": 24},
+            "proxyPort": {"type": "integer", "minimum": 1024, "maximum": 65535},
+            "apiServerCIDRs": {"description": "Kubernetes API endpoint addresses for the proxy egress (after DNAT: not the Service IP); empty uses candidate.apiServerCIDRs.", "type": "array", "maxItems": 8, "items": {"type": "string", "pattern": "^((25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\\.){3}(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])/([1-9]|[12][0-9]|3[0-2])$"}},
+            "oauthCIDRs": {"description": "Networks of the addresses the OAuth server's host resolves to from inside the cluster (split-horizon DNS: often an internal ingress VIP, not the public address), proxy egress on 443, prefix 1 to 32 (docs/operations/openshift.md#oauth-host-addresses).", "type": "array", "maxItems": 8, "items": {"type": "string", "pattern": "^((25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\\.){3}(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])/([1-9]|[12][0-9]|3[0-2])$"}},
+            "proxyResources": {"type": "object"}
+          }
+        },
+        "resources": {
+          "type": "object"
+        }
+      }
+    },
     "modelProvider": {
       "type": "object",
       "additionalProperties": false,
@@ -208,6 +590,7 @@
           "type": "string"
         },
         "apiKeySecret": {
+          "description": "Not mounted by any workload. The provenance template only refuses to reuse this name for its registry credential. Model credentials use modelGateway.upstream.credentialSecret or the ai-sdlc-codex-auth Secret.",
           "type": "object",
           "additionalProperties": false,
           "properties": {
@@ -662,6 +1045,7 @@
       ]
     },
     "openshift": {
+      "description": "OpenShift admission profile. The flow console is exposed with console.route.",
       "type": "object",
       "additionalProperties": false,
       "properties": {
@@ -669,25 +1053,31 @@
           "type": "boolean"
         },
         "route": {
+          "description": "Deprecated and ignored: the admission-controller Route was removed (#1597). Kept only so installations recorded with the released deploy/local/values.yaml (openshift.route.enabled: false) re-render; it cannot be enabled.",
           "type": "object",
           "additionalProperties": false,
           "properties": {
             "enabled": {
-              "type": "boolean"
+              "const": false
             },
             "host": {
               "type": "string"
             }
-          },
-          "required": [
-            "enabled",
-            "host"
-          ]
+          }
         }
       },
       "required": [
-        "route"
+        "enabled"
       ]
+    },
+    "storage": {
+      "description": "StorageClass of every claim whose own storageClass is empty, including the per-run Tekton workspace claims; empty uses the cluster default. See docs/operations/storage.md.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["storageClass"],
+      "properties": {
+        "storageClass": {"type": "string", "pattern": "^(|[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?)$"}
+      }
     },
     "authority": {
       "type": "object",
@@ -705,10 +1095,12 @@
           "pattern": "^[a-z0-9][a-z0-9-]{0,51}$"
         },
         "identitySecretPrefix": {
+          "description": "Prefix of the per-component signing identity Secrets <prefix>-<role> (keys identity.json, public-key.json), generated once and adopted. See docs/operations/helm-chart-secret-contract.md.",
           "type": "string",
           "pattern": "^[a-z0-9][a-z0-9-]{0,51}$"
         },
         "databaseSecretPrefix": {
+          "description": "Prefix of the per-component database Secrets <prefix>-<role> (key uri), generated once and adopted. See docs/operations/helm-chart-secret-contract.md.",
           "type": "string",
           "pattern": "^[a-z0-9][a-z0-9-]{0,51}$"
         },
@@ -734,6 +1126,7 @@
           "pattern": "^(|sha256:[a-f0-9]{64})$"
         },
         "credentialsSecret": {
+          "description": "Secret with key passwords.json mapping each component role to its database password; the migrator creates the roles from it. See docs/operations/helm-chart-secret-contract.md.",
           "type": "string",
           "pattern": "^[a-z0-9][a-z0-9-]{0,62}$"
         },
@@ -755,6 +1148,7 @@
           "type": "string"
         },
         "credentialSecret": {
+          "description": "Supplied Secret with key credential.json (the GitHub client) that intake reads in shadow, candidate and verification modes. See docs/operations/helm-chart-secret-contract.md.",
           "type": "string",
           "pattern": "^[a-z0-9][a-z0-9-]*$"
         }
@@ -784,6 +1178,38 @@
           "type": "string",
           "maxLength": 64,
           "pattern": "^[0-9]*$"
+        },
+        "generatorTools": {
+          "type": "boolean"
+        },
+        "formatStep": {
+          "description": "Run the project manifest's verification.format formatter on each exported candidate before capture (only when the manifest declares one).",
+          "type": "boolean"
+        }
+      }
+    },
+    "sandbox": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "runtimeClassName"
+      ],
+      "properties": {
+        "runtimeClassName": {
+          "description": "Kubernetes RuntimeClass (DNS-1123 subdomain) every executor, reviewer and verification pod runs in.",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 253,
+          "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$"
+        },
+        "podOverhead": {
+          "description": "Per-pod quota headroom for the class's overhead.podFixed: whole millicores and Mi.",
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "cpu": {"type": "string", "pattern": "^$|^[0-9]{1,6}m$"},
+            "memory": {"type": "string", "pattern": "^$|^[0-9]{1,6}Mi$"}
+          }
         }
       }
     },
@@ -797,6 +1223,10 @@
         "digest": {
           "type": "string",
           "pattern": "^$|^sha256:[a-f0-9]{64}$"
+        },
+        "sourceCredential": {
+          "description": "Mount the ai-sdlc-source-reader Secret (repository-scoped read credential) into the verifier container only.",
+          "type": "boolean"
         }
       }
     },
@@ -814,6 +1244,9 @@
         "configJSON": {
           "type": "string",
           "maxLength": 131072
+        },
+        "narrowModelTools": {
+          "type": "boolean"
         }
       }
     },
@@ -835,6 +1268,154 @@
         }
       }
     },
+    "admissionFeedback": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "enabled"
+      ],
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        }
+      }
+    },
+    "delivery": {
+      "description": "Delivery controller for the project manifest's delivery section (installer: --delivery); off by default (renders nothing). Requires merge, network policy and a project manifest whose delivery.namespace equals the authority policy environment and whose delivery.registry equals registry. See docs/operations/delivery-controller.md.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "enabled"
+      ],
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "digest": {
+          "type": "string",
+          "pattern": "^(sha256:[0-9a-f]{64})?$"
+        },
+        "registry": {
+          "description": "The pinned delivery registry: host:port for zot; the image prefix host[:port][/path] for internal and external (see registryMode).",
+          "type": "string",
+          "pattern": "^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?(:[1-9][0-9]{0,4})?(/[a-z0-9]+([._-][a-z0-9]+)*)*$"
+        },
+        "registryAddress": {
+          "description": "IPv4:port of the registry Service for CI pods; empty resolves registry.",
+          "type": "string",
+          "pattern": "^$|^((25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\\.){3}(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9]):[1-9][0-9]{0,4}$"
+        },
+        "registryNamespace": {
+          "type": "string",
+          "pattern": "^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$"
+        },
+        "registryMode": {
+          "description": "Delivery registry: zot (in-cluster, the default), internal (OpenShift integrated registry) or external (operator registry). See docs/operations/openshift.md#delivery-registry.",
+          "enum": ["zot", "internal", "external"]
+        },
+        "registryPushSecret": {
+          "description": "external only: name of the operator's kubernetes.io/dockerconfigjson push Secret in ai-sdlc-ci (referenced by name, never read).",
+          "type": "string",
+          "pattern": "^$|^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$"
+        },
+        "registryInsecure": {
+          "description": "external only: reach the registry over plain HTTP or unverified TLS.",
+          "type": "boolean"
+        },
+        "registryEgressCIDRs": {
+          "description": "external only: IPv4 networks the registry host resolves to (push and controller egress), prefix 1 to 32 (never 0.0.0.0/0; the installer also requires canonical form).",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^((25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\\.){3}(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])/([1-9]|[12][0-9]|3[0-2])$"
+          }
+        },
+        "runtimeClass": {
+          "description": "Kubernetes RuntimeClass (DNS-1123 subdomain) of the image pipeline's build-test pod: the installation's sandbox class.",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 253,
+          "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$"
+        },
+        "databaseSecret": {
+          "description": "Secret with the aisdlc_delivery_controller role's postgresql:// URL under key uri.",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 253
+        },
+        "windowHours": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 168
+        },
+        "dependencyRefresh": {
+          "description": "Run the reviewed maven-dependencies pipelines on the merged revision before packaging a merge that changed dependency key files (with a repository manager only).",
+          "type": "boolean"
+        },
+        "approval": {
+          "description": "Optional approval gate before the production patch (installer: --delivery-approval): a released run waits until an operator approves it (approve-delivery) or is stopped safely after timeoutHours.",
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "required": {
+              "type": "boolean"
+            },
+            "timeoutHours": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 168
+            }
+          }
+        },
+        "apiServerCIDRs": {
+          "description": "Kubernetes API egress of the controller; empty uses candidate.apiServerCIDRs.",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^([0-9]{1,3}\\.){3}[0-9]{1,3}/[0-9]{1,2}$"
+          }
+        },
+        "resources": {
+          "type": "object"
+        }
+      }
+    },
+    "verificationFailureSummary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "enabled"
+      ],
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        }
+      }
+    },
+    "verificationDependencyMaintenance": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "enabled"
+      ],
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        }
+      }
+    },
+    "verificationRepair": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "enabled"
+      ],
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        }
+      }
+    },
     "merge": {
       "type": "object",
       "additionalProperties": false,
@@ -848,6 +1429,14 @@
         "configJSON": {
           "type": "string",
           "maxLength": 16384
+        },
+        "externalReviewJSON": {
+          "type": "string",
+          "maxLength": 4096
+        },
+        "ciFailureRepairJSON": {
+          "type": "string",
+          "maxLength": 1024
         }
       }
     },
@@ -896,6 +1485,7 @@
           "maxLength": 131072
         },
         "registryCredentialSecret": {
+          "description": "Supplied Secret with key credential.json for the provenance verifier's pull-only registry identity; must be named <release fullname>-provenance-registry. See docs/operations/helm-chart-secret-contract.md.",
           "type": "string",
           "maxLength": 63,
           "pattern": "^$|^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
@@ -970,8 +1560,22 @@
               "maxLength": 128
             },
             "cidr": {
+              "description": "Egress CIDR of the upstream: required for plain HTTP; optional for an https:// URL, which otherwise uses the public TCP 443 egress rule.",
               "type": "string",
               "maxLength": 64
+            },
+            "cidrs": {
+              "description": "Optional further egress CIDRs of an https:// upstream whose name resolves to several private addresses (load-balanced DNS): every entry, with cidr, is rendered into the worker and verifier gateways' egress NetworkPolicy on port. The installer writes it from a list-valued cidr in the upstream document. See docs/operations/bring-your-own-model.md#private-ca-internal-endpoints.",
+              "type": "array",
+              "maxItems": 8,
+              "uniqueItems": true,
+              "items": {
+                "description": "A CIDR in a private range (RFC 1918 or ULA); the installer checks the exact bounds.",
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64,
+                "pattern": "^((10|192\\.168|172\\.(1[6-9]|2[0-9]|3[01]))\\.[0-9.]+/[0-9]{1,2}|f[cd][0-9a-f]{0,2}:[0-9a-f:]*/[0-9]{1,3})$"
+              }
             },
             "port": {
               "type": "integer",
@@ -984,12 +1588,29 @@
               "maximum": 570
             },
             "credentialSecret": {
+              "description": "Optional supplied Secret with key credential (the upstream API key) mounted into the worker and verifier model gateways. See docs/operations/helm-chart-secret-contract.md.",
               "type": "string",
               "maxLength": 253,
               "pattern": "^([a-z0-9]([-a-z0-9]*[a-z0-9])?)?$"
             },
             "directAnswers": {
               "type": "boolean"
+            },
+            "omitSamplingParameters": {
+              "description": "Optional: never send sampling parameters (temperature) upstream, for models that refuse them. The installer's probe, the gateways' startup benchmark and every call honour it alike. See docs/operations/bring-your-own-model.md.",
+              "type": "boolean"
+            },
+            "caBundle": {
+              "description": "Optional PEM CA certificates for an https:// upstream with a certificate from a private CA. Rendered as the ConfigMap <fullname>-model-upstream-ca, mounted read-only into the worker and verifier model gateways, and used as the upstream connection's only trust pool. The installer validates it (--model-upstream-ca-file). See docs/operations/bring-your-own-model.md#private-ca-internal-endpoints.",
+              "type": "string",
+              "maxLength": 65536,
+              "pattern": "^(-----BEGIN CERTIFICATE-----\\n[A-Za-z0-9+/=\\n]+-----END CERTIFICATE-----\\n)*$"
+            },
+            "maxRequestBytes": {
+              "description": "Optional largest request body the upstream accepts. The gateways compact earlier tool results to fit and never send more; they send at most 147456 bytes (144 KiB) in any case. See docs/operations/model-gateway-adapters.md#upstream-request-limits.",
+              "type": "integer",
+              "minimum": 32768,
+              "maximum": 16777216
             }
           }
         },
@@ -1032,6 +1653,11 @@
               "maximum": 32768
             }
           }
+        },
+        "retryWindowSeconds": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 600
         }
       },
       "allOf": [
@@ -1056,6 +1682,19 @@
           }
         }
       ]
+    },
+    "installer": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "chartTreeSHA"
+      ],
+      "properties": {
+        "chartTreeSHA": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        }
+      }
     },
     "project": {
       "type": "object",
@@ -1103,6 +1742,91 @@
             }
           ]
         }
+      }
+    },
+    "dependencyOverlay": {
+      "description": "Trusted resolution of candidate dependency overlays. See docs/operations/dependency-cache.md#candidate-overlays.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled", "storageSize", "storageClass", "accessMode", "waitSeconds"],
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "storageSize": {"type": "string", "pattern": "^[1-9][0-9]{0,2}Gi$"},
+        "storageClass": {"type": "string", "pattern": "^(|[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?)$"},
+        "accessMode": {"enum": ["ReadWriteOnce", "ReadWriteMany"]},
+        "waitSeconds": {"type": "integer", "minimum": 60, "maximum": 1800}
+      }
+    },
+    "dependencyCacheAuto": {
+      "description": "Automated refresh and seal of the verifier's base dependency cache. See docs/operations/dependency-cache.md#automated-refresh-and-seal.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled", "storageSize", "storageClass", "accessMode", "waitSeconds"],
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "storageSize": {"type": "string", "pattern": "^[1-9][0-9]{0,2}Gi$"},
+        "storageClass": {"type": "string", "pattern": "^(|[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?)$"},
+        "accessMode": {"enum": ["ReadWriteOnce", "ReadWriteMany"]},
+        "waitSeconds": {"type": "integer", "minimum": 60, "maximum": 3600}
+      }
+    },
+    "repositoryManager": {
+      "description": "Optional in-cluster Nexus Repository Community Edition. See docs/operations/repository-manager.md.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled", "image", "provisionerImage", "clientNamespace", "upstreamURL", "upstreamCIDRs", "contentMaxAgeMinutes", "metadataMaxAgeMinutes", "negativeCacheMinutes", "acceptTerms", "heapMiB", "directMemoryMiB", "memoryMiB", "storageSize", "storageClass", "accessMode"],
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "image": {"type": "string", "pattern": "^[a-z0-9.-]+(:[0-9]{1,5})?(/[a-z0-9._-]+)+@sha256:[a-f0-9]{64}$"},
+        "provisionerImage": {"type": "string", "pattern": "^[a-z0-9.-]+(:[0-9]{1,5})?(/[a-z0-9._-]+)+@sha256:[a-f0-9]{64}$"},
+        "clientNamespace": {"type": "string", "pattern": "^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$"},
+        "upstreamURL": {"type": "string", "maxLength": 256, "pattern": "^https://[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+(:[0-9]{1,5})?(/[A-Za-z0-9._~-]+)*/$"},
+        "upstreamCIDRs": {"type": "array", "maxItems": 32, "items": {"type": "string", "pattern": "^([0-9]{1,3}\\.){3}[0-9]{1,3}/([0-9]|[12][0-9]|3[0-2])$"}},
+        "contentMaxAgeMinutes": {"type": "integer", "minimum": -1, "maximum": 525600},
+        "metadataMaxAgeMinutes": {"type": "integer", "minimum": 1, "maximum": 10080},
+        "negativeCacheMinutes": {"type": "integer", "minimum": 1, "maximum": 1440},
+        "acceptTerms": {"type": "boolean"},
+        "heapMiB": {"type": "integer", "minimum": 512, "maximum": 4096},
+        "directMemoryMiB": {"type": "integer", "minimum": 256, "maximum": 2048},
+        "memoryMiB": {"type": "integer", "minimum": 1280, "maximum": 8192},
+        "storageSize": {"type": "string", "pattern": "^[1-9][0-9]{0,3}Gi$"},
+        "storageClass": {"type": "string", "pattern": "^(|[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?)$"},
+        "accessMode": {"description": "Access mode of a claim one pod writes (docs/operations/storage.md).", "enum": ["ReadWriteOnce", "ReadWriteOncePod", "ReadWriteMany"]}
+      }
+    },
+    "dependencyProxy": {
+      "description": "Optional in-cluster Maven and npm dependency proxy. See docs/operations/dependency-cache.md.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled", "image", "clientNamespace", "maven", "npm", "storageSize", "storageClass", "accessMode"],
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "image": {"type": "string", "pattern": "^[a-z0-9.-]+(:[0-9]{1,5})?(/[a-z0-9._-]+)+@sha256:[a-f0-9]{64}$"},
+        "clientNamespace": {"type": "string", "pattern": "^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$"},
+        "maven": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["enabled", "upstreamHost", "allowedPaths"],
+          "properties": {
+            "enabled": {"type": "boolean"},
+            "upstreamHost": {"type": "string", "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$"},
+            "allowedPaths": {"type": "array", "maxItems": 64, "items": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_-]*(\\.[a-z0-9_-]+)*(/[a-z0-9][a-z0-9._-]*)*/$"}}
+          }
+        },
+        "npm": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["enabled", "upstreamHost", "allowedPackages", "audit"],
+          "properties": {
+            "enabled": {"type": "boolean"},
+            "upstreamHost": {"type": "string", "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$"},
+            "allowedPackages": {"type": "array", "maxItems": 256, "items": {"type": "string", "pattern": "^(@[a-z0-9][a-z0-9._-]*/(\\*|[a-z0-9][a-z0-9._-]*)|[a-z0-9][a-z0-9._-]*)$"}},
+            "audit": {"type": "boolean"}
+          }
+        },
+        "storageSize": {"type": "string", "pattern": "^[1-9][0-9]{0,3}Gi$"},
+        "storageClass": {"type": "string", "pattern": "^(|[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?)$"},
+        "accessMode": {"description": "Access mode of a claim one pod writes (docs/operations/storage.md).", "enum": ["ReadWriteOnce", "ReadWriteOncePod", "ReadWriteMany"]}
       }
     }
   },

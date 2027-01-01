@@ -419,3 +419,27 @@ func TestAuthorityResolvesOnlyAPolicyBoundProjectManifest(t *testing.T) {
 		t.Fatal("unbound policy must clear the installed manifest", err)
 	}
 }
+
+// Admission feedback is off unless enabled, and only with verified
+// publication (which holds the credential it writes with).
+func TestAdmissionFeedbackRequiresPublication(t *testing.T) {
+	t.Setenv("AI_SDLC_RUNTIME_MODE", "verification")
+	t.Setenv("AI_SDLC_INDEPENDENT_REVIEW", "true")
+	for _, c := range []struct {
+		publication, feedback string
+		valid, enabled        bool
+	}{
+		{"true", "", true, false},
+		{"true", "false", true, false},
+		{"true", "true", true, true},
+		{"false", "true", false, false},
+		{"", "true", false, false},
+		{"true", "yes", false, false},
+	} {
+		t.Setenv("AI_SDLC_PUBLICATION", c.publication)
+		t.Setenv("AI_SDLC_ADMISSION_FEEDBACK", c.feedback)
+		if (ValidateMode() == nil) != c.valid || AdmissionFeedbackEnabled() != c.enabled {
+			t.Fatalf("%+v: valid %v enabled %v", c, ValidateMode(), AdmissionFeedbackEnabled())
+		}
+	}
+}

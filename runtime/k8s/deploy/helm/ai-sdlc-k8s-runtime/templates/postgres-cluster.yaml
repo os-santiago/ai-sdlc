@@ -18,6 +18,9 @@ spec:
   instances: {{ .Values.postgres.cloudNativePG.instances }}
   storage:
     size: {{ .Values.postgres.cloudNativePG.storageSize }}
+    {{- with include "ai-sdlc-k8s-runtime.storageClass" (list . .Values.postgres.cloudNativePG.storageClass) }}
+    storageClass: {{ . | quote }}
+    {{- end }}
   bootstrap:
     initdb:
       database: ai_sdlc

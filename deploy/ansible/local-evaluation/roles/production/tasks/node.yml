@@ -1,0 +1,31 @@
+---
+# containerd on the production node resolves the registry's Service name
+# through certs.d (containerd 2.x reads /etc/containerd/certs.d). The file is
+# replaced atomically and only when it differs.
+- name: Name the node mapping
+  ansible.builtin.set_fact:
+    ai_sdlc_production_hosts_dir: /etc/containerd/certs.d/{{ ai_sdlc_production_registry_host }}:5000
+    ai_sdlc_production_hosts_toml: "{{ lookup('ansible.builtin.template', 'hosts.toml.j2') }}"
+
+- name: Read the node mapping
+  ansible.builtin.command:
+    argv: ["{{ ai_sdlc_provider }}", exec, "{{ ai_sdlc_production_node_name }}", cat, "{{ ai_sdlc_production_hosts_dir }}/hosts.toml"]
+  register: ai_sdlc_production_hosts_current
+  changed_when: false
+  failed_when: false
+
+- name: Write the node mapping
+  ansible.builtin.command:
+    argv:
+      - "{{ ai_sdlc_provider }}"
+      - exec
+      - -i
+      - "{{ ai_sdlc_production_node_name }}"
+      - sh
+      - -c
+      - 'umask 022 && mkdir -p "$1" && cat > "$1/hosts.toml.tmp" && mv "$1/hosts.toml.tmp" "$1/hosts.toml"'
+      - sh
+      - "{{ ai_sdlc_production_hosts_dir }}"
+    stdin: "{{ ai_sdlc_production_hosts_toml | trim }}"
+  changed_when: true
+  when: ai_sdlc_production_hosts_current.rc != 0 or ai_sdlc_production_hosts_current.stdout != ai_sdlc_production_hosts_toml | trim

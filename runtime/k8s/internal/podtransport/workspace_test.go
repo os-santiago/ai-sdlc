@@ -34,7 +34,7 @@ func workspaceBinding(t *testing.T) (Binding, core.Pod, []byte) {
 	}
 	a.TreeSHA256, _ = bundle.TreeDigest()
 	b.Assignment, _ = json.Marshal(a)
-	w, err := executor.Compile(b.Namespace, b.WorkerImage, b.MailboxImage, b.Assignment, b.Profile, b.ADev, time.Now())
+	w, err := executor.Compile(b.Namespace, b.WorkerImage, b.MailboxImage, b.RuntimeClass, b.Assignment, b.Profile, b.ADev, time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -142,7 +142,7 @@ func TestWorkerExitObservationNeverInvokesHelperOrAdoptsReplacement(t *testing.T
 	}
 }
 func TestWorkerFailureObservationBindsOriginalTerminalContainer(t *testing.T) {
-	for _, mode := range []string{"terminated", "wrong-terminal", "zero", "replaced", "restarted", "expired"} {
+	for _, mode := range []string{"terminated", "unparsed-record", "wrong-terminal", "zero", "replaced", "restarted", "expired"} {
 		t.Run(mode, func(t *testing.T) {
 			b, pod, _ := workspaceBinding(t)
 			session, execs := workspaceSession(t, b, pod, func(p *core.Pod, count int32) {
@@ -150,8 +150,12 @@ func TestWorkerFailureObservationBindsOriginalTerminalContainer(t *testing.T) {
 					return
 				}
 				status := &p.Status.ContainerStatuses[0]
-				status.State = core.ContainerState{Terminated: &core.ContainerStateTerminated{ExitCode: 7, ContainerID: status.ContainerID}}
+				status.State = core.ContainerState{Terminated: &core.ContainerStateTerminated{ExitCode: 7, ContainerID: status.ContainerID, Message: "ai-sdlc.scc-termination/v1 scc=exit:7 runEnded=false\nError: provider failed"}}
 				switch mode {
+				case "unparsed-record":
+					// The worker's record is untrusted: an invalid one is
+					// dropped whole, and the observation still holds.
+					status.State.Terminated.Message = "ai-sdlc.scc-termination/v1 scc=exit:7 runEnded=false\n\x1b[2Jforged"
 				case "wrong-terminal":
 					status.State.Terminated.ContainerID = "containerd://" + strings.Repeat("f", 64)
 				case "zero":
@@ -165,10 +169,17 @@ func TestWorkerFailureObservationBindsOriginalTerminalContainer(t *testing.T) {
 			if mode == "expired" {
 				session.expires = time.Now().Add(-time.Second)
 			}
-			uid, container, code, err := session.WorkerFailure(context.Background())
-			if mode == "terminated" {
+			uid, container, code, scc, err := session.WorkerFailure(context.Background())
+			if mode == "terminated" || mode == "unparsed-record" {
 				if err != nil || uid != b.PodUID || container != session.instances["worker"].ID || code != 7 {
 					t.Fatal("original termination not bound", err)
+				}
+				want := executor.SCCTermination{Label: "exit:7", Tail: "Error: provider failed"}
+				if mode == "unparsed-record" {
+					want = executor.SCCTermination{}
+				}
+				if scc != want {
+					t.Fatal("unexpected SCC termination record", scc)
 				}
 			} else if err == nil {
 				t.Fatal("invalid diagnostic accepted", mode)
@@ -294,6 +305,47 @@ func TestWorkspaceStartUsesOnlyBoundMarker(t *testing.T) {
 		})
 	}
 }
+
+// The stop helper (#1054) is bound to the Pod and the assignment, runs only
+// on the originally observed instances and is never replayed; a helper that
+// writes output or exits nonzero fails the stop.
+func TestWorkspaceStopUsesOnlyBoundMarker(t *testing.T) {
+	for _, kind := range []string{"success", "stdout", "no-status", "replaced-before", "exited-before"} {
+		t.Run(kind, func(t *testing.T) {
+			b, pod, _ := workspaceBinding(t)
+			session, calls := workspaceSession(t, b, pod, func(p *core.Pod, n int32) {
+				if n == 2 && kind == "replaced-before" {
+					p.UID = "33333333-3333-4333-8333-333333333333"
+				}
+				if n == 2 && kind == "exited-before" {
+					p.Status.ContainerStatuses[0].State = core.ContainerState{Terminated: &core.ContainerStateTerminated{ExitCode: 1}}
+				}
+			}, func(r *http.Request, conn *websocket.Conn) {
+				expected := []string{"/executor-control", "stop", b.PodUID, modelmailbox.Digest(b.Assignment)}
+				if !reflect.DeepEqual(r.URL.Query()["command"], expected) || r.URL.Query().Get("stdin") != "" {
+					t.Error("unbound stop helper")
+				}
+				var out []byte
+				if kind == "stdout" {
+					out = []byte("unexpected")
+				}
+				workspaceReply(conn, out, kind != "no-status")
+			})
+			err := session.StopWorker(context.Background())
+			if (kind == "success" || kind == "exited-before") != (err == nil) {
+				t.Fatalf("unexpected stop result %v", err)
+			}
+			want := int32(1)
+			if kind == "replaced-before" {
+				want = 0
+			}
+			if calls.Load() != want {
+				t.Fatal("stop transport replayed or ran on a replaced pod", calls.Load())
+			}
+		})
+	}
+}
+
 func TestCandidateExportRequiresStableTerminationAndBoundedBundle(t *testing.T) {
 	for _, kind := range []string{"success", "nonzero-exit", "still-running", "revived-after", "changed-exit-after", "replaced-after", "wrong-source", "malformed", "oversized", "no-status"} {
 		t.Run(kind, func(t *testing.T) {

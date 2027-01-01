@@ -24,3 +24,11 @@ node_modules/
 /.actionlint-sweep.*.yml
 __pycache__/
 *.py[cod]
+# The project manifest variant ./install.sh openshift up writes beside its
+# configuration (production.bootstrap.manifestOutput default).
+*.project-manifest.openshift.json
+
+/runtime/k8s/internal/flowconsole/ui/pf/
+
+# go build ./components/<x>/cmd from runtime/k8s writes a binary named cmd
+/runtime/k8s/cmd

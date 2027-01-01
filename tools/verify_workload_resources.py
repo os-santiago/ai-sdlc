@@ -106,9 +106,8 @@ def verify(kubectl, worker_image, mailbox_image, test_binary, bundle):
             result.update(actualCreateRBACDenial=True, sourceSHA=bundle['sourceSHA'], sourceFiles=len(bundle['files']),
                           sourceTreeSHA256=assignment['treeSHA256'], candidateIndependentlyCompared=True)
     finally:
-        if namespace_uid:
-            network_probe.cleanup_namespace(command, namespace, namespace_uid)
-    result.update(temporaryNamespaceRemoved=True, durationSeconds=round(time.monotonic()-started, 3))
+        removed = network_probe.cleanup_namespace(command, namespace, namespace_uid) if namespace_uid else False
+    result.update(temporaryNamespaceRemoved=removed, durationSeconds=round(time.monotonic()-started, 3))
     return result
 
 

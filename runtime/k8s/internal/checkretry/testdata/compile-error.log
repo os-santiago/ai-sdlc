@@ -1,0 +1,4 @@
+2026-12-16T18:02:20.0000000Z [ERROR] COMPILATION ERROR :
+2026-12-16T18:02:20.0100000Z [ERROR] /home/runner/work/quarkus-super-heroes/rest-villains/src/main/java/io/quarkus/sample/superheroes/villain/Villain.java:[42,9] cannot find symbol
+2026-12-16T18:02:20.0200000Z   symbol:   method toomanyArgs()
+2026-12-16T18:02:21.0000000Z [INFO] BUILD FAILURE

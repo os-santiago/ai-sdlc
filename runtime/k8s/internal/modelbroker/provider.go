@@ -8,22 +8,81 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"mime"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/authority"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/modelmailbox"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/platform/metrics"
 )
 
 var ErrProvider = errors.New("model provider request failed or exceeded a bound")
+
+// ErrUpstreamRequestTooLarge is the gateway's 413: the request does not fit
+// the upstream's request limit, even with its earlier tool results compacted,
+// and nothing was answered (issue #1015). It is an ErrProvider.
+var ErrUpstreamRequestTooLarge = fmt.Errorf("%w: upstream request too large", ErrProvider)
+
+// ErrUpstreamRateLimited is the gateway's 502 that names an upstream rate
+// limit (ModelFailureHeader): the upstream still refused the call with HTTP
+// 429 once the gateway's retry window or the call's budget was spent, and
+// nothing was answered (issue #1634). It is an ErrProvider.
+var ErrUpstreamRateLimited = fmt.Errorf("%w: upstream rate limited", ErrProvider)
+
+// ErrAnswerTruncated is the gateway's 502 that names an answer the upstream
+// cut at its token limit (ModelFailureHeader AnswerTruncatedFailure; issue
+// #1846): finish_reason "length" (or "max_tokens"). The gateway discarded the
+// partial answer and never retries it, since the same request would be cut
+// again. It is an ErrProvider, so callers that do not name it (the review
+// dispatch) read it as before.
+var ErrAnswerTruncated = fmt.Errorf("%w: model answer truncated", ErrProvider)
+
+// ErrGatewayRefused is a gateway answer that names a refusal before the
+// call was forwarded (ModelFailureHeader GatewayRefusedFailure on any
+// failed status: unauthenticated, still benchmarking, busy, a malformed
+// request or one its tool allowlist refuses). The gateway logged a refused
+// model-call event, and the model provider never saw the call (issue
+// #1747). It is an ErrProvider, so callers that do not name it read it as
+// before.
+var ErrGatewayRefused = fmt.Errorf("%w: model gateway refused the call", ErrProvider)
+
+// ErrGatewayUnreached is a call whose request was never completely written
+// to the gateway (a refused or failed connection, or a deadline or
+// cancellation before the request was sent): the gateway cannot have logged
+// or forwarded it (issue #1747). It is an ErrProvider, like
+// ErrGatewayRefused. A request that was written and then went unanswered
+// (the broker's deadline or a cancellation while the gateway waited for the
+// upstream) is not: the gateway logs it as abandoned.
+var ErrGatewayUnreached = fmt.Errorf("%w: model gateway not reached", ErrProvider)
+
+// ModelFailureHeader names why the loopback gateway failed a call; only
+// RateLimitedFailure and AnswerTruncatedFailure on a 502 and
+// GatewayRefusedFailure on any failed status are read. Any other value, a repeated header or another status is a
+// generic provider failure.
+const ModelFailureHeader = "X-AI-SDLC-Model-Failure"
+
+// RateLimitedFailure is the ModelFailureHeader value of ErrUpstreamRateLimited.
+const RateLimitedFailure = "upstream-rate-limited"
+
+// AnswerTruncatedFailure is the ModelFailureHeader value of ErrAnswerTruncated.
+const AnswerTruncatedFailure = "answer-truncated"
+
+// GatewayRefusedFailure is the ModelFailureHeader value of ErrGatewayRefused.
+const GatewayRefusedFailure = "gateway-refused"
+
+// CallSecondsHeader carries the caller's remaining wait to the loopback gateway.
+const CallSecondsHeader = "X-AI-SDLC-Call-Seconds"
 
 // MaxProviderTimeoutSeconds bounds an installation-selected completion timeout.
 const MaxProviderTimeoutSeconds = 600
@@ -97,30 +156,126 @@ func NewProvider(config ProviderConfig) (*Provider, error) {
 // request body prevent transport retries. There is exactly one Do call here;
 // this does not prove that a failed connection reached or did not reach a server.
 func (p *Provider) invoke(ctx context.Context, request []byte, responseLimit int) ([]byte, error) {
-	if p == nil || p.client == nil || len(request) == 0 || len(request) > modelmailbox.MaxRequestBytes || responseLimit < 1 || responseLimit > modelmailbox.MaxResponseBytes {
-		return nil, ErrProvider
+	raw, _, err := p.call(ctx, request, responseLimit)
+	return raw, err
+}
+
+// observedInvoke is invoke, counted in the model call metrics under role
+// with only its bounded outcome class and duration.
+func (p *Provider) observedInvoke(ctx context.Context, role string, request []byte, responseLimit int) ([]byte, error) {
+	started := time.Now()
+	raw, outcome, err := p.call(ctx, request, responseLimit)
+	metrics.ModelCall(role, outcome, time.Since(started))
+	return raw, err
+}
+
+// CompleteOnce is one bounded completion call outside the mailbox protocol,
+// counted in the model call metrics under role. The caller builds the whole
+// request from fixed text and data it already holds, bounds ctx, and must
+// treat the response as untrusted model output. Like every call here it is
+// never retried. Only the independent reviewer's confirmation of an
+// already-satisfied verification decision uses it
+// (reviewflow.AlreadySatisfiedReviewer, issue #1102).
+//
+// The call is deliberately outside the ledger's reservation and call cap
+// (Dispatcher.Deliver): a reservation binds a generation allocation — work
+// item, pod UID, request sequence and byte bounds — that a verifier-side
+// confirmation has none of. It is bounded by construction instead: at most
+// one call per already-satisfied verification, inside the caller's own
+// deadline, through the same loopback gateway whose single model slot
+// serializes every model call (a busy gateway answers 429, which reads as
+// a failed call, never a queued one).
+func (p *Provider) CompleteOnce(ctx context.Context, role string, request []byte, responseLimit int) ([]byte, error) {
+	return p.observedInvoke(ctx, role, request, responseLimit)
+}
+
+// failedTransfer classifies a failed request or body read: an explicit
+// cancellation of the caller's context, the caller's deadline or a transport
+// timeout, otherwise a transport failure.
+func failedTransfer(ctx context.Context, err error) string {
+	if errors.Is(ctx.Err(), context.Canceled) {
+		return metrics.ModelCanceled
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.endpoint, bytes.NewReader(request))
+	var timeout interface{ Timeout() bool }
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &timeout) && timeout.Timeout()) {
+		return metrics.ModelTimeout
+	}
+	return metrics.ModelTransport
+}
+
+func statusClass(code int) string {
+	switch {
+	case code >= 400 && code < 500:
+		return metrics.ModelStatus4xx
+	case code >= 500 && code < 600:
+		return metrics.ModelStatus5xx
+	}
+	return metrics.ModelStatusOther
+}
+
+// call is one bounded gateway request. Its outcome is a fixed class from
+// internal/platform/metrics, never response or error text.
+func (p *Provider) call(ctx context.Context, request []byte, responseLimit int) ([]byte, string, error) {
+	if p == nil || p.client == nil || len(request) == 0 || len(request) > modelmailbox.MaxRequestBytes || responseLimit < 1 || responseLimit > modelmailbox.MaxResponseBytes {
+		return nil, metrics.ModelRejected, ErrProvider
+	}
+	// Whether the whole request reached the gateway's socket: only then can
+	// the gateway have logged the call (issue #1747).
+	// The transport's writer calls it, possibly after Do returned.
+	var written atomic.Bool
+	trace := &httptrace.ClientTrace{WroteRequest: func(info httptrace.WroteRequestInfo) { written.Store(info.Err == nil) }}
+	req, err := http.NewRequestWithContext(httptrace.WithClientTrace(ctx, trace), http.MethodPost, p.endpoint, bytes.NewReader(request))
 	if err != nil {
-		return nil, ErrProvider
+		return nil, metrics.ModelRejected, ErrProvider
 	}
 	req.GetBody = nil
 	req.Close = true
 	req.Header.Set("Authorization", "Bearer "+p.token)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
+	// The gateway bounds its upstream call by the time this caller will still
+	// wait, so it never keeps working (and holding its single model slot)
+	// after the broker has given up on the call.
+	if deadline, ok := ctx.Deadline(); ok {
+		if seconds := int(time.Until(deadline)/time.Second) - 1; seconds >= 1 {
+			req.Header.Set(CallSecondsHeader, strconv.Itoa(seconds))
+		}
+	}
 	response, err := p.client.Do(req)
 	if err != nil {
-		return nil, ErrProvider
+		if !written.Load() {
+			return nil, failedTransfer(ctx, err), ErrGatewayUnreached
+		}
+		return nil, failedTransfer(ctx, err), ErrProvider
 	}
 	defer response.Body.Close()
+	if values := response.Header.Values(ModelFailureHeader); response.StatusCode != http.StatusOK && len(values) == 1 && values[0] == GatewayRefusedFailure {
+		return nil, statusClass(response.StatusCode), ErrGatewayRefused
+	}
+	if response.StatusCode == http.StatusRequestEntityTooLarge {
+		return nil, metrics.ModelRequestTooLarge, ErrUpstreamRequestTooLarge
+	}
+	if response.StatusCode != http.StatusOK {
+		if values := response.Header.Values(ModelFailureHeader); response.StatusCode == http.StatusBadGateway && len(values) == 1 {
+			switch values[0] {
+			case RateLimitedFailure:
+				return nil, statusClass(response.StatusCode), ErrUpstreamRateLimited
+			case AnswerTruncatedFailure:
+				return nil, statusClass(response.StatusCode), ErrAnswerTruncated
+			}
+		}
+		return nil, statusClass(response.StatusCode), ErrProvider
+	}
 	media, _, err := mime.ParseMediaType(response.Header.Get("Content-Type"))
-	if response.StatusCode != http.StatusOK || err != nil || media != "application/json" {
-		return nil, ErrProvider
+	if err != nil || media != "application/json" {
+		return nil, metrics.ModelInvalidResponse, ErrProvider
 	}
 	raw, err := io.ReadAll(io.LimitReader(response.Body, int64(responseLimit)+1))
-	if err != nil || len(raw) > responseLimit || !utf8.Valid(raw) || !json.Valid(raw) {
-		return nil, ErrProvider
+	if err != nil {
+		return nil, failedTransfer(ctx, err), ErrProvider
+	}
+	if len(raw) > responseLimit || !utf8.Valid(raw) || !json.Valid(raw) {
+		return nil, metrics.ModelInvalidResponse, ErrProvider
 	}
 	var completion struct {
 		Choices []struct {
@@ -130,14 +285,14 @@ func (p *Provider) invoke(ctx context.Context, request []byte, responseLimit int
 		} `json:"choices"`
 	}
 	if json.Unmarshal(raw, &completion) != nil || len(completion.Choices) == 0 || len(completion.Choices) > 8 {
-		return nil, ErrProvider
+		return nil, metrics.ModelInvalidResponse, ErrProvider
 	}
 	for _, choice := range completion.Choices {
 		if choice.Message.Role != "assistant" {
-			return nil, ErrProvider
+			return nil, metrics.ModelInvalidResponse, ErrProvider
 		}
 	}
-	return raw, nil
+	return raw, metrics.ModelSuccess, nil
 }
 
 // GatewayProfile reads the per-call timeout the loopback gateway derived from

@@ -1,4 +1,5 @@
-# Committed desired state for a local kind installation.
+# Committed desired state shared by every platform. A platform's own values are
+# in platforms/<platform>.yaml (docs/architecture/installation-modes.md#63-step-4-as-implemented).
 fullnameOverride: ai-sdlc
 namespace:
   create: false
@@ -14,6 +15,3 @@ postgres:
   databaseURLSecret:
     name: ai-sdlc-postgres-app
     key: uri
-openshift:
-  route:
-    enabled: false

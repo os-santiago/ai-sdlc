@@ -1,0 +1,7 @@
+# The first OSV load as a one-off Job with an 85-minute run budget, applied after ortelius-db-init
+# has marked the skipped ecosystems (about 25 minutes to Maven, 45 to the end, observed 2026-12-20).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: ortelius
+resources:
+  - job.yaml

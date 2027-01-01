@@ -1,0 +1,2 @@
+# Exceptions to tools/check_base_image_pins.py (issue #1699): <file>:<image expression>  # reason
+deploy/ansible/local-evaluation/roles/production/templates/Containerfile.base.j2:{{ ai_sdlc_production_base_from }}  # Jinja template, not a build file; the role's validate.yml checks the rendered value is pinned by @sha256 digest

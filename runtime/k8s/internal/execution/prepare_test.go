@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/executor"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/project"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/store"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/workspacebundle"
 )
@@ -19,6 +20,11 @@ type preparationFixture struct {
 	mu     sync.Mutex
 	inputs PreparationInputs
 }
+
+// fixtureModelPolicy is the model policy the fixtures' ActivateModel loaders
+// return; a first attempt whose profile allows a repair carries its call
+// allocation in the assignment.
+var fixtureModelPolicy = ModelPolicy{Limits: store.ModelLimits{Calls: 4, InputBytes: 512 * 1024, OutputBytes: 128 * 1024}, ResponseLimit: 32 * 1024}
 
 func newPreparationFixture(t *testing.T, configure ...func(*fixture)) *preparationFixture {
 	t.Helper()
@@ -34,7 +40,7 @@ func newPreparationFixture(t *testing.T, configure ...func(*fixture)) *preparati
 	if f.profileModel != "" {
 		model = f.profileModel
 	}
-	profile, _ := json.Marshal(executor.Profile{Version: executor.ProfileVersion, Model: model, MaxSteps: 4, MaxSeconds: seconds, MaxTokens: 1024, MaxRepairs: f.maxRepairs, ADevSHA256: workspacebundle.Digest(adev)})
+	profile, _ := json.Marshal(executor.Profile{Version: executor.ProfileVersion, Model: model, MaxSteps: 4, MaxSeconds: seconds, MaxTokens: 1024, MaxRepairs: f.maxRepairs, VerificationRepair: f.verificationRepair, ADevSHA256: workspacebundle.Digest(adev), Tools: f.profileTools})
 	f.command.ProfileSHA256 = workspacebundle.Digest(profile)
 	if _, err := f.accept(f.envelope(t, f.command)); err != nil {
 		t.Fatal(err)
@@ -43,11 +49,14 @@ func newPreparationFixture(t *testing.T, configure ...func(*fixture)) *preparati
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &preparationFixture{fixture: f, claim: claim, inputs: PreparationInputs{Policy: f.Material.Policy, Intake: f.Config, Profile: profile, ADev: adev}}
+	return &preparationFixture{fixture: f, claim: claim, inputs: PreparationInputs{Policy: f.Material.Policy, Intake: f.Config, Profile: profile, ADev: adev, Model: fixtureModelPolicy}}
 }
 func (f *preparationFixture) load(context.Context) (PreparationInputs, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.manifest != nil {
+		project.SetInstalled(f.manifest)
+	}
 	return copyInputs(f.inputs), nil
 }
 func (f *preparationFixture) source(ctx context.Context, repository, sha string) (workspacebundle.Bundle, error) {

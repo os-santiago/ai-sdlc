@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/authority"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/forge"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/mergegate"
 	"io"
@@ -57,6 +58,10 @@ func TestMergeSingleHeadConditionedWriteAndVerifiedCommit(t *testing.T) {
 			if json.NewDecoder(r.Body).Decode(&body) != nil || len(body) != 4 || body["sha"] != expected().HeadSHA || body["merge_method"] != "merge" || !strings.HasSuffix(body["commit_title"], "[skip release]") {
 				t.Error("unbounded write")
 			}
+			// No personal or other identity is attested in the merge commit.
+			if body["commit_message"] != "Refs #3" || strings.Contains(body["commit_message"], "Signed-off-by") {
+				t.Errorf("merge commit message %q", body["commit_message"])
+			}
 			_ = json.NewEncoder(out).Encode(map[string]any{"merged": true, "sha": strings.Repeat("e", 40)})
 		} else {
 			gets.Add(1)
@@ -82,6 +87,20 @@ func TestMergeSingleHeadConditionedWriteAndVerifiedCommit(t *testing.T) {
 	})
 	if e != nil || calls != 2 || puts.Load() != 1 || gets.Load() != 1 || receipt.CommitSHA != strings.Repeat("e", 40) || receipt.HeadSHA != expected().HeadSHA {
 		t.Fatal("merge receipt", e)
+	}
+	// The journaled intent binds exactly the identity-free request body.
+	body, _ := json.Marshal(struct {
+		SHA     string `json:"sha"`
+		Method  string `json:"merge_method"`
+		Title   string `json:"commit_title"`
+		Message string `json:"commit_message"`
+	}{expected().HeadSHA, "merge", "fix(ai-sdlc): integrate issue #3 [skip release]", "Refs #3"})
+	binding, _ := json.Marshal(struct {
+		Method, Path string
+		Body         json.RawMessage
+	}{http.MethodPut, "/repos/os-santiago/homedir/pulls/42/merge", body})
+	if digest != authority.Digest(binding) {
+		t.Fatal("fence digest does not bind the exact merge request")
 	}
 }
 func TestMergeRejectsInvalidOrUnboundedAuthorityBeforeSend(t *testing.T) {
@@ -206,5 +225,35 @@ func TestSaferusMergeUsesOnlyCredentialRepository(t *testing.T) {
 	}
 	if calls.Load() != 2 {
 		t.Fatal("write or observation count")
+	}
+}
+
+// Battery 39: GitHub took about five seconds to answer the merge PUT of a PR it
+// merged. A five-second response deadline left that merge unacknowledged and
+// quarantined every later merge. A slow synchronous merge is still a receipt.
+func TestMergeAcceptsSlowSynchronousMergeResponse(t *testing.T) {
+	var puts atomic.Int32
+	w, ctx := fixture(t, func(out http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut {
+			puts.Add(1)
+			time.Sleep(6 * time.Second)
+			_ = json.NewEncoder(out).Encode(map[string]any{"merged": true, "sha": strings.Repeat("e", 40)})
+			return
+		}
+		_ = json.NewEncoder(out).Encode(commitResponse())
+	})
+	receipt, err := w.Merge(ctx, expected(), 3, func(context.Context, string) error { return nil })
+	if err != nil || puts.Load() != 1 || receipt.CommitSHA != strings.Repeat("e", 40) {
+		t.Fatal("slow merge response lost", err)
+	}
+}
+
+// The response deadline must stay well above GitHub's observed merge latency.
+// The caller's context (the claim deadline, at most 25 seconds after the gate
+// observation) still bounds every request, so the transport total stays at or
+// below that cap.
+func TestMergeResponseDeadlineCoversForgeLatency(t *testing.T) {
+	if responseHeaderTimeout < 15*time.Second || requestTimeout <= responseHeaderTimeout || requestTimeout > 25*time.Second {
+		t.Fatal("merge response deadline", responseHeaderTimeout, requestTimeout)
 	}
 }
