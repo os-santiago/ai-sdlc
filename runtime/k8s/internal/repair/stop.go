@@ -35,3 +35,45 @@ func VerifyStop(p authority.Policy, receipt authority.Receipt, raw []byte) (Stop
 	}
 	return s, nil
 }
+
+// VerificationStopVersion is the durable rejection fact of a verification
+// repair decision. It shares the "stop-rejected-work" operation with Stop
+// (same verifier-to-orchestrator closure edge); the version selects the
+// evidence the orchestrator checks.
+const VerificationStopVersion = "ai-sdlc.rejected-verification/v1"
+
+// VerificationStop is Stop for a "candidate-failed" verification refusal:
+// the refusal's verification and failure record digest instead of a review.
+// It never grants execution or new capacity.
+type VerificationStop struct {
+	Version          string `json:"version"`
+	Repository       string `json:"repository"`
+	WorkItemID       string `json:"workItemID"`
+	VerificationID   string `json:"verificationID"`
+	FailureSHA256    string `json:"failureSHA256"`
+	Reason           string `json:"reason"`
+	UnstartedChildID string `json:"unstartedChildID,omitempty"`
+}
+
+// VerificationTerminalReason adds "no-test-report" (the manifest's
+// verification has no per-test report, so nothing deterministic could detect
+// a weakened test) to the review repair reasons.
+func VerificationTerminalReason(reason string) bool {
+	return reason == "no-test-report" || TerminalReason(reason)
+}
+
+func (s VerificationStop) ID() string {
+	raw, _ := json.Marshal(s)
+	return "rejection-" + authority.Digest(raw)
+}
+
+func VerifyVerificationStop(p authority.Policy, receipt authority.Receipt, raw []byte) (VerificationStop, error) {
+	var s VerificationStop
+	if len(raw) < 1 || len(raw) > 4096 || authority.DecodeStrict(raw, &s) != nil || s.Version != VerificationStopVersion || s.Repository != p.Repository ||
+		!workID.MatchString(s.WorkItemID) || !verificationID.MatchString(s.VerificationID) || !workspacebundle.ValidDigest(s.FailureSHA256) || !VerificationTerminalReason(s.Reason) ||
+		(s.UnstartedChildID != "" && (!candidateID.MatchString(s.UnstartedChildID) || s.Reason != "expired")) || receipt.ID != s.ID() ||
+		p.VerifyReceipt(receipt, "orchestrator", "stop-rejected-work", raw) != nil {
+		return VerificationStop{}, ErrRepair
+	}
+	return s, nil
+}

@@ -1,0 +1,24 @@
+# SIMULATED Lightwell advisory service for the AI-SDLC demo: kubectl apply -k examples/integrations/lightwell-sim
+# Before applying: create the token Secret (deploy/create-token-secret.sh) and set
+# LIGHTWELL_SIM_PUBLIC_URL in deploy/deployment.yaml to the Route's https:// origin.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: lightwell-sim
+labels:
+  - pairs:
+      app.kubernetes.io/part-of: ai-sdlc-demo
+resources:
+  - deploy/namespace.yaml
+  - deploy/deployment.yaml
+  - deploy/service.yaml
+  - deploy/route.yaml
+  - deploy/networkpolicy.yaml
+# The server code and the advisory catalog are ConfigMaps on the pinned distroless base, so the
+# demo needs no image build or registry. The Containerfile builds the same thing as one image.
+configMapGenerator:
+  - name: lightwell-sim-code
+    files:
+      - lightwell_sim.py
+  - name: lightwell-sim-catalog
+    files:
+      - catalog.json

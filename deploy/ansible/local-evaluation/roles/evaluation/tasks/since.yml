@@ -1,0 +1,19 @@
+---
+# The cell's first attempt start, from battery.json and every kept battery
+# report (an interrupted run's attempts came first). The measure role counts
+# from it, so a cluster that served other flows before this cell's battery
+# measures only the cell's records. An explicit ai_sdlc_measure_since is
+# kept; with no attempt recorded the measure counts every record, as before.
+- name: Find the battery reports of this cell
+  ansible.builtin.find:
+    paths: "{{ ai_sdlc_eval_cell_dir }}"
+    patterns: [battery.json, battery-partial-*.json]
+    file_type: file
+  register: ai_sdlc_eval_battery_files
+
+- name: Measure from the cell's first attempt start
+  ansible.builtin.set_fact:
+    ai_sdlc_measure_since: >-
+      {{ query('ansible.builtin.file', *(ai_sdlc_eval_battery_files.files | map(attribute='path') | sort))
+         | ai_sdlc_first_attempt_start }}
+  when: ai_sdlc_measure_since | default('', true) == ''

@@ -1,0 +1,84 @@
+{{- if or .Values.dependencyOverlay.enabled .Values.dependencyCacheAuto.enabled }}
+{{- /* What candidate overlays (templates/dependency-overlay.yaml) and the
+automated dependency cache refresh (templates/dependency-cache.yaml) share:
+the verifier's Role in ai-sdlc-ci (create and read PipelineRuns), the policy
+that admits only the enabled pipelines' runs from it, and the API egress of
+the sealer tasks. Each feature's template checks its own prerequisites. */}}
+{{- $pipelines := list }}
+{{- if .Values.dependencyOverlay.enabled }}{{- $pipelines = append $pipelines "'ai-sdlc-maven-dependency-overlay'" }}{{- end }}
+{{- if .Values.dependencyCacheAuto.enabled }}{{- $pipelines = append $pipelines "'ai-sdlc-maven-dependency-cache'" }}{{- end }}
+{{- $policies := .Files.Get "files/dependency-verifier-policies.yaml" | replace "__PIPELINES__" (printf "[%s]" (join ", " $pipelines)) | fromYaml }}
+{{- $runtimeNamespace := include "ai-sdlc-k8s-runtime.namespace" . }}
+# The verifier requests resolutions and cache fills: create and read
+# PipelineRuns only (no list, update, patch or delete, no TaskRuns, Pods or
+# claims in ai-sdlc-ci). ai-sdlc-verifier-pipelineruns and each pipeline's
+# own policy limit what it creates.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: ai-sdlc-verification-controller
+  namespace: ai-sdlc-ci
+  labels:
+    {{- include "ai-sdlc-k8s-runtime.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [tekton.dev]
+    resources: [pipelineruns]
+    verbs: [create, get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ai-sdlc-verification-controller
+  namespace: ai-sdlc-ci
+  labels:
+    {{- include "ai-sdlc-k8s-runtime.labels" . | nindent 4 }}
+subjects:
+  - {kind: ServiceAccount, name: ai-sdlc-verification-controller, namespace: {{ $runtimeNamespace }}}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: ai-sdlc-verification-controller}
+---
+# The sealer tasks (label ai-sdlc.io/ci-egress: kube-api, the catalog's
+# dependency-overlay-claim Task only) reach the Kubernetes API server and
+# nothing else, not even DNS: they use the in-cluster Service address.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: ai-sdlc-ci-kube-api
+  namespace: ai-sdlc-ci
+  labels:
+    {{- include "ai-sdlc-k8s-runtime.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      ai-sdlc.io/ci-egress: kube-api
+  policyTypes: [Egress]
+  egress:
+    {{- range .Values.candidate.apiServerCIDRs }}
+    - to: [{ipBlock: {cidr: {{ . | quote }}}}]
+      ports: [{protocol: TCP, port: 443}, {protocol: TCP, port: 6443}]
+    {{- end }}
+{{- range $name, $policy := $policies }}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "ai-sdlc-k8s-runtime.labels" $ | nindent 4 }}
+spec:
+  {{- toYaml $policy.spec | nindent 2 }}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "ai-sdlc-k8s-runtime.labels" $ | nindent 4 }}
+spec:
+  policyName: {{ $name }}
+  validationActions: [Deny]
+  {{- with $policy.binding }}
+  matchResources:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+{{- end }}
+{{- end }}

@@ -37,7 +37,7 @@ func ValidateHealth(t releasing.Target, r releasing.Receipt, h releasing.Health,
 	if r.Rollback {
 		expected = t.BaselineRuntimeDigest
 	}
-	if h.Version != "ai-sdlc.saferus-health/v1" || p.DeploymentUID != t.DeploymentUID || p.Generation != r.After.Generation || p.Image != r.After.Image || p.TargetSHA256 != t.Digest() || p.ServiceUID != t.ServiceUID || strings.LastIndex(p.ImageID, "@") < 0 || p.ImageID[strings.LastIndex(p.ImageID, "@")+1:] != expected || len(h.ResponseSHA256) != 3 || h.ObservedAt < p.ObservedAt || p.ObservedAt < r.After.ObservedAt || h.ObservedAt > now.Add(5*time.Second).UnixMilli() || h.ObservedAt < now.Add(-45*time.Second).UnixMilli() || !node.MatchString(p.Node) {
+	if h.Version != "ai-sdlc.saferus-health/v1" || p.DeploymentUID != t.DeploymentUID || p.Generation != r.After.Generation || p.Image != r.After.Image || p.TargetSHA256 != t.Digest() || p.ServiceUID != t.ServiceUID || releasing.ObservedRuntimeDigest(p.ImageID, expected) == "" || len(h.ResponseSHA256) != 3 || h.ObservedAt < p.ObservedAt || p.ObservedAt < r.After.ObservedAt || h.ObservedAt > now.Add(5*time.Second).UnixMilli() || h.ObservedAt < now.Add(-45*time.Second).UnixMilli() || !node.MatchString(p.Node) {
 		return ErrDeployment
 	}
 	for _, v := range []string{p.ReplicaSetUID, p.PodUID, p.EndpointSliceUID} {
@@ -74,7 +74,7 @@ func ValidateBrowserHealth(p browsercheck.Profile, t releasing.Target, receipt r
 		runtime = parts[1]
 		expectation = p.CandidateExpectation
 	}
-	if e.Validate(p, time.UnixMilli(h.ObservedAt)) != nil || e.Request.TargetSHA256 != t.Digest() || e.Request.SnapshotSHA256 != authority.Digest(raw) || e.Request.ImageDigest != runtime || e.Request.Expectation != expectation || h.StartedAt <= 0 || h.StartedAt > e.Request.IssuedAt || e.Request.ExpiresAt > h.StartedAt+browsercheck.MaxDuration.Milliseconds() || h.ObservedAt-h.StartedAt >= browsercheck.MaxDuration.Milliseconds() {
+	if e.Validate(p, time.UnixMilli(h.ObservedAt)) != nil || e.Request.TargetSHA256 != t.Digest() || e.Request.SnapshotSHA256 != authority.Digest(raw) || !releasing.RuntimeDigestNamed(e.Request.ImageDigest, h.Rollout.ImageID, runtime) || e.Request.Expectation != expectation || h.StartedAt <= 0 || h.StartedAt > e.Request.IssuedAt || e.Request.ExpiresAt > h.StartedAt+browsercheck.MaxDuration.Milliseconds() || h.ObservedAt-h.StartedAt >= browsercheck.MaxDuration.Milliseconds() {
 		return ErrDeployment
 	}
 	return nil

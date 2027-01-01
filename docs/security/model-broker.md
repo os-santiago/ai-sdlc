@@ -37,6 +37,20 @@ data; this library does not execute or authorize them.
 
 ## Uncertainty and delivery
 
+A deterministic refusal is not uncertain. A request larger than one call
+admits (128 KiB) stops as `request-too-large` before anything is read or
+reserved. A reservation the ledger refuses with a typed
+`store.ModelRefusal` (a check of the request itself, or a policy refusal
+inside a transaction that rolled back) stops as
+`reservation-request-too-large`, `reservation-model-policy` or, for the
+independent review journal, `reservation-budget-exhausted`; nothing was
+reserved, so nothing is cleaned up, and the same bytes are refused every
+time. A committed ledger decision that reserved nothing names its bounded
+reason the same way, for example `reservation-budget-exhausted`,
+`reservation-inactive` or `reservation-response-handoff-pending`. Logs carry
+only these enumerated names, never request text. A bare `reservation` is the
+uncertain storage outcome below.
+
 Reservation and claim errors may represent committed transactions with lost
 acknowledgements. The deterministic call reference is retained before either
 operation. On uncertainty, an independent, bounded cleanup context attempts to

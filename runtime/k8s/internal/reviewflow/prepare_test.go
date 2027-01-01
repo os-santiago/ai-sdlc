@@ -33,11 +33,15 @@ func TestPrepareSourceFetchNamesTheExpiredWait(t *testing.T) {
 		err  error
 		want string
 	}{
-		{"deadline", expired, sourcefetch.ErrSource, "source-deadline"},
-		{"unavailable", context.Background(), sourcefetch.ErrSource, "source-unavailable"},
-		{"unclassified", context.Background(), errors.New("sensitive-fixture"), "source-unavailable"},
+		{"deadline", expired, sourcefetch.ErrSource, "preparation-source-deadline"},
+		{"unavailable", context.Background(), sourcefetch.ErrSource, "preparation-source-unavailable"},
+		{"unclassified", context.Background(), errors.New("sensitive-fixture"), "preparation-source-unavailable"},
 	} {
-		if got := sourceFetchStep(tc.ctx, tc.err); got != tc.want {
+		stop := sourceError(tc.ctx, tc.err)
+		if !errors.Is(stop, ErrReview) {
+			t.Fatalf("%s: source stop no longer rejects", tc.name)
+		}
+		if got := preparationStage(stop); got != tc.want {
 			t.Fatalf("%s: got %q, want %q", tc.name, got, tc.want)
 		}
 	}

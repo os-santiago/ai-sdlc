@@ -1,0 +1,9 @@
+---
+# Restore or fill the Tekton Maven cache and seal the verification
+# dependency cache, each resolved from its live claim's volume.
+- name: Restore the evaluation caches
+  hosts: localhost
+  gather_facts: false
+  roles:
+    - common
+    - caches

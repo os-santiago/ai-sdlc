@@ -1,0 +1,2 @@
+2026-12-16T18:02:11.0000000Z [INFO] Running io.quarkus.sample.superheroes.villain.VillainResourceTest
+2026-12-16T18:12:11.0000000Z ##[error]The hosted runner: GitHub Actions 1000012345 lost communication with the server. Anything in your workflow that terminates the runner process, starves it for CPU/Memory, or blocks its network access can cause this error.

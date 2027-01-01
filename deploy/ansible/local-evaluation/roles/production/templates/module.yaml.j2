@@ -1,0 +1,479 @@
+{# One module and, when it declares database_service, its PostgreSQL,
+   adapted from quarkus-super-heroes' <module>/deploy/k8s/java25-kubernetes.yml
+   (a module without database_service gets no database, Secret, wait or
+   datasource environment, for example an application on in-memory H2):
+   no get-data init container (the
+   %prod profile drops and recreates the schema and loads import.sql, so every
+   rollout resets the demo data), OpenTelemetry off (no collector), images
+   pinned by digest, restricted Pod Security, the production node, a NodePort
+   (or, with ai_sdlc_production_exposure route, a ClusterIP Service behind an
+   OpenShift Route with edge TLS), and a database reachable only from its
+   application whose data lives on a PersistentVolumeClaim (kind: the
+   local-path class; OpenShift: selected or default class), so the schema and
+   data survive a recreated pod. With ai_sdlc_production_platform openshift:
+   no production node, no fixed UID, GID or fsGroup (restricted-v2 assigns the
+   namespace's) and a database image that runs as an arbitrary UID. The
+   application waits for its database in an init container (see the
+   Deployment), so the schema generation at startup finds it. #}
+{% set m = ai_sdlc_production_module %}
+{% set kind = ai_sdlc_production_platform == 'kind' %}
+{% set postgres_image = ai_sdlc_production_postgres_image if kind else ai_sdlc_production_openshift_postgres_image %}
+{# Each wait-for-database run gives up after this many seconds, inside the
+   role's rollout wait (ai_sdlc_production_rollout_seconds, 300 by default),
+   so a database that never comes up shows as Init:Error (the kubelet then
+   retries with back-off) rather than as a silent hang. #}
+{% set database_wait_seconds = 240 %}
+{% set db = m.database_service | default('') %}
+{% set ns = ai_sdlc_production_namespace %}
+{% set system = ai_sdlc_production_system %}
+{% if db %}
+# The claim preserves rows across database pod replacements while the
+# application stays up. A kind node reboot also restarts the application,
+# whose %prod profile drops and recreates the schema (#1258).
+# kind uses the local-path class. OpenShift uses the selected storage
+# class or the cluster default. Recreate keeps the ReadWriteOnce claim
+# singly attached.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ db }}-data
+  namespace: {{ ns }}
+  labels:
+    app.kubernetes.io/name: {{ db }}
+    app.kubernetes.io/component: database
+    app.kubernetes.io/part-of: ai-sdlc
+    system: {{ system | to_json }}
+spec:
+  accessModes: [ReadWriteOnce]
+{% if ai_sdlc_production_database_storage_class %}
+  storageClassName: {{ ai_sdlc_production_database_storage_class | to_json }}
+{% endif %}
+  resources:
+    requests:
+      storage: {{ ai_sdlc_production_database_storage }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ db }}
+  namespace: {{ ns }}
+  labels:
+    app.kubernetes.io/name: {{ db }}
+    app.kubernetes.io/part-of: ai-sdlc
+    system: {{ system | to_json }}
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: {{ db }}
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: postgres
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ db }}
+  namespace: {{ ns }}
+  labels:
+    app.kubernetes.io/name: {{ db }}
+    app.kubernetes.io/component: database
+    app.kubernetes.io/part-of: ai-sdlc
+    system: {{ system | to_json }}
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: {{ db }}
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: {{ db }}
+        app.kubernetes.io/component: database
+        system: {{ system | to_json }}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+{% if kind %}
+      nodeSelector:
+        kubernetes.io/hostname: {{ ai_sdlc_production_node_name }}
+{% endif %}
+      securityContext:
+        runAsNonRoot: true
+{% if kind %}
+        runAsUser: 70
+        runAsGroup: 70
+        fsGroup: 70
+{% endif %}
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: postgres
+          image: {{ postgres_image }}
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: POSTGRES_DB
+              value: {{ m.database }}
+            - name: POSTGRES_USER
+              value: {{ m.database_user }}
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ m.name }}-database
+                  key: password
+          ports:
+            - name: postgres
+              containerPort: 5432
+          readinessProbe:
+            exec:
+              command: [pg_isready, -q, -h, 127.0.0.1, -U, {{ m.database_user }}, -d, {{ m.database }}]
+            periodSeconds: 5
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: "1"
+              memory: 256Mi
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql
+            - name: run
+              mountPath: /var/run/postgresql
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: {{ db }}-data
+        - name: run
+          emptyDir:
+            sizeLimit: 16Mi
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
+---
+{% endif %}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ m.name | to_json }}
+  namespace: {{ ns }}
+  labels:
+    app.kubernetes.io/name: {{ m.name | to_json }}
+    app.kubernetes.io/part-of: ai-sdlc
+    system: {{ system | to_json }}
+spec:
+{% if ai_sdlc_production_exposure == 'route' %}
+  type: ClusterIP
+{% else %}
+  type: NodePort
+{% endif %}
+  selector:
+    app.kubernetes.io/name: {{ m.name | to_json }}
+  ports:
+    - name: http
+      port: {{ m.port }}
+      targetPort: http
+{% if ai_sdlc_production_exposure != 'route' %}
+      nodePort: {{ m.node_port }}
+{% endif %}
+---
+{% if ai_sdlc_production_exposure == 'route' %}
+# OpenShift: the router terminates TLS with the ingress controller's default
+# certificate and forwards plain HTTP to the Service; plain HTTP requests are
+# redirected. Without a host the router assigns <name>-<namespace>.<apps domain>.
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata:
+  name: {{ m.name | to_json }}
+  namespace: {{ ns }}
+  labels:
+    app.kubernetes.io/name: {{ m.name | to_json }}
+    app.kubernetes.io/part-of: ai-sdlc
+    system: {{ system | to_json }}
+spec:
+{% if ai_sdlc_production_route_host %}
+  host: {{ ai_sdlc_production_route_host }}
+{% endif %}
+  to:
+    kind: Service
+    name: {{ m.name | to_json }}
+    weight: 100
+  port:
+    targetPort: http
+  tls:
+    termination: edge
+    insecureEdgeTerminationPolicy: Redirect
+  wildcardPolicy: None
+---
+{% endif %}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ m.name | to_json }}
+  namespace: {{ ns }}
+  labels:
+    app.kubernetes.io/name: {{ m.name | to_json }}
+    app.kubernetes.io/component: application
+    app.kubernetes.io/part-of: ai-sdlc
+    system: {{ system | to_json }}
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: {{ m.name | to_json }}
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: {{ m.name | to_json }}
+        app.kubernetes.io/component: application
+        system: {{ system | to_json }}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 10
+{% if kind %}
+      nodeSelector:
+        kubernetes.io/hostname: {{ ai_sdlc_production_node_name }}
+{% endif %}
+      securityContext:
+        runAsNonRoot: true
+{% if kind %}
+        runAsUser: 185
+{% endif %}
+        seccompProfile:
+          type: RuntimeDefault
+{% if db %}
+      # rest-heroes (Hibernate Reactive) drops and recreates its schema only
+      # at startup and keeps running without it when the database refuses
+      # connections then (every request answers 500), so the application
+      # starts only once its database accepts TCP connections through the
+      # Service: the same path, Service and NetworkPolicy as the
+      # application (the pod's labels). pg_isready needs no password and
+      # writes nothing; the image is the database's own pinned image. The
+      # delivery controller patches only the application container's image,
+      # by name.
+      initContainers:
+        - name: wait-for-database
+          image: {{ postgres_image }}
+          imagePullPolicy: IfNotPresent
+          command: [sh, -c]
+          args:
+            - |
+              deadline=$(($(date +%s) + {{ database_wait_seconds }}))
+              until pg_isready -q -t 3 -h {{ db }} -p 5432 -d {{ m.database }} -U {{ m.database_user }}; do
+                if [ "$(date +%s)" -ge "$deadline" ]; then
+                  pg_isready -t 3 -h {{ db }} -p 5432 -d {{ m.database }} -U {{ m.database_user }} >&2
+                  echo "{{ db }} did not accept connections within {{ database_wait_seconds }}s" >&2
+                  exit 1
+                fi
+                sleep 2
+              done
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              cpu: 100m
+              memory: 64Mi
+{% endif %}
+      containers:
+        - name: {{ m.name | to_json }}
+          image: {{ ai_sdlc_production_module_image }}
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: KUBERNETES_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+{% if db and m.datasource == 'reactive' %}
+            - name: QUARKUS_DATASOURCE_REACTIVE_URL
+              value: postgresql://{{ db }}:5432/{{ m.database }}
+{% elif db %}
+            - name: QUARKUS_DATASOURCE_JDBC_URL
+              value: jdbc:postgresql://{{ db }}:5432/{{ m.database }}
+{% endif %}
+{% if db %}
+            - name: QUARKUS_DATASOURCE_USERNAME
+              value: {{ m.database_user }}
+            - name: QUARKUS_DATASOURCE_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ m.name }}-database
+                  key: password
+{% endif %}
+            # No OpenTelemetry collector runs in this namespace.
+            - name: QUARKUS_OTEL_SDK_DISABLED
+              value: "true"
+          ports:
+            - name: http
+              containerPort: {{ m.port }}
+          startupProbe:
+            httpGet:
+              path: /q/health/started
+              port: http
+            periodSeconds: 5
+            failureThreshold: 60
+          readinessProbe:
+            httpGet:
+              path: /q/health/ready
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 5
+          # Liveness through the module's API (its smoke path): the schema
+          # is created only at startup, so an application left without
+          # tables — the database's claim lost or emptied underneath it —
+          # answers 500 until restarted; the kubelet restarts it and it
+          # recreates the schema (#1256). With the claim this is the rare
+          # fallback, not the node-reboot path. The path is the role's smoke
+          # path: changing a module's API smoke path requires re-running the
+          # role.
+          livenessProbe:
+            httpGet:
+              path: {{ m.smoke }}
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 6
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: "2"
+              memory: 768Mi
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 256Mi
+---
+{% if ai_sdlc_production_exposure == 'route' %}
+# The application answers on its port only to the OpenShift router (Route,
+# smoke checks from the host) and to the delivery controller (its in-cluster
+# smoke checks and soak), and may reach only cluster DNS{{ ' and its own database' if db else '' }}.
+{% else %}
+# The application answers on its port from anywhere (NodePort, smoke
+# checks) and may reach only cluster DNS{{ ' and its own database' if db else '' }}.
+{% endif %}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ m.name | to_json }}
+  namespace: {{ ns }}
+  labels:
+    app.kubernetes.io/part-of: ai-sdlc
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: {{ m.name | to_json }}
+  policyTypes: [Ingress, Egress]
+  ingress:
+{% if ai_sdlc_production_exposure == 'route' %}
+    - from:
+        # The router's namespace: the policy-group label (OpenShift SDN and
+        # router pods on the pod network) and the OVN-Kubernetes ingress
+        # policy group (which also covers host-network routers).
+        - namespaceSelector:
+            matchLabels:
+              network.openshift.io/policy-group: ingress
+        - namespaceSelector:
+            matchLabels:
+              policy-group.network.openshift.io/ingress: ""
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ ai_sdlc_production_controller_namespace }}
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/component: delivery-controller
+      ports:
+        - protocol: TCP
+          port: {{ m.port }}
+{% else %}
+    - ports:
+        - protocol: TCP
+          port: {{ m.port }}
+{% endif %}
+  egress:
+{% if db %}
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: {{ db }}
+      ports:
+        - protocol: TCP
+          port: 5432
+{% endif %}
+{% if ai_sdlc_production_exposure == 'route' %}
+    # OpenShift DNS pods listen on 5353 behind the dns-default Service.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: openshift-dns
+          podSelector:
+            matchLabels:
+              dns.operator.openshift.io/daemonset-dns: default
+      ports:
+        - protocol: UDP
+          port: 5353
+        - protocol: TCP
+          port: 5353
+{% else %}
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+{% endif %}
+{% if db %}
+---
+# The database accepts only its application and reaches nothing (Egress
+# without rules).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ db }}
+  namespace: {{ ns }}
+  labels:
+    app.kubernetes.io/part-of: ai-sdlc
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: {{ db }}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: {{ m.name | to_json }}
+      ports:
+        - protocol: TCP
+          port: 5432
+{% endif %}

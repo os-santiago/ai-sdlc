@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/authority"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/project"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -18,7 +19,7 @@ import (
 )
 
 func writerPlan() TreePlan {
-	return TreePlan{Repository: "os-santiago/homedir", Request: TreeRequest{BaseTree: strings.Repeat("a", 40), Tree: []TreeEntry{{verification.LocaleSource, "100644", "blob", "source"}, {verification.LocaleNewTest, "100644", "blob", "test"}}}, ExpectedTreeSHA: strings.Repeat("b", 40), Branch: "ai-sdlc/issue-1581-" + strings.Repeat("c", 32), CommitMessage: "fix(ai-sdlc): address issue #1581 [skip release]"}
+	return TreePlan{Repository: "os-santiago/homedir", Request: TreeRequest{BaseTree: strings.Repeat("a", 40), Tree: []TreeEntry{{verification.LocaleSource, "100644", "blob", "source"}, {verification.LocaleNewTest, "100644", "blob", "test"}}}, ExpectedTreeSHA: strings.Repeat("b", 40), Branch: "ai-sdlc/issue-1581-" + strings.Repeat("c", 32), CommitMessage: "fix(ai-sdlc): address issue #1581 [skip release]", CommitIdentity: project.DefaultCommitIdentity}
 }
 func writerFixture(t *testing.T, handler http.HandlerFunc) (*Writer, *httptest.Server) {
 	t.Helper()
@@ -34,8 +35,9 @@ func writerFixture(t *testing.T, handler http.HandlerFunc) (*Writer, *httptest.S
 }
 func TestPublisherFinitePlanThroughActualTLS(t *testing.T) {
 	p := writerPlan()
-	source, commit := strings.Repeat("d", 40), strings.Repeat("e", 40)
+	source := strings.Repeat("d", 40)
 	now := time.Now().UTC().Truncate(time.Second)
+	commit := commitSHA(commitBody(p.CommitMessage, p.ExpectedTreeSHA, source, p.CommitIdentity, now))
 	var calls atomic.Int32
 	fences := 0
 	var expectedDigest atomic.Value
@@ -64,7 +66,7 @@ func TestPublisherFinitePlanThroughActualTLS(t *testing.T) {
 			b, _ := json.Marshal(raw)
 			var c commitRequest
 			json.Unmarshal(b, &c)
-			if c.Tree != p.ExpectedTreeSHA || len(c.Parents) != 1 || c.Parents[0] != source || !strings.Contains(c.Message, "[skip release]") || !strings.Contains(c.Message, "Signed-off-by: Sergio Canales <sergio.canales.e@gmail.com>") || c.Author.Name != "Sergio Canales" || c.Author.Email != "sergio.canales.e@gmail.com" || c.Author != c.Committer {
+			if c.Tree != p.ExpectedTreeSHA || len(c.Parents) != 1 || c.Parents[0] != source || !strings.Contains(c.Message, "[skip release]") || !strings.HasSuffix(c.Message, "\n\nSigned-off-by: ai-sdlc[bot] <noreply@ai-sdlc.invalid>\n") || c.Author.Name != "ai-sdlc[bot]" || c.Author.Email != "noreply@ai-sdlc.invalid" || c.Author != c.Committer {
 				t.Error("commit identity or scope changed")
 			}
 			json.NewEncoder(w).Encode(map[string]any{"sha": commit, "message": c.Message, "tree": map[string]string{"sha": c.Tree}, "parents": []any{map[string]string{"sha": source}}, "author": c.Author, "committer": c.Committer})
@@ -152,7 +154,7 @@ func TestPublisherAmbiguousResponsesNeverRetryOrLeak(t *testing.T) {
 				}
 				return nil
 			}
-			if _, e := w.CreateTree(context.Background(), fence, writerPlan()); e != ErrPublication {
+			if _, e := w.CreateTree(context.Background(), fence, writerPlan()); !errors.Is(e, ErrPublication) {
 				t.Fatal("unsafe response yielded receipt", e)
 			}
 			if calls.Load() != 1 || target.Load() != 0 {
@@ -217,11 +219,165 @@ func TestSaferusWriterBindsRepositoryAndFinitePaths(t *testing.T) {
 		copy := p
 		copy.Request.Tree = append([]TreeEntry{}, p.Request.Tree...)
 		mutate(&copy)
-		if _, err := w.CreateTree(context.Background(), fence, copy); err != ErrPublication {
+		if _, err := w.CreateTree(context.Background(), fence, copy); !errors.Is(err, ErrPublication) {
 			t.Fatal("scope escaped")
 		}
 	}
 	if calls.Load() != 1 {
 		t.Fatal("invalid plan reached network")
+	}
+}
+
+func TestIssueReferenceClosesOnlyManifestIssues(t *testing.T) {
+	for repository, want := range map[string]string{
+		project.Homedir:              "Refs #7",
+		project.Saferus:              "Refs #7",
+		"os-santiago/ai-sdlc-sample": "Closes #7",
+	} {
+		if got := IssueReference(repository, 7); got != want {
+			t.Fatalf("%s: %q", repository, got)
+		}
+	}
+}
+
+// A stopped write names a bounded class so an operator can tell a refusal by
+// the forge from a lost connection or a response that is not the plan. The
+// error stays ErrPublication, and no response text reaches it.
+func TestPublisherStopClassIsBoundedAndCarriesNoResponse(t *testing.T) {
+	for scenario, want := range map[string]string{"unprocessable": "status-422", "server": "status-503", "teapot": "status-4xx", "lost-reply": StopTransport, "duplicate": StopResponse, "wrong-tree": StopMismatch, "revoked-after": StopFence} {
+		t.Run(scenario, func(t *testing.T) {
+			w, _ := writerFixture(t, func(w http.ResponseWriter, r *http.Request) {
+				switch scenario {
+				case "unprocessable":
+					w.WriteHeader(422)
+					w.Write([]byte(`{"message":"secret-provider-response"}`))
+				case "server":
+					w.WriteHeader(503)
+				case "teapot":
+					w.WriteHeader(418)
+				case "lost-reply":
+					conn, _, _ := w.(http.Hijacker).Hijack()
+					conn.Close()
+				case "duplicate":
+					w.WriteHeader(201)
+					w.Write([]byte(`{"sha":"` + strings.Repeat("b", 40) + `","sha":"` + strings.Repeat("a", 40) + `"}`))
+				case "wrong-tree":
+					w.WriteHeader(201)
+					w.Write([]byte(`{"sha":"` + strings.Repeat("a", 40) + `"}`))
+				default:
+					w.WriteHeader(201)
+					w.Write([]byte(`{"sha":"` + writerPlan().ExpectedTreeSHA + `"}`))
+				}
+			})
+			fences := 0
+			fence := func(context.Context, string) error {
+				fences++
+				if scenario == "revoked-after" && fences == 2 {
+					return errors.New("revoked")
+				}
+				return nil
+			}
+			_, e := w.CreateTree(context.Background(), fence, writerPlan())
+			if !errors.Is(e, ErrPublication) || StopClass(e) != want || strings.Contains(e.Error(), "secret") {
+				t.Fatal("stop class", StopClass(e), want, e)
+			}
+		})
+	}
+	if StopClass(ErrPublication) != "" {
+		t.Fatal("an unclassified refusal gained a class")
+	}
+}
+
+// Issue #1265: a 201 that is the planned pull request in every field except
+// its base SHA, which is a valid other commit, is a known effect (main moved
+// after the source was read): the writer returns the created pull request
+// with StopBaseMoved. The base SHA alone is relaxed, and only to a valid
+// commit SHA: any other difference, alone or with a moved base, and a lost
+// authority after the response stay exactly as strict as before.
+func TestCreatePullRequestOnAMovedBase(t *testing.T) {
+	p := writerPlan()
+	source, moved, commit := strings.Repeat("d", 40), strings.Repeat("9", 40), strings.Repeat("e", 40)
+	base := func(sha string) func(map[string]any) {
+		return func(v map[string]any) { v["base"].(map[string]any)["sha"] = sha }
+	}
+	both := func(edits ...func(map[string]any)) func(map[string]any) {
+		return func(v map[string]any) {
+			for _, edit := range edits {
+				edit(v)
+			}
+		}
+	}
+	movedBase := base(moved)
+	for name, c := range map[string]struct {
+		edit       func(map[string]any)
+		revoked    bool
+		class      string
+		number     int
+		baseSHA    string
+		noResponse bool
+	}{
+		"exact":          {edit: func(map[string]any) {}, number: 1600, baseSHA: source},
+		"moved":          {edit: movedBase, class: StopBaseMoved, number: 1600, baseSHA: moved},
+		"base-not-a-sha": {edit: base("main"), class: StopMismatch},
+		"base-uppercase": {edit: base(strings.Repeat("A", 40)), class: StopMismatch},
+		"base-empty":     {edit: base(""), class: StopMismatch},
+		"moved-head-sha": {edit: both(movedBase, func(v map[string]any) { v["head"].(map[string]any)["sha"] = strings.Repeat("7", 40) }), class: StopMismatch},
+		"moved-head-ref": {edit: both(movedBase, func(v map[string]any) { v["head"].(map[string]any)["ref"] = "other" }), class: StopMismatch},
+		"moved-head-repo": {edit: both(movedBase, func(v map[string]any) {
+			v["head"].(map[string]any)["repo"] = map[string]string{"full_name": "someone/homedir"}
+		}), class: StopMismatch},
+		"moved-base-ref": {edit: both(movedBase, func(v map[string]any) { v["base"].(map[string]any)["ref"] = "release" }), class: StopMismatch},
+		"moved-base-repo": {edit: both(movedBase, func(v map[string]any) {
+			v["base"].(map[string]any)["repo"] = map[string]string{"full_name": "someone/homedir"}
+		}), class: StopMismatch},
+		"moved-state":       {edit: both(movedBase, func(v map[string]any) { v["state"] = "closed" }), class: StopMismatch},
+		"moved-draft":       {edit: both(movedBase, func(v map[string]any) { v["draft"] = true }), class: StopMismatch},
+		"moved-url":         {edit: both(movedBase, func(v map[string]any) { v["html_url"] = "https://github.com/os-santiago/homedir/pull/1601" }), class: StopMismatch},
+		"moved-number":      {edit: both(movedBase, func(v map[string]any) { v["number"] = 0 }), class: StopMismatch},
+		"base-ref-alone":    {edit: func(v map[string]any) { v["base"].(map[string]any)["ref"] = "release" }, class: StopMismatch},
+		"moved-revoked":     {edit: movedBase, revoked: true, class: StopFence},
+		"moved-server-fail": {noResponse: true, class: "status-503"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var calls atomic.Int32
+			w, _ := writerFixture(t, func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				if r.URL.Path != "/repos/os-santiago/homedir/pulls" {
+					t.Error("unexpected endpoint", r.URL.Path)
+				}
+				if c.noResponse {
+					w.WriteHeader(503)
+					return
+				}
+				repo := map[string]string{"full_name": "os-santiago/homedir"}
+				body := map[string]any{"number": 1600, "state": "open", "draft": false, "html_url": "https://github.com/os-santiago/homedir/pull/1600",
+					"head": map[string]any{"ref": p.Branch, "sha": commit, "repo": repo}, "base": map[string]any{"ref": "main", "sha": source, "repo": repo}}
+				c.edit(body)
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(201)
+				json.NewEncoder(w).Encode(body)
+			})
+			fences := 0
+			fence := func(context.Context, string) error {
+				fences++
+				if c.revoked && fences == 2 {
+					return errors.New("revoked")
+				}
+				return nil
+			}
+			pr, e := w.CreatePullRequest(context.Background(), fence, p, source, commit, strings.Repeat("f", 64))
+			if calls.Load() != 1 || StopClass(e) != c.class || (e != nil) != (c.class != "") {
+				t.Fatal("class", StopClass(e), e)
+			}
+			if e != nil && !errors.Is(e, ErrPublication) {
+				t.Fatal("a stop is not ErrPublication", e)
+			}
+			if pr.Number != c.number || pr.BaseSHA != c.baseSHA || (c.number > 0 && (pr.HeadSHA != commit || pr.Branch != p.Branch || pr.URL != "https://github.com/os-santiago/homedir/pull/1600")) || (c.number == 0 && pr != (PublishedPullRequest{})) {
+				t.Fatal("created pull request", pr)
+			}
+		})
+	}
+	if StopError(StopBaseMoved) == nil || StopClass(StopError(StopBaseMoved)) != StopBaseMoved {
+		t.Fatal("base-moved class not reproducible by a transport double")
 	}
 }

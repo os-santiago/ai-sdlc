@@ -22,6 +22,19 @@ import (
 
 var ErrGate = errors.New("merge gate observation unavailable or denied")
 
+// ErrClosed reports that the expected pull request was closed without being
+// merged. It is an observation, not a fault: the publication cannot merge
+// until its issue is re-delivered (or the pull request is reopened).
+var ErrClosed = errors.New("merge gate observed the pull request closed")
+
+// ErrMergedOutside reports that the expected pull request was merged by
+// something other than the merge controller.
+var ErrMergedOutside = errors.New("merge gate observed the pull request merged outside the controller")
+
+// ErrManifest refuses a merge policy whose project manifest is not the one
+// the authorizing policy binds (another policy load's, or none).
+var ErrManifest = errors.New("merge gate manifest is not the one the authorizing policy binds")
+
 type Client struct {
 	token, base, repository string
 	http                    *http.Client
@@ -46,6 +59,19 @@ func New(credential forge.Credential) (*Client, error) {
 // points expose no caller-controlled URL/query. More than one page fails closed;
 // no unseen review, check or ruleset is silently omitted from a ready result.
 func (c *Client) read(ctx context.Context, path string, body []byte, out any) error {
+	if c.readBounded(ctx, path, body, out) != nil {
+		return ErrGate
+	}
+	return nil
+}
+
+// errTooLarge is readBounded's refusal of a response over maxResponseBytes,
+// so a caller can split a request instead of failing the whole read.
+var errTooLarge = errors.New("merge gate response too large")
+
+const maxResponseBytes = 2 * 1024 * 1024
+
+func (c *Client) readBounded(ctx context.Context, path string, body []byte, out any) error {
 	method := http.MethodGet
 	if body != nil {
 		method = http.MethodPost
@@ -67,11 +93,17 @@ func (c *Client) read(ctx context.Context, path string, body []byte, out any) er
 		return ErrGate
 	}
 	defer response.Body.Close()
-	if response.StatusCode != 200 || response.ContentLength > 2*1024*1024 || response.Header.Get("Content-Encoding") != "" || response.Header.Get("Link") != "" {
+	if response.StatusCode != 200 || response.Header.Get("Content-Encoding") != "" || response.Header.Get("Link") != "" {
 		return ErrGate
 	}
-	raw, e := io.ReadAll(io.LimitReader(response.Body, 2*1024*1024+1))
-	if e != nil || len(raw) == 0 || len(raw) > 2*1024*1024 || !utf8.Valid(raw) || ctx.Err() != nil {
+	if response.ContentLength > maxResponseBytes {
+		return errTooLarge
+	}
+	raw, e := io.ReadAll(io.LimitReader(response.Body, maxResponseBytes+1))
+	if e == nil && len(raw) > maxResponseBytes && ctx.Err() == nil {
+		return errTooLarge
+	}
+	if e != nil || len(raw) == 0 || !utf8.Valid(raw) || ctx.Err() != nil {
 		return ErrGate
 	}
 	var untyped any

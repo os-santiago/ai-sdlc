@@ -1,0 +1,16 @@
+# Runs ai-sdlc-duckdns.service shortly after boot and every 5 minutes
+# (development only; issue #1163).
+# Guide: docs/operations/remote-model-bridge.md#optional-duckdns-updater
+
+[Unit]
+Description=AI-SDLC remote model bridge: DuckDNS address update every 5 minutes (development only)
+Documentation=https://github.com/os-santiago/ai-sdlc/blob/main/docs/operations/remote-model-bridge.md
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=5min
+RandomizedDelaySec=30s
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target

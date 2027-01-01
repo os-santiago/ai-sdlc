@@ -62,15 +62,34 @@ var operations = map[string][2]string{
 	"verify-artifact":    {"worker", "verifier"},
 	"repair-candidate":   {"verifier", "orchestrator"},
 	"stop-rejected-work": {"verifier", "orchestrator"},
-	"publish-candidate":  {"verifier", "release-manager"},
-	"merge-publication":  {"release-manager", "release-manager"},
-	"build-merged":       {"release-manager", "build-controller"},
-	"verify-built":       {"build-controller", "verifier"},
-	"promote-artifact":   {"verifier", "release-manager"},
-	"record-release":     {"release-manager", "orchestrator"},
-	"deploy-release":     {"release-manager", "deployer"},
-	"record-deployment":  {"deployer", "release-manager"},
-	"record-production":  {"release-manager", "orchestrator"},
+	// External review repair: the release manager hands a recorded round to
+	// the orchestrator, which derives it into one child generation.
+	"repair-external-review": {"release-manager", "orchestrator"},
+	"publish-candidate":      {"verifier", "release-manager"},
+	"merge-publication":      {"release-manager", "release-manager"},
+	"build-merged":           {"release-manager", "build-controller"},
+	"verify-built":           {"build-controller", "verifier"},
+	"promote-artifact":       {"verifier", "release-manager"},
+	"record-release":         {"release-manager", "orchestrator"},
+	"deploy-release":         {"release-manager", "deployer"},
+	"record-deployment":      {"deployer", "release-manager"},
+	"record-production":      {"release-manager", "orchestrator"},
+}
+
+// KnownOperation reports whether name is in the finite operation catalog, so
+// diagnostics can name an operation without echoing request text.
+func KnownOperation(name string) bool {
+	_, ok := operations[name]
+	return ok
+}
+
+// OperationNames returns the operation catalog in no particular order.
+func OperationNames() []string {
+	names := make([]string, 0, len(operations))
+	for name := range operations {
+		names = append(names, name)
+	}
+	return names
 }
 
 // A reviewed policy may tighten these floors, never lower them. Risk, checks
@@ -79,9 +98,10 @@ var floors = map[string]string{
 	"admit-issue": "shadow", "plan-admission": "shadow",
 	"execute-work": "auto-pr", "record-attempt": "auto-pr",
 	"verify-artifact": "auto-pr", "publish-candidate": "auto-pr",
-	"repair-candidate":   "auto-pr",
-	"stop-rejected-work": "auto-pr",
-	"record-release":     "auto-pr", "deploy-release": "auto-deploy",
+	"repair-candidate":       "auto-pr",
+	"stop-rejected-work":     "auto-pr",
+	"repair-external-review": "auto-merge-low",
+	"record-release":         "auto-pr", "deploy-release": "auto-deploy",
 	"merge-publication": "auto-merge-low",
 	"record-deployment": "auto-deploy",
 	"record-production": "auto-deploy",
@@ -91,9 +111,10 @@ var eventTypes = map[string]string{
 	"admit-issue": "IssueObserved", "plan-admission": "IssueAdmissionDecided",
 	"execute-work": "WorkItemReady", "record-attempt": "ImplementationAttemptDecided",
 	"verify-artifact": "CandidateProduced", "publish-candidate": "CandidateVerified",
-	"repair-candidate":   "CandidateRepairRequested",
-	"stop-rejected-work": "RejectedWorkStopped",
-	"record-release":     "ReleaseGateDecided", "deploy-release": "ReleaseReady",
+	"repair-candidate":       "CandidateRepairRequested",
+	"stop-rejected-work":     "RejectedWorkStopped",
+	"repair-external-review": "ExternalReviewRepairRequested",
+	"record-release":         "ReleaseGateDecided", "deploy-release": "ReleaseReady",
 	"merge-publication": "PublicationMergeRequested",
 	"record-deployment": "DeploymentVerified",
 	"record-production": "ProductionCompleted",
@@ -147,14 +168,27 @@ func ParsePolicy(raw []byte) (Policy, error) {
 	return p, nil
 }
 
+// ValidRepository reports whether repository is an owner/name scope the
+// policy admits (for example example/.github). Every component that accepts
+// the policy's repository checks it with this one function.
+func ValidRepository(repository string) bool {
+	if !repositoryPattern.MatchString(repository) {
+		return false
+	}
+	for _, part := range strings.Split(repository, "/") {
+		if part == "" || part == "." || part == ".." || strings.ContainsAny(part, "\\? #\n\r\t:") {
+			return false
+		}
+	}
+	return true
+}
+
 func (p Policy) Validate() error {
 	if p.Version != "1" || !repositoryPattern.MatchString(p.Repository) || !environmentPattern.MatchString(p.Environment) {
 		return errors.New("unsupported policy version or missing repository/environment")
 	}
-	for _, part := range strings.Split(p.Repository, "/") {
-		if part == "" || part == "." || part == ".." || strings.ContainsAny(part, "\\? #\n\r\t:") {
-			return errors.New("invalid repository scope")
-		}
+	if !ValidRepository(p.Repository) {
+		return errors.New("invalid repository scope")
 	}
 	if _, ok := levels[p.Autonomy]; !ok {
 		return errors.New("unknown autonomy ceiling")

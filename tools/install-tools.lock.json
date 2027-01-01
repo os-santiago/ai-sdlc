@@ -17,5 +17,11 @@
     "url": "https://dl.k8s.io/release/v1.35.8/bin/linux/amd64/kubectl",
     "sha256": "874d5e72dbb819f43cff16bcd1e4f8bac5b7f2361fe1e55049b0a6c676fb0cbf",
     "binarySha256": "874d5e72dbb819f43cff16bcd1e4f8bac5b7f2361fe1e55049b0a6c676fb0cbf"
+  },
+  "cosign": {
+    "version": "3.1.6",
+    "url": "https://github.com/sigstore/cosign/releases/download/v3.1.6/cosign-linux-amd64",
+    "sha256": "318a99ade4156a0c4113aa983b46c0a0830fa7896a096c63121ee47b610a94c6",
+    "binarySha256": "318a99ade4156a0c4113aa983b46c0a0830fa7896a096c63121ee47b610a94c6"
   }
 }

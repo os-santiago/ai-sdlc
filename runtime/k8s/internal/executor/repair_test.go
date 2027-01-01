@@ -58,7 +58,15 @@ func TestRepairAssignmentBindsParentTreeAndExactFeedback(t *testing.T) {
 	if _, err := ParseAssignment(raw, workspacebundle.Digest(raw), now); err != nil {
 		t.Fatal(err)
 	}
-	for _, mutate := range []func(*Assignment){func(a *Assignment) { a.Attempt = 1 }, func(a *Assignment) { a.Attempt = 3 },
+	// Attempt 3 is the per-kind budget's second repair (issue #1876); the
+	// generation profile bounds it (RepairAllowed), the assignment admits it.
+	third := a
+	third.Attempt = 3
+	raw, _ = json.Marshal(third)
+	if _, err := ParseAssignment(raw, workspacebundle.Digest(raw), now); err != nil {
+		t.Fatal("second repair refused", err)
+	}
+	for _, mutate := range []func(*Assignment){func(a *Assignment) { a.Attempt = 1 }, func(a *Assignment) { a.Attempt = 4 },
 		func(a *Assignment) { a.TreeSHA256 = a.Repair.Reference.OriginalTreeSHA256 }, func(a *Assignment) { a.Repair.Feedback += "new text" },
 		func(a *Assignment) { a.Repair.RemainingCalls = 0 }, func(a *Assignment) { a.Repair.Reference.ParentReviewID = "unbound" }} {
 		copy := a
@@ -91,7 +99,7 @@ func TestRepairWorkloadKeepsToolAndCallLimitsIndependent(t *testing.T) {
 		a.TreeSHA256 = a.Repair.Reference.ParentTreeSHA256
 		a.ProfileSHA256 = workspacebundle.Digest(profile)
 		assignment, _ := json.Marshal(a)
-		workload, err := Compile("fixture", image, image, assignment, profile, adev, now)
+		workload, err := Compile("fixture", image, image, DefaultRuntimeClass, assignment, profile, adev, now)
 		if err != nil {
 			t.Fatal("independent bounds rejected", err)
 		}
@@ -103,7 +111,7 @@ func TestRepairWorkloadKeepsToolAndCallLimitsIndependent(t *testing.T) {
 		profile, _ = json.Marshal(p)
 		a.ProfileSHA256 = workspacebundle.Digest(profile)
 		assignment, _ = json.Marshal(a)
-		if _, err = Compile("fixture", image, image, assignment, profile, adev, now); err == nil {
+		if _, err = Compile("fixture", image, image, DefaultRuntimeClass, assignment, profile, adev, now); err == nil {
 			t.Fatal("repair without original opt-in")
 		}
 	}

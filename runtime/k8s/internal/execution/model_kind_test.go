@@ -84,7 +84,9 @@ func TestRealLifecycleModelFixture(t *testing.T) {
  GRANT UPDATE(reserved_calls,reserved_input_bytes,reserved_output_bytes) ON model_allocations TO aisdlc_worker;
  GRANT UPDATE ON model_calls TO aisdlc_worker;
  GRANT SELECT ON execution_repairs,repair_model_budgets,review_repair_handoffs,review_feedback TO aisdlc_worker;
- GRANT UPDATE(reserved_calls,reserved_input_bytes,reserved_output_bytes,state,stop_reason) ON repair_model_budgets TO aisdlc_worker`)
+ GRANT UPDATE(reserved_calls,reserved_input_bytes,reserved_output_bytes,state,stop_reason) ON repair_model_budgets TO aisdlc_worker;
+ GRANT SELECT ON external_repair_executions,external_repair_model_budgets,external_review_rounds TO aisdlc_worker;
+ GRANT UPDATE(reserved_calls,reserved_input_bytes,reserved_output_bytes,state,stop_reason) ON external_repair_model_budgets TO aisdlc_worker`)
 	if err != nil {
 		t.Fatal("fixture-only grants")
 	}
@@ -101,7 +103,7 @@ func TestRealLifecycleModelFixture(t *testing.T) {
 		in, e := load(ctx)
 		return in, input.Placement, e
 	}
-	workload, err := executor.Compile(input.Placement.Namespace, input.Placement.WorkerImage, input.Placement.MailboxImage, prepared.Assignment(), prepared.Profile(), prepared.ADev(), time.Now())
+	workload, err := executor.Compile(input.Placement.Namespace, input.Placement.WorkerImage, input.Placement.MailboxImage, input.Placement.SandboxRuntimeClass(), prepared.Assignment(), prepared.Profile(), prepared.ADev(), time.Now())
 	if err != nil {
 		t.Fatal("fixed workload plan")
 	}
@@ -188,7 +190,7 @@ func TestRealLifecycleModelFixture(t *testing.T) {
 			t.Fatal(e)
 		}
 	}
-	captured, err := RunController(ctx, f.db, loader, prepared, client, provider, func(context.Context) (ModelPolicy, error) {
+	captured, err := RunController(ctx, f.db, loader, prepared, client, podtransport.RuntimeClassAdmission{}, provider, func(context.Context) (ModelPolicy, error) {
 		return ModelPolicy{Limits: limits, ResponseLimit: 32 * 1024}, nil
 	})
 	if input.Scenario == "provider-failure" || input.Scenario == "cancel-provider" || strings.HasPrefix(input.Scenario, "no-change") {
@@ -203,7 +205,7 @@ func TestRealLifecycleModelFixture(t *testing.T) {
 				t.Fatal("no-change exchange exceeded budget or left uncertain calls", "calls", expectedCalls, "handedOff", f.Count(t, `SELECT count(*) FROM model_calls WHERE state='completed' AND response_handed_off_at IS NOT NULL`), "stage", DiagnosticStage(err), "exit", code, "recorded", recorded)
 			}
 			var failure ControllerError
-			if !errors.As(err, &failure) || failure.Stage != "worker-exit" {
+			if !errors.As(err, &failure) || failure.Stage != GenerationNoChangeStage {
 				t.Fatal("unexpected no-change rejection", err)
 			}
 			code, recorded := WorkerFailureDiagnostic(err)

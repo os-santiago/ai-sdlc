@@ -1,0 +1,101 @@
+---
+# The production baseline of the delivery demo, in order: inputs, cluster
+# ownership, the push credential, the registry, the production node's
+# containerd mapping, the runtime base image, the bootstrap images and the
+# modules, then a smoke check from this host. Every step is idempotent: a
+# rerun keeps the credential, the base image and the images the Deployments
+# run (ai_sdlc_production_rebuild builds new ones). On OpenShift
+# (ai_sdlc_production_platform), tasks/openshift.yml replaces the kind steps:
+# the installation record, the base image seeded into the integrated
+# registry and the project manifest for it.
+- name: Validate the production inputs and derive the paths
+  ansible.builtin.include_tasks: validate.yml
+
+- name: Check cluster ownership
+  ansible.builtin.include_role:
+    name: common
+    tasks_from: ownership
+  when: ai_sdlc_production_platform == 'kind'
+
+- name: Check OpenShift cluster ownership and bind the recorded context
+  ansible.builtin.include_role:
+    name: common
+    tasks_from: openshift-ownership
+  when: ai_sdlc_production_platform == 'openshift'
+
+# Check every database before either platform writes state. Only select the data
+# volume because run and tmp still use emptyDir on persistent installs.
+- name: Read the current database data volumes
+  ansible.builtin.command:
+    argv: >-
+      {{ ai_sdlc_kubectl + ['get', 'deployment', item.database_service, '-n', ai_sdlc_production_namespace,
+                            '--ignore-not-found', '-o', 'jsonpath={.spec.template.spec.volumes[?(@.name=="data")]}'] }}
+  changed_when: false
+  register: ai_sdlc_production_data_volumes
+  loop: "{{ ai_sdlc_production_modules | selectattr('database_service', 'defined') | list }}"
+  loop_control:
+    label: "{{ item.database_service }}"
+
+- name: Protect legacy databases before switching to persistent storage
+  ansible.builtin.assert:
+    that:
+      - item.stdout == '' or 'emptyDir' not in (item.stdout | from_json) or ai_sdlc_production_db_legacy_reset is true
+    fail_msg: >-
+      {{ item.item.database_service }} uses emptyDir. Replacing its pod with a fresh claim
+      would permanently lose the existing rows. Back up all legacy databases first,
+      then set ai_sdlc_production_db_legacy_reset to boolean true for this run only.
+      See docs/operations/production-delivery.md.
+  loop: "{{ ai_sdlc_production_data_volumes.results }}"
+  loop_control:
+    label: "{{ item.item.database_service }}"
+
+- name: Check every database for retained storage without its Secret before bootstrap
+  ansible.builtin.include_tasks: database-guard.yml
+  loop: "{{ ai_sdlc_production_modules | selectattr('database_service', 'defined') | list }}"
+  loop_control:
+    loop_var: ai_sdlc_production_module
+    label: "{{ ai_sdlc_production_module.name }}"
+
+- name: Bootstrap on kind
+  ansible.builtin.include_tasks: kind.yml
+  when: ai_sdlc_production_platform == 'kind'
+
+- name: Bootstrap on OpenShift
+  ansible.builtin.include_tasks: openshift.yml
+  when: ai_sdlc_production_platform == 'openshift'
+
+- name: Create the production namespace
+  ansible.builtin.include_tasks: namespace.yml
+  vars:
+    ai_sdlc_production_namespace_name: "{{ ai_sdlc_production_namespace }}"
+
+- name: Reconcile the production default-deny policy
+  ansible.builtin.include_tasks: apply.yml
+  vars:
+    ai_sdlc_production_manifest: "{{ lookup('ansible.builtin.template', 'production.yaml.j2') }}"
+    ai_sdlc_production_manifest_name: production default-deny policy
+
+- name: Start the production URL list
+  ansible.builtin.set_fact:
+    ai_sdlc_production_urls: []
+
+- name: Deploy each module
+  ansible.builtin.include_tasks: module.yml
+  loop: "{{ ai_sdlc_production_modules }}"
+  loop_control:
+    loop_var: ai_sdlc_production_module
+    label: "{{ ai_sdlc_production_module.name }}"
+
+- name: Report the production Route URLs
+  ansible.builtin.debug:
+    msg: "{{ ai_sdlc_production_urls | map('join', ' -> ') | list }}"
+  when: ai_sdlc_production_exposure == 'route'
+
+- name: Report the production URLs
+  ansible.builtin.debug:
+    msg: >-
+      {{ ai_sdlc_production_modules | map(attribute='name')
+         | zip(ai_sdlc_production_modules | map(attribute='node_port')
+               | map('regex_replace', '^', 'http://' + ai_sdlc_production_node_ip + ':') | map('regex_replace', '$', '/'))
+         | map('join', ' -> ') | list }}
+  when: ai_sdlc_production_exposure == 'nodeport'

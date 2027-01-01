@@ -8,10 +8,19 @@ successful `containers` publication on `main`:
 python3 tools/install_images.py --run RUN_ID --revision FULL_COMMIT_SHA --output /tmp/reviewed-ai-sdlc-images
 ```
 
+To find the run and revision automatically (from the checkout, a release tag or
+a main commit) with the same verification, use `tools/install_images_auto.py`
+or `./install.sh local --images auto`; see
+[automatic image lock](../installation.md#automatic-image-lock).
+
 Use Python 3 on Linux and an authenticated `gh` CLI with read access to the
 repository's Actions artifacts. Both identifiers are explicit: the tool never
 selects an implicit latest build or accepts PR/build-branch artifacts. The output
-directory must be new. The command reads GitHub and writes local files only.
+directory must be new. The command reads GitHub, the registry and the Sigstore
+transparency log, and writes local files only.
+
+Before writing anything, it verifies each image's keyless signature (see
+[Signature verification](#signature-verification)).
 
 The resolver requires all nine component identity artifacts from the same
 successful push run, exact source revision, repository, workflow and platform.
@@ -21,12 +30,214 @@ fields. GitHub responses have a 1 MiB file limit, 30-second request limit and
 180-second overall work limit. Missing, duplicate, expired or mismatched
 artifacts fail before an installer lock is written.
 
+With `--include-console` the resolver also requires the
+`console-image-flow-console` artifact of the same run, verifies its signature
+with the others, and writes `console-images.json` beside the lock for
+`./install.sh local --flow-console`. The image lock itself is unchanged.
+
+With `--include-toolchain` the resolver also requires the toolchain image
+artifacts of the same run (`toolchain-image-playwright-java`), verifies their
+signatures with the others, and writes `toolchain-images.json`
+(`ai-sdlc.toolchain-images/v1`: the revision and each image as
+`quay.io/os-santiago/ai-sdlc@sha256:...`). Toolchain images run no ai-sdlc
+code. A project manifest references one as its `verification.image`; the
+installer does not read this file, and the image lock is unchanged. See
+[the Playwright Java toolchain image](project-manifest-installation.md#the-factory-playwright-java-toolchain-image).
+
+### Signature verification
+
+Before it writes any file, the resolver verifies the keyless signature of every
+resolved image digest (all nine, or up to sixteen with the `--include-*`
+options). On a push to `main`, the `images` job of `containers.yml` builds and
+pushes each image, records its digest, and generates a CycloneDX SBOM of that
+digest. It uploads the SBOM with its SHA-256 and size. The separate `sign` job
+is the only job that can request an OIDC token, and it runs no third-party
+action. It checks each SBOM's digest and size, then uses a checksum-pinned
+cosign to sign each digest and attest the SBOM to it. A GitHub OIDC token yields
+a short-lived Fulcio certificate, and the signature is recorded in the Rekor
+transparency log. No long-lived signing key exists. Tags are never signed or
+verified.
+
+The digest that `sign` signs comes from the `images` job's artifact in the same
+workflow run. The signature therefore attests "built and published by this
+workflow on `main` for this revision". It is not an independent measurement
+of the build.
+
+For each image the resolver runs the pinned cosign with:
+
+| Flag | Value |
+|---|---|
+| `--certificate-identity` | `https://github.com/os-santiago/ai-sdlc/.github/workflows/containers.yml@refs/heads/main` |
+| `--certificate-oidc-issuer` | `https://token.actions.githubusercontent.com` |
+| `--certificate-github-workflow-repository` | `os-santiago/ai-sdlc` |
+| `--certificate-github-workflow-ref` | `refs/heads/main` |
+| `--certificate-github-workflow-trigger` | `push` |
+| `--certificate-github-workflow-sha` | the requested revision |
+
+The image is addressed only as `quay.io/os-santiago/ai-sdlc@sha256:...`. A
+signature from another workflow, branch, trigger or revision does not verify.
+cosign 3.1.6 is pinned with its SHA-256 in
+[`install-tools.lock.json`](../../tools/install-tools.lock.json). The resolver
+fetches it into the same checksum-verified cache as `./install.sh tools`. It is
+never taken from `PATH`. Installation commands fetch only kind, helm and
+kubectl. `./install.sh tools` fetches all four.
+
+### The cosign pin
+
+The lock is the repository's only cosign version: the `containers`, `chart` and
+`release-bootstrap` workflows download the same URL and check the same SHA-256,
+and `security-log-sign` requests the same release from `sigstore/cosign-installer`
+(`test_install_images.py` fails on any other cosign pin in a workflow). The pin
+must stay at or above 3.1.6. Earlier releases are affected by
+[GHSA-fx35-mq7g-6g98](https://github.com/sigstore/cosign/security/advisories/GHSA-fx35-mq7g-6g98)
+(high, fixed in 3.1.3 and 2.6.5): `verify-blob` and `verify-blob-attestation`
+accept a legacy JSON bundle whose `cert` field holds a bare public key and then
+skip the `--certificate-identity` and `--certificate-oidc-issuer` checks. It
+does not affect `cosign verify` of images, but it affects the `verify-blob`
+check in `release-bootstrap`, the adopter checks in the quickstart and
+[security-log.md](../security-log.md), and the bootstrap check of
+`sigstore/cosign-installer` v4.1.2, which bootstraps with 3.0.6 (v4.1.4 uses 3.1.5).
+Earlier releases are also affected by the 2026-12-03 advisories fixed in
+3.1.6. One of them applies to the resolver directly:
+[GHSA-8984-84r5-8mvx](https://github.com/sigstore/cosign/security/advisories/GHSA-8984-84r5-8mvx)
+(`cosign verify` reported an image as signed when the trusted signer had
+attached only an attestation, such as the SBOM attestation `containers.yml`
+adds; the workflow signs before it attests, so a published digest is not
+expected to carry an attestation without a signature). The others are
+[GHSA-m887-h3mp-ww97](https://github.com/sigstore/cosign/security/advisories/GHSA-m887-h3mp-ww97),
+[GHSA-vv3j-mww7-7h5p](https://github.com/sigstore/cosign/security/advisories/GHSA-vv3j-mww7-7h5p)
+and [GHSA-2x42-5f92-cm4x](https://github.com/sigstore/cosign/security/advisories/GHSA-2x42-5f92-cm4x).
+
+To move the pin, take the SHA-256 of `cosign-linux-amd64` from the release's
+`cosign_checksums.txt` and check the binary's own Sigstore bundle with the
+currently pinned cosign before committing it:
+
+```bash
+V=v3.1.6
+base=https://github.com/sigstore/cosign/releases/download/$V
+curl -fsSLO "$base/cosign-linux-amd64" -O "$base/cosign-linux-amd64.sigstore.json" -O "$base/cosign_checksums.txt"
+grep ' cosign-linux-amd64$' cosign_checksums.txt && sha256sum cosign-linux-amd64
+cosign verify-blob cosign-linux-amd64 --bundle cosign-linux-amd64.sigstore.json \
+  --certificate-identity keyless@projectsigstore.iam.gserviceaccount.com \
+  --certificate-oidc-issuer https://accounts.google.com
+```
+
+Then update the lock (`version`, `url`, `sha256` and `binarySha256`, which are
+equal for this single binary), the `COSIGN_URL`/`COSIGN_SHA256` of each
+workflow, `cosign-release` in `security-log-sign.yml`, and `COSIGN_*` in
+`tools/install_bootstrap_release.py`. Before merging, run the resolver once
+against a recent signed `main` publication with the new binary, because cosign
+changes can alter verification or the `no signatures found` message that
+`ImageUnsigned` depends on.
+
+Observed on 2026-12-09 when moving from 3.0.6 to 3.1.6 (#1136): the 3.1.6
+binary matched `cosign_checksums.txt` and its bundle verified with both 3.0.6
+and 3.1.6 under the Sigstore release identity above. The resolver with 3.1.6
+verified all nine images of a `main` publication signed by the 3.0.6 workflow
+(`legacyAccepted: false`), `cosign verify-attestation --type cyclonedx`
+verified an SBOM attestation, and an image published before the signing
+cutover still failed with `no signatures found`. Every flag the workflows and
+the resolver pass (`sign --yes`, `attest --yes --type --predicate`,
+`sign-blob --yes --bundle`, `login --username --password-stdin`, and the
+`verify` certificate options) is present and not deprecated in 3.1.6.
+
+Verification fails closed. The first failure stops the resolver before it
+writes any file, and names the error and component:
+
+| Error | Meaning |
+|---|---|
+| `ImageUnsigned` | The registry holds no signature for the digest. cosign has no machine-readable status for this, so it is recognized from cosign's `no signatures found` message. Any other failure, including a changed message, is reported as `ImageSignatureRejected`, which is never treated as legacy. |
+| `ImageSignatureRejected` | A signature exists but does not match the expected identity, or verification could not complete (registry, Rekor or trust root unreachable). |
+| `ImageVerificationUnavailable` | A kind of `ImageSignatureRejected`: cosign kept failing on a transient network error (DNS lookup, connection refused or reset, timeout, 502/503/504, too many requests) while reaching the registry, Rekor or the trust root. Such a failure is verified again after 2, 5, 10 and 20 seconds, within 180 seconds for the image and the overall deadline, and only with at least 10 seconds left for the attempt. A message that also names a mismatch cause (for example `none of the expected identities`) is a plain `ImageSignatureRejected` and is never retried, nor is any other failure; cosign's `no matching signatures:` prefix alone is not a cause, since it also precedes a failed signature download. |
+| `ImageVerificationTimeout` | One attempt took more than 90 seconds, one image with its retries more than 180 seconds, or all images more than 900 seconds. |
+| `UnsignedLegacyNotEligible` | `--allow-unsigned-legacy` was passed for a revision that contains the signing cutover sentinel. |
+
+`evidence.json` records the expected identity and issuer and, per component,
+`verified` or `unsigned-legacy`.
+
+#### Publications from before signing
+
+Images published before the `sign` job existed are unsigned. The cutover is
+marked by a sentinel file versioned with the workflow,
+[`.github/image-signing-cutover`](../../.github/image-signing-cutover). A
+revision that contains it publishes signed images. A unit test fails if
+`containers.yml` signs and the sentinel is missing. The resolver reads the
+sentinel from the exact commit's Git tree through the GitHub API
+(`git/commits/<sha>`, then the root tree, then `.github`). The response must
+name the same commit, and truncated trees are rejected, so no branch or tag
+name can stand in for the revision.
+
+By default, the resolver refuses unsigned images. An operator may pass
+`--allow-unsigned-legacy` deliberately. If the revision contains the sentinel,
+the flag is refused (`UnsignedLegacyNotEligible`). Every revision from the
+cutover onward must therefore verify, and stripping signatures from the
+registry cannot downgrade a signed publication. For an older revision, each
+image is still checked. An unsigned image is recorded as `unsigned-legacy`; a
+signature that exists but does not verify is still rejected. Prefer a signed
+publication; the flag exists only to keep reviewed older locks reproducible.
+
+The upgrade tools resolve publications through the same library and always
+verify signatures (`resolve()` has no default for `verify`). They apply the
+same cutover without a flag: a revision with the sentinel must verify, and an
+older one may be unsigned but never carry an invalid signature. They target
+explicit, reviewed revisions, most of which predate signing.
+
+Not yet covered: the resolver does not check the SBOM attestation, and
+installation from an already-committed lock does not verify signatures.
+
 `images.lock.json` contains the six installed services and migrator, in the
 installer's existing schema. `evidence.json` also records the model-mailbox image and the optional verifier
 image. Verification mode requires the latter from the exact same publication.
 Review the generated lock and evidence in a focused PR, retaining the workflow
 URL and source revision. Commit the reviewed lock to
 `runtime/k8s/deploy/local/images.lock.json` and its public publication record.
+
+### Third-party tool images of the Tekton CI catalog
+
+The CI catalog's own tool images are not part of this lock. Each is pinned by
+digest in its Task, and `tools/tekton_ci_install.py` (`ci_manifests`) refuses
+any `image:` without one. The image pipeline's tools are:
+
+| Step of `oci-image-append` | Image | Pin |
+|---|---|---|
+| `layer` | the catalog's Maven image (GNU tar) | digest, shared with the Maven tasks |
+| `push` | `gcr.io/go-containerregistry/crane` (debug, BusyBox shell) | digest |
+| `sbom` | `ghcr.io/anchore/syft:v1.58.0-debug-nonroot` | tag and multi-arch index digest |
+| `normalize` | the catalog's Python image (Python standard library only) | digest, shared with `dependency-overlay-claim` |
+| `attach` | `ghcr.io/oras-project/oras:v1.5.0` | tag and multi-arch index digest |
+
+GitHub Actions does not use this image. The `sbom` workflow and the
+`containers` images job install Syft with `tools/ci_install_syft.py`, the only
+Syft pin in `.github` (a release asset with its SHA-256, checked by
+`tools/check_syft_pins.py`). Its docstring describes how to move that pin.
+The CI pin and the Tekton pin are versioned separately.
+
+To move the syft or oras pin, take the index digest of the new release tag
+(`skopeo inspect --format '{{.Digest}}' docker://ghcr.io/anchore/syft:<v>-debug-nonroot`),
+replace tag and digest in `task-oci-image-append.yaml`, and check before
+merging:
+
+- syft: run the `sbom` and `normalize` steps' scripts over an OCI layout of a
+  delivered Quarkus image twice (the [delivery SBOM](tekton-ci.md#delivery-sbom)
+  section lists the environment). The two documents must be identical,
+  CycloneDX 1.5 with the image as `metadata.component`, with `pkg:maven` and
+  `pkg:rpm` counts close to the previous version's. The
+  `ai-sdlc:maven:coordinates` counts the normalize step logs (from Quarkus
+  fast-jar names, left as syft inferred them) must be close too: the
+  correction depends on syft's property names (`syft:package:foundBy`,
+  `syft:location:0:path`, `syft:metadata:virtualPath`,
+  `syft:metadata:-:groupID`). syft changes its
+  catalogers between releases, so a changed count is a review item, not
+  noise. Read the release notes for new network lookups and turn them off in
+  the step's environment.
+- oras: `oras attach --help`, `discover --help` and `manifest fetch --help`
+  still list every flag the step and `tools/delivery_registry.py` pass
+  (`--artifact-type`, `--annotation`, `--format go-template`, `--template`,
+  `--no-tty`, `--plain-http`, `--insecure`, `--registry-config`,
+  `login --password-stdin`), and an attach to an OCI layout (`--oci-layout`)
+  twice gives the same referrer digest.
+- `python3 -m unittest discover -s tools -p test_tekton_ci_pipeline.py` and
+  `-p test_delivery_registry_install.py` pass.
 
 ## Plan a transition before changing an installation
 
@@ -423,8 +634,10 @@ generator profile through the same entrypoint:
 ```
 
 This closed transition changes only the generator's SCC tool-step limit from 16
-to 24. It preserves 16 provider calls, 600 seconds, 4,096 requested output tokens per
-response, every byte quota, reviewer profile, image, placement, credential and
+to 24. It preserves 16 provider calls, the recorded generation time (600 seconds
+unless the installation selected up to 900 with `--generation-seconds`), the
+recorded requested output tokens per response (4,096 unless the installation
+selected up to 8,192 with `--generation-answer-tokens`), every byte quota, reviewer profile, image, placement, credential and
 original trust expiry. The chart derives new configuration checksums for its
 controllers; no checksum is ignored during observation. Restoring the single
 candidate configuration value must reproduce the original active render exactly.

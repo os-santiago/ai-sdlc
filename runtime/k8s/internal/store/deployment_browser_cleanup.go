@@ -55,7 +55,7 @@ func readBrowserCleanup(ctx context.Context, q Querier, id string) (BrowserClean
 		runtime = strings.TrimPrefix(image, building.Registry+"@")
 		expectation = cfg.Browser.CandidateExpectation
 	}
-	if c.Request.Expectation != expectation || c.Request.ImageDigest != runtime || c.Snapshot.Image != image || c.Rollout.Image != image || !strings.HasSuffix(c.Rollout.ImageID, "@"+runtime) || c.Rollout.DeploymentUID != c.Snapshot.DeploymentUID || c.Rollout.Generation != c.Snapshot.Generation || c.Rollout.TargetSHA256 != cfg.Target.Digest() || c.Rollout.ServiceUID != cfg.Target.ServiceUID {
+	if c.Request.Expectation != expectation || !browserRuntime(c.Request.ImageDigest, c.Rollout.ImageID, runtime) || c.Snapshot.Image != image || c.Rollout.Image != image || c.Rollout.DeploymentUID != c.Snapshot.DeploymentUID || c.Rollout.Generation != c.Snapshot.Generation || c.Rollout.TargetSHA256 != cfg.Target.Digest() || c.Rollout.ServiceUID != cfg.Target.ServiceUID {
 		return BrowserCleanup{}, ErrExecution
 	}
 	if c.Phase != "baseline" {

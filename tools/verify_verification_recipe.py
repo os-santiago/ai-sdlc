@@ -13,7 +13,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-from network_probe import cleanup_namespace
+from network_probe import await_terminating_predecessor, cleanup_namespace
 from verify_pod_transport import TransportFixture
 from verify_workspace_bundle import source_bundle, wire
 
@@ -44,6 +44,8 @@ def verify(kubectl, binary, repository, revision, candidate, image, project="os-
         return result.stdout
 
     try:
+        # The name is fixed: a previous scenario's namespace may still be terminating (#1364).
+        await_terminating_predecessor(command, namespace)
         created = json.loads(command(['create', '-f', '-', '-o', 'json'], {
             'apiVersion': 'v1', 'kind': 'Namespace', 'metadata': {'name': namespace,
             'labels': {'pod-security.kubernetes.io/enforce': 'restricted',
@@ -82,9 +84,8 @@ def verify(kubectl, binary, repository, revision, candidate, image, project="os-
                 raise ValueError('Real verification transport fixture failed: ' + result.stdout.decode(errors='replace')[-2000:])
             report = json.loads((root / 'report.json').read_bytes())
     finally:
-        if uid:
-            cleanup_namespace(command, namespace, uid)
-    return dict(report, ownedNamespaceRemoved=True, restrictedServiceAccount=True)
+        removed = cleanup_namespace(command, namespace, uid) if uid else False
+    return dict(report, ownedNamespaceRemoved=removed, restrictedServiceAccount=True)
 
 
 def main():

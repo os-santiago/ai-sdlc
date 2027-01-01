@@ -13,3 +13,59 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - run: shellcheck --version
       - run: bash tools/actionlint.sh -color
+      - name: Check that CI pulls Docker Hub images only through the mirror (issue #1175)
+        run: |
+          python3 tools/check_docker_hub_refs.py
+          python3 -m unittest discover -s tools -p test_check_docker_hub_refs.py -v
+      - name: Check distroless nonroot pins (issue #1471)
+        run: |
+          python3 tools/check_distroless.py
+          python3 -m unittest discover -s tools -p test_check_distroless.py -v
+      - name: Check that every base image is pinned as tag@digest (issue #1699)
+        run: |
+          python3 tools/check_base_image_pins.py
+          python3 -m venv "$RUNNER_TEMP/pin-oracle"
+          "$RUNNER_TEMP/pin-oracle/bin/pip" install --require-hashes --only-binary :all: --no-deps -r tools/base-image-pin-oracle-requirements.txt
+      - name: Test the base image pin check against dockerfile-parse and podman (issue #1699)
+        env:
+          BASE_IMAGE_PIN_ORACLE: required
+          BASE_IMAGE_PIN_BUILDER: required
+        run: |
+          "$RUNNER_TEMP/pin-oracle/bin/python" -m unittest discover -s tools -p test_check_base_image_pins.py -v
+      - name: Check that every apt use in image builds and CI runs with retries (issue #1392)
+        run: |
+          python3 tools/check_apt_retries.py
+          python3 -m unittest discover -s tools -p test_check_apt_retries.py -v
+      # check_syft_pins.py parses workflows with PyYAML and fails closed without
+      # it. The venv (hash-pinned PyYAML, the chart tests' requirement file) is
+      # first on PATH for the rest of the job, like chart.yml's; it only adds
+      # PyYAML to the same interpreter.
+      - name: Install PyYAML for the Syft pin check (issue #1824)
+        run: |
+          python3 -m venv "$RUNNER_TEMP/syft-lint"
+          "$RUNNER_TEMP/syft-lint/bin/pip" install --require-hashes --only-binary :all: --no-deps -r tools/chart-test-requirements.txt
+          echo "$RUNNER_TEMP/syft-lint/bin" >> "$GITHUB_PATH"
+      - name: Check that CI installs Syft only from its checksum pin (issue #1824)
+        run: |
+          python3 -c 'import yaml'
+          python3 tools/check_syft_pins.py
+          python3 -m unittest discover -s tools -p test_check_syft_pins.py -v
+          python3 -m unittest discover -s tools -p test_ci_install_syft.py -v
+      - name: Check that every Python test file runs in a workflow (issue #1599)
+        run: |
+          python3 tools/check_orphaned_tests.py
+          python3 -m unittest discover -s tools -p test_check_orphaned_tests.py -v
+      - name: Check that the split installer unit tests run every file once (issue #1708)
+        run: |
+          python3 tools/check_discover_split.py
+          python3 -m unittest discover -s tools -p test_check_discover_split.py -v
+      - name: 'Check that a SecretRef holds only a literal Secret name (issue #1827)'
+        run: |
+          python3 tools/check_secret_ref.py
+          python3 -m unittest discover -s tools -p test_check_secret_ref.py -v
+          python3 -m unittest discover -s tools -p test_secret_ref.py -v
+          python3 -m unittest discover -s tools -p test_check_codeql_fixture.py -v
+          python3 -m unittest discover -s tools -p test_check_secret_ref_wiring.py -v
+      - name: Test the pre-audit check and run it on this tree (issue #1774)
+        run: |
+          python3 -m unittest discover -s tools -p test_pre_audit_check.py -v

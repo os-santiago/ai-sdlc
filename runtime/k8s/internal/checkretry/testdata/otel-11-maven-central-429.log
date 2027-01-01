@@ -1,0 +1,31 @@
+2026-12-20T02:55:49.3455968Z ##[group]Run mvn clean package -DskipTests
+2026-12-20T02:55:49.3456351Z [36;1mmvn clean package -DskipTests[0m
+2026-12-20T02:55:49.7610219Z shell: /usr/bin/bash -e {0}
+2026-12-20T02:55:49.7610505Z env:
+2026-12-20T02:55:49.7610768Z   JAVA_HOME: /opt/hostedtoolcache/Java_Temurin-Hotspot_jdk/21.0.13-2/x64
+2026-12-20T02:55:49.7611129Z   JAVA_HOME_21_X64: /opt/hostedtoolcache/Java_Temurin-Hotspot_jdk/21.0.13-2/x64
+2026-12-20T02:55:49.7611409Z ##[endgroup]
+2026-12-20T02:55:54.6854007Z [INFO] Scanning for projects...
+2026-12-20T02:55:55.5815604Z [INFO] 
+2026-12-20T02:55:55.5840994Z [INFO] ---------------< br.com.arquivolivre:otel-quarkus-crud >----------------
+2026-12-20T02:55:55.5865584Z [INFO] Building OpenTelemetry Quarkus CRUD API 1.0.0
+2026-12-20T02:55:55.5890365Z [INFO]   from pom.xml
+2026-12-20T02:55:55.5891175Z [INFO] --------------------------------[ jar ]---------------------------------
+2026-12-20T02:55:56.4318853Z Downloading from central: https://repo.maven.apache.org/maven2/org/apache/maven/plugins/maven-clean-plugin/3.2.0/maven-clean-plugin-3.2.0.pom
+2026-12-20T02:56:27.0250332Z [INFO] ------------------------------------------------------------------------
+2026-12-20T02:56:27.0250761Z [INFO] BUILD FAILURE
+2026-12-20T02:56:27.0251080Z [INFO] ------------------------------------------------------------------------
+2026-12-20T02:56:27.0256301Z [INFO] Total time:  32.369 s
+2026-12-20T02:56:27.0258151Z [INFO] Finished at: 2026-12-20T02:56:27Z
+2026-12-20T02:56:27.0258562Z [INFO] ------------------------------------------------------------------------
+2026-12-20T02:56:27.0301285Z [ERROR] Plugin org.apache.maven.plugins:maven-clean-plugin:3.2.0 or one of its dependencies could not be resolved:
+2026-12-20T02:56:27.0303193Z [ERROR] 	The following artifacts could not be resolved: org.apache.maven.plugins:maven-clean-plugin:pom:3.2.0 (absent): Could not transfer artifact org.apache.maven.plugins:maven-clean-plugin:pom:3.2.0 from/to central (https://repo.maven.apache.org/maven2): status code: 429, reason phrase: Too Many Requests (429)
+2026-12-20T02:56:27.0315076Z [ERROR] -> [Help 1]
+2026-12-20T02:56:27.0315361Z [ERROR] 
+2026-12-20T02:56:27.0315719Z [ERROR] To see the full stack trace of the errors, re-run Maven with the -e switch.
+2026-12-20T02:56:27.0316587Z [ERROR] Re-run Maven using the -X switch to enable full debug logging.
+2026-12-20T02:56:27.0317019Z [ERROR] 
+2026-12-20T02:56:27.0317456Z [ERROR] For more information about the errors and possible solutions, please read the following articles:
+2026-12-20T02:56:27.0318241Z [ERROR] [Help 1] http://cwiki.apache.org/confluence/display/MAVEN/PluginResolutionException
+2026-12-20T02:56:27.0450955Z ##[error]Process completed with exit code 1.
+2026-12-20T02:56:27.0560716Z Post job cleanup.

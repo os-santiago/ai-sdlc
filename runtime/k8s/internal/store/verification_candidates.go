@@ -13,6 +13,9 @@ type VerificationCandidate struct {
 	WorkItem, Repository    string
 	Payload, Receipt, Delta []byte
 	CreatedAt               time.Time
+	// ExternalReview is the declaration an external review repair child
+	// journaled with its candidate; nil for every other candidate.
+	ExternalReview *ExternalReviewDeclaration
 }
 
 func (db *DB) ReadVerificationCandidate(ctx context.Context, id string) (VerificationCandidate, error) {
@@ -55,7 +58,9 @@ func (db *DB) readCandidate(ctx context.Context, id, component string) (Verifica
 
 func readCandidate(ctx context.Context, q Querier, id string) (VerificationCandidate, error) {
 	var result VerificationCandidate
-	err := q.QueryRowContext(ctx, `SELECT c.request_id,c.allocation_id,c.pod_uid,c.source_sha,c.source_tree_sha256,c.candidate_tree_sha256,c.export_sha256,c.export_bytes,c.delta_sha256,c.delta,c.changes,c.model_calls,c.created_at,r.work_item_uuid,r.repository,r.payload,r.receipt
+	var items []byte
+	var addressed sql.NullString
+	err := q.QueryRowContext(ctx, `SELECT c.request_id,c.allocation_id,c.pod_uid,c.source_sha,c.source_tree_sha256,c.candidate_tree_sha256,c.export_sha256,c.export_bytes,c.delta_sha256,c.delta,c.changes,c.model_calls,c.created_at,r.work_item_uuid,r.repository,r.payload,r.receipt,c.external_review_items,c.external_review_addressed
  FROM execution_candidates c JOIN execution_requests r ON r.id=c.request_id
  JOIN execution_lifecycles l ON l.request_id=c.request_id
  JOIN execution_models m ON m.request_id=c.request_id AND m.allocation_id=c.allocation_id
@@ -63,11 +68,20 @@ func readCandidate(ctx context.Context, q Querier, id string) (VerificationCandi
  JOIN model_budgets b ON b.work_item_uuid=r.work_item_uuid AND b.source_sha=c.source_sha AND b.repository=r.repository
  LEFT JOIN execution_repairs repair ON repair.child_request_id=r.id AND repair.child_allocation_id=a.id AND repair.work_item_uuid=r.work_item_uuid
  LEFT JOIN repair_model_budgets rb ON rb.allocation_id=a.id AND rb.work_item_uuid=r.work_item_uuid
+ LEFT JOIN external_repair_executions x ON x.child_request_id=r.id AND x.child_allocation_id=a.id AND x.work_item_uuid=r.work_item_uuid
+ LEFT JOIN external_repair_model_budgets xb ON xb.allocation_id=a.id AND xb.work_item_uuid=r.work_item_uuid
  WHERE c.request_id=$1 AND l.phase='candidate-captured' AND l.cleanup_state='complete' AND l.pod_uid=c.pod_uid AND b.state='stopped' AND b.stop_reason='candidate-captured'
- AND ((r.attempt=1 AND rb.allocation_id IS NULL AND repair.child_request_id IS NULL)
- OR (r.attempt=2 AND repair.child_request_id=r.id AND rb.state='stopped' AND rb.stop_reason='candidate-captured' AND rb.expires_at=repair.expires_at AND a.expires_at<=rb.expires_at))`, id).Scan(&result.Record.RequestID, &result.Record.AllocationID, &result.Record.PodUID, &result.Record.SourceSHA, &result.Record.SourceTreeSHA256, &result.Record.CandidateTreeSHA256, &result.Record.ExportSHA256, &result.Record.ExportBytes, &result.Record.DeltaSHA256, &result.Delta, &result.Record.Changes, &result.Record.ModelCalls, &result.CreatedAt, &result.WorkItem, &result.Repository, &result.Payload, &result.Receipt)
+ AND ((r.attempt=1 AND rb.allocation_id IS NULL AND repair.child_request_id IS NULL AND x.child_request_id IS NULL AND xb.allocation_id IS NULL)
+ OR (r.attempt=repair.attempt AND repair.child_request_id=r.id AND rb.state='stopped' AND rb.stop_reason='candidate-captured' AND rb.expires_at=repair.expires_at AND a.expires_at<=rb.expires_at AND x.child_request_id IS NULL AND xb.allocation_id IS NULL)
+ OR (r.attempt=x.attempt AND x.child_request_id=r.id AND repair.child_request_id IS NULL AND rb.allocation_id IS NULL AND xb.state='stopped' AND xb.stop_reason='candidate-captured' AND xb.expires_at=x.expires_at AND a.expires_at<=xb.expires_at))`, id).Scan(&result.Record.RequestID, &result.Record.AllocationID, &result.Record.PodUID, &result.Record.SourceSHA, &result.Record.SourceTreeSHA256, &result.Record.CandidateTreeSHA256, &result.Record.ExportSHA256, &result.Record.ExportBytes, &result.Record.DeltaSHA256, &result.Delta, &result.Record.Changes, &result.Record.ModelCalls, &result.CreatedAt, &result.WorkItem, &result.Repository, &result.Payload, &result.Receipt, &items, &addressed)
 	if err != nil {
 		return VerificationCandidate{}, observationError(err)
+	}
+	if addressed.Valid != (items != nil) {
+		return VerificationCandidate{}, ErrExecution
+	}
+	if addressed.Valid {
+		result.ExternalReview = &ExternalReviewDeclaration{Items: items, Addressed: addressed.String}
 	}
 	return result, nil
 }
@@ -115,10 +129,13 @@ func closeCapturedExecution(ctx context.Context, tx *sql.Tx, l Lifecycle, podUID
  JOIN model_budgets b ON b.work_item_uuid=a.work_item_uuid AND b.source_sha=c.source_sha AND b.repository=r.repository
  LEFT JOIN execution_repairs repair ON repair.child_request_id=r.id AND repair.child_allocation_id=a.id AND repair.work_item_uuid=r.work_item_uuid
  LEFT JOIN repair_model_budgets rb ON rb.allocation_id=a.id AND rb.work_item_uuid=r.work_item_uuid
+ LEFT JOIN external_repair_executions x ON x.child_request_id=r.id AND x.child_allocation_id=a.id AND x.work_item_uuid=r.work_item_uuid
+ LEFT JOIN external_repair_model_budgets xb ON xb.allocation_id=a.id AND xb.work_item_uuid=r.work_item_uuid
  WHERE l.request_id=r.id AND l.phase='candidate-captured' AND l.cleanup_state='complete' AND l.pod_uid=$4::uuid AND c.pod_uid=l.pod_uid
  AND b.state='stopped' AND b.stop_reason='candidate-captured'
- AND ((r.attempt=1 AND repair.child_request_id IS NULL AND rb.allocation_id IS NULL)
- OR (r.attempt=2 AND repair.child_request_id=r.id AND rb.state='stopped' AND rb.stop_reason='candidate-captured')))`, l.Claim.ID, l.Claim.Token, l.Claim.Until, podUID)
+ AND ((r.attempt=1 AND repair.child_request_id IS NULL AND rb.allocation_id IS NULL AND x.child_request_id IS NULL AND xb.allocation_id IS NULL)
+ OR (r.attempt=repair.attempt AND repair.child_request_id=r.id AND rb.state='stopped' AND rb.stop_reason='candidate-captured' AND x.child_request_id IS NULL AND xb.allocation_id IS NULL)
+ OR (r.attempt=x.attempt AND x.child_request_id=r.id AND repair.child_request_id IS NULL AND rb.allocation_id IS NULL AND xb.state='stopped' AND xb.stop_reason='candidate-captured')))`, l.Claim.ID, l.Claim.Token, l.Claim.Until, podUID)
 	if err != nil {
 		return ErrExecution
 	}

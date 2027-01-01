@@ -1,0 +1,669 @@
+# Resolve one Maven module's complete dependency and plugin set into the
+# shared cache, from trusted inputs only: callers run it on the current
+# base-branch head (tools/tekton_ci_run.py enforces this) or on a merge
+# commit whose merged record was verified again (the delivery controller).
+#
+# Two resolutions (the resolution parameter):
+# - verify (default, operator fills): the full verify lifecycle with test
+#   failures ignored, because Maven resolves test providers and packaging
+#   plugins only when those phases execute. This RUNS the module's tests,
+#   that is repository code, with this Task's egress.
+# - no-tests (the delivery controller's refresh, and
+#   dependency_cache_install.py refresh): verify with -DskipTests -DskipITs
+#   (the test phase is skipped by default, though a POM can override it;
+#   whatever the build binds to compile and package runs, which can include
+#   repository code: build plugins and extensions such as exec, antrun or
+#   Quinoa, Quarkus augmentation, reactor-built annotation processors),
+#   then the pinned maven-dependency-plugin resolves every
+#   declared dependency (all scopes) and plugin, Quarkus' go-offline goal
+#   when the POM declares the Quarkus plugin (test-mode and codegen
+#   dependencies), and the surefire provider surefire would otherwise fetch
+#   lazily at test time (JUnit Platform with its launcher, JUnit 4 or TestNG,
+#   by the frameworks on the test classpath), for the versions the module,
+#   or every project of a reactor, resolves.
+#
+# The maven step runs in the step-image parameter's image. A module whose
+# build-test runs in the browser image (ai-sdlc-maven-build-test-browser) is
+# filled twice (tools/tekton_ci_run.py): with ai-sdlc-maven-dependencies, for
+# the Maven image that maven-image packages with, then with
+# ai-sdlc-maven-dependencies-browser, so the cache also holds the default
+# plugins of the browser image's Maven and its UI tests run with Chromium.
+#
+# Egress: the ai-sdlc.io/ci-egress: fetch label allows DNS and public HTTPS.
+# With the in-cluster dependency proxy, pass maven-mirror-url and narrow the
+# policy to the proxy (docs/operations/tekton-ci.md).
+#
+# Cache layout (the cache-layout parameter): nested (default) writes the
+# Maven repository under repository/ of the workspace, the shared Tekton CI
+# cache that maven-build-test reads; flat makes the workspace root the
+# repository, for a deps-<key> verifier cache work claim, which verification
+# reads as -Dmaven.repo.local.tail=<cachePath> (dependency_cache_install.py).
+#
+# With a repository manager (./install.sh local --repository-manager nexus or
+# --repository-manager-url, docs/operations/repository-manager.md), the
+# installer applies this Task rewritten by
+# tools/tekton_ci_install.py repository_manager_task: the label becomes
+# ai-sdlc.io/ci-egress: repository-manager (no fetch egress: the in-cluster
+# manager's pods only, or for an external manager DNS and its port on the
+# operator's --repository-manager-egress-cidr networks, or on public
+# addresses when none are given), the maven step mounts the ai-sdlc-maven-settings
+# ConfigMap and MAVEN_SETTINGS_FILE names its settings.xml (mirrorOf * to the
+# manager's group). The script then refuses maven-mirror-url and a missing
+# settings file. These committed bytes are the mode without one.
+apiVersion: tekton.dev/v1
+kind: Task
+metadata:
+  name: maven-dependencies
+  namespace: ai-sdlc-ci
+  labels:
+    app.kubernetes.io/part-of: ai-sdlc
+    # Tekton copies Task labels to pods; network-policy.yaml selects on it.
+    ai-sdlc.io/ci-egress: fetch
+spec:
+  description: Fill the shared Maven cache for one module from a trusted revision.
+  params:
+    - name: module
+      type: string
+      default: "."
+      description: Module directory relative to the repository root.
+    - name: services
+      type: string
+      default: none
+      description: Comma-separated test services to start (none, postgres, mongodb).
+    - name: maven-args
+      type: array
+      default: []
+      description: Extra Maven arguments, passed as separate argv entries.
+    - name: step-image
+      type: string
+      default: docker.io/library/maven@sha256:93b8a14ea2f412782e4e842651273b4d903e35cc496284f178fbbe2d67d00976
+      description: >-
+        Image of the maven step. Only a reviewed catalog pipeline sets it (the
+        -browser pipelines pin the Playwright toolchain image); admission
+        (ai-sdlc-ci-taskrun-step-images) admits only the reviewed digests.
+    - name: maven-mirror-url
+      type: string
+      default: ""
+      description: Optional Maven repository proxy URL (mirrorOf *); empty uses Maven Central.
+    - name: resolution
+      type: string
+      default: verify
+      description: verify (run the verify lifecycle, tests included, failures ignored) or no-tests (resolve without executing tests).
+    - name: cache-layout
+      type: string
+      default: nested
+      description: >-
+        nested (the Maven repository under repository/ of the workspace: the
+        shared Tekton CI cache that maven-build-test reads) or flat (the
+        workspace root is the Maven repository: a deps-<key> verifier cache
+        work claim, which verification mounts as maven.repo.local.tail).
+    - name: require-success
+      type: string
+      default: "false"
+      description: >-
+        false (the default: the task succeeds whenever it wrote its summary,
+        whose mavenExitCode carries the verdict) or true (the task also fails
+        when Maven did not exit 0, so a pipeline stops before a later task;
+        the cache pipeline ai-sdlc-maven-dependency-cache seals nothing then).
+  workspaces:
+    - name: source
+      description: Contains the checkout under source/.
+    - name: maven-cache
+      description: Shared Maven cache, written by this task.
+  results:
+    - name: summary
+      description: JSON with the Maven exit code and report counts (bounded); test failures do not fail this task.
+  volumes:
+    - name: home
+      emptyDir:
+        sizeLimit: 8Gi
+    # Room for the Playwright driver, which unpacks into /tmp, and the
+    # Chromium profile in the browser variant.
+    - name: tmp
+      emptyDir:
+        sizeLimit: 4Gi
+    - name: postgres-data
+      emptyDir:
+        sizeLimit: 2Gi
+    - name: postgres-run
+      emptyDir:
+        sizeLimit: 16Mi
+    - name: mongodb-data
+      emptyDir:
+        sizeLimit: 2Gi
+  stepTemplate:
+    securityContext:
+      runAsNonRoot: true
+      runAsUser: 65532
+      runAsGroup: 65532
+      allowPrivilegeEscalation: false
+      readOnlyRootFilesystem: true
+      capabilities:
+        drop: [ALL]
+      seccompProfile:
+        type: RuntimeDefault
+    volumeMounts:
+      - name: home
+        mountPath: /home/ci
+      - name: tmp
+        mountPath: /tmp
+    env:
+      - name: HOME
+        value: /home/ci
+      - name: MODULE
+        value: $(params.module)
+      - name: SERVICES
+        value: $(params.services)
+      - name: SOURCE
+        value: $(workspaces.source.path)/source
+  sidecars:
+    - name: postgres
+      image: docker.io/library/postgres@sha256:87c8b42f423b45d5247e6aa8fdb2e7762fec164c68a50fe3eb07e7bfcaf4dbcf
+      computeResources:
+        requests:
+          cpu: 50m
+          memory: 64Mi
+        limits:
+          cpu: "1"
+          memory: 512Mi
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999
+        runAsGroup: 999
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop: [ALL]
+        seccompProfile:
+          type: RuntimeDefault
+      volumeMounts:
+        - name: postgres-data
+          mountPath: /var/lib/postgresql/data
+        - name: postgres-run
+          mountPath: /var/run/postgresql
+        - name: tmp
+          mountPath: /tmp
+      env:
+        - name: SERVICES
+          value: $(params.services)
+        - name: PGDATA
+          value: /var/lib/postgresql/data/pgdata
+        - name: POSTGRES_USER
+          value: ci
+        - name: POSTGRES_DB
+          value: ci
+        # Loopback-only, single-pod, throwaway database: no credential exists.
+        - name: POSTGRES_HOST_AUTH_METHOD
+          value: trust
+      readinessProbe:
+        exec:
+          command:
+            - /bin/sh
+            - -c
+            - 'case ",$SERVICES," in *,postgres,*) exec pg_isready -q -h 127.0.0.1 -U ci -d ci;; *) exit 0;; esac'
+        periodSeconds: 2
+        failureThreshold: 60
+      # A service the run did not select exits at once (Tekton counts an
+      # ended sidecar as ready). Tekton stops a sidecar by swapping in its nop
+      # image; a nop image with a shell (OpenShift Pipelines) reruns this
+      # script, which must end too instead of holding the pod and its quota.
+      script: |
+        #!/bin/sh
+        case ",$SERVICES," in
+          *,postgres,*)
+            command -v docker-entrypoint.sh >/dev/null 2>&1 \
+              || { echo 'postgres: no docker-entrypoint.sh (sidecar stopped)' >&2; exit 0; }
+            exec docker-entrypoint.sh postgres -c listen_addresses=127.0.0.1 -c fsync=off \
+              -c synchronous_commit=off -c full_page_writes=off;;
+          *) exit 0;;
+        esac
+    - name: mongodb
+      image: docker.io/library/mongo@sha256:747773029b84309981a3624a1af64ffc8c4d792283cc0834f26fe01fc6d28b34
+      computeResources:
+        requests:
+          cpu: 50m
+          memory: 64Mi
+        limits:
+          cpu: "1"
+          memory: 1Gi
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999
+        runAsGroup: 999
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop: [ALL]
+        seccompProfile:
+          type: RuntimeDefault
+      volumeMounts:
+        - name: mongodb-data
+          mountPath: /data/db
+        - name: tmp
+          mountPath: /tmp
+      env:
+        - name: SERVICES
+          value: $(params.services)
+      readinessProbe:
+        exec:
+          command:
+            - /bin/sh
+            - -c
+            - 'case ",$SERVICES," in *,mongodb,*) exec mongosh --quiet --eval "db.runCommand({ping:1}).ok" mongodb://127.0.0.1:27017/test;; *) exit 0;; esac'
+        periodSeconds: 2
+        failureThreshold: 60
+      # Not selected, or stopped (the nop image has no mongod): exit at once.
+      script: |
+        #!/bin/sh
+        case ",$SERVICES," in
+          *,mongodb,*)
+            command -v mongod >/dev/null 2>&1 \
+              || { echo 'mongodb: no mongod (sidecar stopped)' >&2; exit 0; }
+            exec mongod --bind_ip 127.0.0.1 --port 27017 --dbpath /data/db --nounixsocket;;
+          *) exit 0;;
+        esac
+  steps:
+    # The pinned kind network-policy agent was observed to leave a new pod
+    # unrestricted for its first seconds. Candidate code must not start before
+    # the namespace policy is enforced, so this step requires repeated denial
+    # of the Kubernetes API Service first. Only a connect timeout or refusal
+    # counts as denial; any other outcome resets the count.
+    - name: egress-gate
+      image: docker.io/library/maven@sha256:93b8a14ea2f412782e4e842651273b4d903e35cc496284f178fbbe2d67d00976
+      computeResources:
+        requests:
+          cpu: 10m
+          memory: 16Mi
+        limits:
+          cpu: 200m
+          memory: 64Mi
+      script: |
+        #!/bin/sh
+        set -u
+        [ -n "${KUBERNETES_SERVICE_HOST:-}" ] && [ -n "${KUBERNETES_SERVICE_PORT:-}" ] \
+          || { echo 'no Kubernetes Service address to probe' >&2; exit 1; }
+        denied=0
+        attempt=0
+        while [ "$attempt" -lt 90 ]; do
+          attempt=$((attempt + 1))
+          # TCP connect only: a timeout before the connection (exit 124), a
+          # refusal or no route (the sandbox has no network at all) is a
+          # denial; an established connection, slow or not, is not.
+          code=0
+          out="$(timeout 2 bash -c 'exec 3<>"/dev/tcp/$0/$1"' "$KUBERNETES_SERVICE_HOST" "$KUBERNETES_SERVICE_PORT" 2>&1)" || code=$?
+          case "$code:$out" in
+            124:*|*"Connection refused"*|*"Network is unreachable"*|*"No route to host"*) denied=$((denied + 1));;
+            *) denied=0;;
+          esac
+          if [ "$denied" -ge 3 ]; then
+            echo "Network policy enforced after $attempt probes"
+            exit 0
+          fi
+          sleep 1
+        done
+        echo 'network policy is not enforced: the Kubernetes API stays reachable' >&2
+        exit 1
+    - name: maven
+      image: $(params.step-image)
+      onError: continue
+      computeResources:
+        requests:
+          cpu: "1"
+          memory: 2Gi
+        limits:
+          cpu: "4"
+          memory: 6Gi
+      env:
+        - name: MAVEN_CONFIG
+          value: ""
+        - name: MAVEN_OPTS
+          value: -Xmx1g
+        - name: CACHE
+          value: $(workspaces.maven-cache.path)
+        - name: MAVEN_MIRROR_URL
+          value: $(params.maven-mirror-url)
+        # Empty here; the repository-manager rewrite sets it to the mounted
+        # ai-sdlc-maven-settings settings.xml.
+        - name: MAVEN_SETTINGS_FILE
+          value: ""
+        - name: RESOLUTION
+          value: $(params.resolution)
+        - name: CACHE_LAYOUT
+          value: $(params.cache-layout)
+        # Tests run without a container engine: Dev Services and
+        # Testcontainers cannot start containers, so services come from
+        # the sidecars above.
+        - name: QUARKUS_DEVSERVICES_ENABLED
+          value: "false"
+        - name: TESTCONTAINERS_RYUK_DISABLED
+          value: "true"
+        # Browser UI tests (the -browser pipelines' Playwright image): use the
+        # image's browsers and never download one. Without a browser in the
+        # image a UI test fails instead of fetching one.
+        - name: PLAYWRIGHT_BROWSERS_PATH
+          value: /ms-playwright
+        - name: PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD
+          value: "1"
+      args: ["$(params.maven-args[*])"]
+      script: |
+        #!/bin/bash
+        set -euo pipefail
+        # Whole-value match: grep -x matches lines, so refuse a newline first.
+        matches() { case "$1" in *"
+        "*) return 1;; esac; printf '%s' "$1" | grep -Eqx "$2"; }
+        case "$MODULE" in
+          .) ;;
+          *) matches "$MODULE" '[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*' \
+               || { echo 'module must be a relative directory' >&2; exit 2; }
+             case "/$MODULE/" in */./*|*/../*) echo 'module must be a relative directory' >&2; exit 2;; esac;;
+        esac
+        matches "$SERVICES" '(none|postgres|mongodb)(,(none|postgres|mongodb))*' \
+          || { echo 'unsupported services value' >&2; exit 2; }
+        # Invariant A: walked from the checkout root, every component of a
+        # relative path is a real directory, never a symbolic link, and its name
+        # has no control character (newlines included).
+        walk() {
+          local cur="$1" rest="$2" c
+          while [ -n "$rest" ] && [ "$rest" != . ]; do
+            c="${rest%%/*}"
+            case "$rest" in */*) rest="${rest#*/}";; *) rest=;; esac
+            case "$c" in ''|.|..|*[[:cntrl:]]*) return 1;; esac
+            cur="$cur/$c"
+            [ ! -L "$cur" ] && [ -d "$cur" ] || return 1
+          done
+        }
+        # Invariant B: the exact physical path. The sentinel keeps trailing
+        # newlines that command substitution would otherwise strip; a failed cd
+        # fails the check.
+        physical() {
+          physical_path="$(cd -- "$1" && pwd -P && echo x)" || return 1
+          physical_path="${physical_path%x}"
+          physical_path="${physical_path%?}"
+        }
+        # Maven runs in the module the caller named and nowhere else.
+        physical "$SOURCE" && src="$physical_path" \
+          && case "$src" in *[[:cntrl:]]*) false;; esac \
+          || { echo 'the checkout is missing or has an unusual name' >&2; exit 2; }
+        dir="$src"
+        [ "$MODULE" = . ] || dir="$src/$MODULE"
+        walk "$src" "$MODULE" && physical "$dir" && [ "$physical_path" = "$dir" ] \
+          || { echo "the module directory $MODULE is missing, crosses a symbolic link or has a control character" >&2; exit 2; }
+        [ -f "$SOURCE/$MODULE/pom.xml" ] || { echo "no pom.xml in $MODULE" >&2; exit 2; }
+        case "${RESOLUTION:-verify}" in
+          verify|no-tests) ;;
+          *) echo 'resolution must be verify or no-tests' >&2; exit 2;;
+        esac
+        case "${CACHE_LAYOUT:-nested}" in
+          nested) repository="$CACHE/repository";;
+          flat) repository="$CACHE";;
+          *) echo 'cache-layout must be nested or flat' >&2; exit 2;;
+        esac
+        mkdir -p "$HOME/.m2"
+        settings="$HOME/.m2/settings.xml"
+        if [ -n "${MAVEN_SETTINGS_FILE:-}" ]; then
+          # Repository manager mode: its consumer settings are the only
+          # source; the egress label reaches nothing else.
+          [ -z "$MAVEN_MIRROR_URL" ] \
+            || { echo 'maven-mirror-url is not accepted with the repository manager' >&2; exit 2; }
+          [ -s "$MAVEN_SETTINGS_FILE" ] \
+            || { echo 'the repository manager settings (ConfigMap ai-sdlc-maven-settings) are missing' >&2; exit 2; }
+          settings="$MAVEN_SETTINGS_FILE"
+          echo "Resolving through the repository manager"
+        elif [ -n "$MAVEN_MIRROR_URL" ]; then
+          matches "$MAVEN_MIRROR_URL" 'https?://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]*)?' \
+            || { echo 'invalid Maven mirror URL' >&2; exit 2; }
+          printf '%s\n' '<settings><mirrors><mirror><id>ai-sdlc-proxy</id><mirrorOf>*</mirrorOf>' \
+            "<url>$MAVEN_MIRROR_URL</url></mirror></mirrors></settings>" > "$settings"
+        else
+          printf '%s\n' '<settings/>' > "$settings"
+        fi
+        # Maven resolves .mvn (extensions.xml, maven.config, jvm.config) at
+        # MAVEN_BASEDIR, else the first directory upward of the module that
+        # holds one. Pin it to the checkout root so a module's .mvn is never
+        # read and only the root .mvn applies — a dependency key file the
+        # manifest's verification must guard (project.Manifest.ProtectsPOMs).
+        # The exported MAVEN_BASEDIR is what pins it: the mvn launcher reads
+        # it before any command-line property, and the reviewed maven-args
+        # cannot change it. -Dmaven.multiModuleProjectDirectory is passed for
+        # consistency only; it does not change where Maven 3.9 reads .mvn.
+        export MAVEN_BASEDIR="$SOURCE"
+        set -- "-Dmaven.repo.local=$repository" -Dmaven.test.failure.ignore=true "$@" "-Dmaven.multiModuleProjectDirectory=$SOURCE"
+        case ",$SERVICES," in
+          *,postgres,*)
+            export QUARKUS_DATASOURCE_USERNAME=ci
+            export QUARKUS_DATASOURCE_JDBC_URL=jdbc:postgresql://127.0.0.1:5432/ci
+            export QUARKUS_DATASOURCE_REACTIVE_URL=postgresql://127.0.0.1:5432/ci;;
+        esac
+        case ",$SERVICES," in
+          *,mongodb,*) export QUARKUS_MONGODB_CONNECTION_STRING=mongodb://127.0.0.1:27017;;
+        esac
+        cd "$SOURCE/$MODULE"
+        echo "Resolving dependencies for module $MODULE (services: $SERVICES, resolution: ${RESOLUTION:-verify})"
+        if [ "${RESOLUTION:-verify}" = verify ]; then
+          mvn -B -ntp -s "$settings" "$@" verify 2>&1 | tee /tmp/maven.log
+          exit 0
+        fi
+        # no-tests: the test phase is skipped by default (a POM can override
+        # it); what the build binds to compile and package still runs. Every
+        # step must pass; the step exits with the first failing Maven exit code.
+        dep=org.apache.maven.plugins:maven-dependency-plugin:3.8.1
+        step() { mvn -B -ntp -s "$settings" "$@" 2>&1 | tee -a /tmp/maven.log; }
+        : > /tmp/maven.log
+        step "$@" -DskipTests -DskipITs verify
+        # Listings accumulate over every project of a reactor (module "."):
+        # appendOutput, files truncated once here.
+        : > /tmp/plugins.txt
+        : > /tmp/frameworks.txt
+        step "$@" "$dep:resolve"
+        step "$@" -DoutputFile=/tmp/plugins.txt -DappendOutput=true "$dep:resolve-plugins"
+        step "$@" -DoutputFile=/tmp/frameworks.txt -DappendOutput=true \
+          -DincludeArtifactIds=junit-platform-engine,junit,testng "$dep:list"
+        if grep -q '<artifactId>quarkus-maven-plugin</artifactId>' pom.xml; then
+          step "$@" quarkus:go-offline
+        fi
+        # The test provider surefire selects at test time, which it would
+        # fetch lazily: JUnit Platform when an engine is on a test classpath,
+        # otherwise JUnit 4 (junit4, and junit47 for parallel runs) when
+        # junit:junit is, and TestNG when org.testng:testng is.
+        framework() { sed -n "s/^ *$1:jar:\([0-9A-Za-z.-]\{1,40\}\):.*/\1/p" /tmp/frameworks.txt | sort -u; }
+        engines="$(framework 'org\.junit\.platform:junit-platform-engine')"
+        junit4="$(framework 'junit:junit')"
+        testng="$(framework 'org\.testng:testng')"
+        providers=""
+        if [ -n "$engines" ]; then providers="surefire-junit-platform"
+        elif [ -n "$junit4" ]; then providers="surefire-junit4 surefire-junit47"; fi
+        [ -z "$testng" ] || providers="$providers surefire-testng"
+        for version in $(sed -n 's/^ *org\.apache\.maven\.plugins:maven-\(surefire\|failsafe\)-plugin:maven-plugin:\([0-9A-Za-z.-]\{1,40\}\)\(:.*\)\{0,1\}$/\2/p' /tmp/plugins.txt | sort -u); do
+          for provider in $providers; do
+            step "$@" "$dep:get" -Dartifact=org.apache.maven.surefire:"$provider":"$version"
+          done
+        done
+        for version in $engines; do
+          step "$@" "$dep:get" -Dartifact=org.junit.platform:junit-platform-launcher:"$version"
+        done
+    - name: summarize
+      image: docker.io/library/maven@sha256:93b8a14ea2f412782e4e842651273b4d903e35cc496284f178fbbe2d67d00976
+      computeResources:
+        requests:
+          cpu: 50m
+          memory: 64Mi
+        limits:
+          cpu: 500m
+          memory: 256Mi
+      env:
+        - name: MAVEN_EXIT_CODE_PATH
+          value: $(steps.step-maven.exitCode.path)
+        - name: RESULT
+          value: $(results.summary.path)
+        - name: REQUIRE_SUCCESS
+          value: $(params.require-success)
+      script: |
+        #!/bin/sh
+        set -eu
+        # Whole-value match: grep -x matches lines, so refuse a newline first.
+        matches() { case "$1" in *"
+        "*) return 1;; esac; printf '%s' "$1" | grep -Eqx "$2"; }
+        code="$(cat "$MAVEN_EXIT_CODE_PATH" 2>/dev/null || echo 255)"
+        matches "$code" '[0-9]{1,3}' || code=255
+        # Sum one numeric attribute of a report's <testsuite> header.
+        count() { printf '%s' "$header" | sed -n "s/.* $1=\"\([0-9]\{1,9\}\)\".*/\1/p"; }
+        # JSON-escape one line and bound its length.
+        # Printable ASCII only, at most 100 characters, then escaped (at most
+        # 200 bytes), so 15 entries stay well inside Tekton's 4096-byte bound.
+        quote() { printf '%s' "$1" | LC_ALL=C tr -cd ' -~' | cut -c1-100 | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'; }
+        list() {
+          printf '%s\n' "$1" | { first=1; printf '['; while IFS= read -r line; do
+            [ -n "$line" ] || continue
+            [ "$first" = 1 ] || printf ','
+            first=0
+            printf '"%s"' "$(quote "$line")"
+          done; printf ']'; }
+        }
+        reports=0 tests=0 failures=0 errors=0 skipped=0
+        set --
+        for report in "$SOURCE/$MODULE"/target/surefire-reports/TEST-*.xml \
+                      "$SOURCE/$MODULE"/target/failsafe-reports/TEST-*.xml; do
+          [ -f "$report" ] || continue
+          header="$(grep -m1 -o '<testsuite [^>]*>' "$report" || true)"
+          [ -n "$header" ] || continue
+          reports=$((reports + 1))
+          value="$(count tests)"; tests=$((tests + ${value:-0}))
+          value="$(count failures)"; failures=$((failures + ${value:-0}))
+          value="$(count errors)"; errors=$((errors + ${value:-0}))
+          value="$(count skipped)"; skipped=$((skipped + ${value:-0}))
+          set -- "$@" "$report"
+        done
+        # A failure or error element belongs to the testcase element before it.
+        failing=""
+        fmsgs=""
+        if [ "$#" -gt 0 ]; then
+          failing="$(awk '
+            function attr(s, a) { if (match(s, " " a "=\"[^\"]*\"")) return substr(s, RSTART + length(a) + 3, RLENGTH - length(a) - 4); return "" }
+            function xml(s) { gsub(/&quot;/, "\"", s); gsub(/&apos;/, "'\''", s); gsub(/&lt;/, "<", s); gsub(/&gt;/, ">", s); gsub(/&amp;/, "\\&", s); return s }
+            /<testcase / { line = $0; sub(/.*<testcase /, " ", line); name = xml(attr(line, "name")); cls = xml(attr(line, "classname")) }
+            # A literal tab becomes a space, as finish writes it in the
+            # message pass below, so a tab in a name keeps its message.
+            /<(failure|error)[ >\/]/ { if (name != "") { test = cls "." name; gsub(/\t/, " ", test); print test } name = "" }
+          ' "$@" | sort -u | head -n 10)"
+          # Failure messages (issue 1019): one line per failing case, first
+          # failure or error element only, as test<TAB>type<TAB>message<TAB>lost,
+          # the message's lines separated by \001, lost 1 when body lines were
+          # dropped. The message is the element's
+          # message attribute, or without one the first lines of its body
+          # that are not stack frames; the case's own first stack frame (its
+          # file and line) is added as a last line. A body is read for at most
+          # 400 lines. Untrusted repository output: it is bounded and cleaned
+          # below (fmlist), never interpreted.
+          fmsgs="$(LC_ALL=C awk '
+            function attr(s, a) { if (match(s, " " a "=\"[^\"]*\"")) return substr(s, RSTART + length(a) + 3, RLENGTH - length(a) - 4); return "" }
+            # xn decodes a name exactly as the failingTests parser above does;
+            # xml also decodes line breaks, tabs and escapes, and turns any
+            # other character reference into \002, which fmlist removes.
+            function xn(s) { gsub(/&quot;/, "\"", s); gsub(/&apos;/, "'\''", s); gsub(/&lt;/, "<", s); gsub(/&gt;/, ">", s); gsub(/&amp;/, "\\&", s); return s }
+            function xml(s) { gsub(/\001/, "", s); gsub(/&#10;|&#x[aA];/, "\001", s); gsub(/&#13;|&#x[dD];/, "", s); gsub(/&#9;|&#x9;/, " ", s)
+              gsub(/&#27;|&#x1[bB];/, "\033", s); gsub(/&#[0-9]+;|&#[xX][0-9a-fA-F]+;/, "\002", s); return xn(s) }
+            function finish(  m) { if (test != "") { m = msg; if (frame != "") m = m (m != "" ? "\001" : "") frame
+                gsub(/\t/, " ", test); gsub(/\t/, " ", m); gsub(/\t/, " ", kind); print test "\t" kind "\t" m "\t" lost }
+              test = ""; inbody = 0 }
+            function bodyline(s,  t) {
+              if (++read > 400) { if (usebody) lost = 1; return }
+              sub(/^[ \t]*<!\[CDATA\[/, "", s); sub(/\]\]>.*$/, "", s); s = xml(s)
+              t = s; sub(/^[ \t]+/, "", t); if (length(t) > 4096) { if (usebody) lost = 1; t = substr(t, 1, 4096) }
+              if (t ~ /^at /) { if (frame == "" && index(t, "at " cls ".") == 1) frame = t; return }
+              if (t ~ /^\.\.\. [0-9]+ more/) return
+              if (usebody && t != "") { if (kept < 6) { msg = msg (kept ? "\001" : "") t; kept++ } else lost = 1 }
+            }
+            function closed(s) { return match(s, /<\/(failure|error)>/) }
+            inbody { if (/<testcase /) finish(); else if (closed($0)) { bodyline(substr($0, 1, RSTART - 1)); finish(); next } else { bodyline($0); next } }
+            /<testcase / { line = $0; sub(/.*<testcase /, " ", line); name = xn(attr(line, "name")); cls = xn(attr(line, "classname")) }
+            /<(failure|error)[ >\/]/ && name != "" {
+              tag = $0; match(tag, /<(failure|error)[ >\/]/); tag = substr(tag, RSTART)
+              # A message attribute or body line is capped before it enters
+              # fmsgs; a cut byte marks the summary truncated (lost).
+              test = cls "." name; name = ""; kind = xml(attr(tag, "type")); msg = xml(attr(tag, "message"))
+              usebody = (msg == ""); kept = 0; read = 0; frame = ""; lost = (length(msg) > 4096); msg = substr(msg, 1, 4096)
+              end = index(tag, ">"); rest = end ? substr(tag, end + 1) : ""
+              if (end == 0) { finish(); next }
+              if (substr(tag, end - 1, 1) == "/") { finish(); next }
+              if (closed(rest)) { bodyline(substr(rest, 1, RSTART - 1)); finish(); next }
+              if (rest != "") bodyline(rest)
+              inbody = 1
+            }
+            END { finish() }
+          ' "$@" | LC_ALL=C sort -s -t "$(printf '\t')" -k1,1 -u)"
+        fi
+        # A flag, 1 when a kept message lost text and 0 otherwise, then the
+        # failure messages of the first $3 failing test names, at most $1, as
+        # JSON objects {test, type, message}. test is written as in
+        # failingTests. In message and type, terminal escapes are removed;
+        # bytes outside printable ASCII are removed and backslash and backtick
+        # become ? (both count as lost text); spaces are collapsed; at most 6
+        # lines and $2 bytes per message are kept (lines joined by \n); type
+        # is at most 100 characters.
+        fmlist() {
+          [ "$1" -gt 0 ] && [ -n "$fmsgs" ] || { printf '0[]'; return; }
+          printf '%s\n' "$failing" | head -n "$3" > /tmp/kept-tests
+          printf '%s\n' "$fmsgs" | LC_ALL=C awk -F '\t' -v n="$1" -v max="$2" '
+            function clean(s, limit) { gsub(/\033\[[0-9;?]*[ -\/]*[@-~]/, "", s); lossy += gsub(/[^ -~]/, "", s); lossy += gsub(/[\\`]/, "?", s)
+              gsub(/  +/, " ", s); sub(/^ /, "", s); sub(/ $/, "", s); if (length(s) > limit) lossy++; return substr(s, 1, limit) }
+            function esc(s) { gsub(/\\/, "\\\\", s); gsub(/"/, "\\\"", s); gsub(/\001/, "\\n", s); return s }
+            function name(s) { gsub(/[^ -~]/, "", s); return substr(s, 1, 100) }
+            FNR == NR { keep[$0] = 1; next }
+            $1 != "" && ($1 in keep) && k < n {
+              lossy = ($4 == 1); m = ""; c = split($3, parts, "\001"); lines = 0
+              for (i = 1; i <= c; i++) { line = clean(parts[i], max); if (line == "") continue
+                if (lines == 6) { lossy = 1; break }; m = m (lines ? "\001" : "") line; lines++ }
+              if (length(m) > max) lossy = 1
+              m = substr(m, 1, max); sub(/\001$/, "", m); sub(/ $/, "", m)
+              if (m == "") next
+              kind = clean($2, 100); if (lossy) lost = 1
+              out = out sprintf("%s{\"test\":\"%s\",\"type\":\"%s\",\"message\":\"%s\"}", (k ? "," : ""), esc(name($1)), esc(kind), esc(m))
+              k++
+            }
+            END { printf "%d[%s]", lost ? 1 : 0, out }' /tmp/kept-tests -
+        }
+        # Keep the file name, not its directory, so the 100-character entry
+        # bound leaves room for the compiler's message.
+        compile="$(grep -E '^\[ERROR\] .*\.(java|kt|scala):\[[0-9]+(,[0-9]+)?\]' /tmp/maven.log 2>/dev/null \
+          | sed -e 's/^\[ERROR\] //' -e "s#$SOURCE/##" -E -e 's#^[^ ]*/([^/ ]+\.(java|kt|scala):)#\1#' | awk '!seen[$0]++' | head -n 5 || true)"
+        missing=false
+        if grep -q -F -e 'has not been downloaded from it before' -e 'could not be resolved from the available Maven repositories' /tmp/maven.log 2>/dev/null; then missing=true; fi
+        module="$MODULE"
+        matches "$module" '[A-Za-z0-9_./-]{1,200}' || module=invalid
+        # failureMessages is present only when it holds an entry.
+        write() {
+          messages=""
+          [ "$4" = "[]" ] || messages=",\"failureMessages\":$4"
+          printf '{"module":"%s","mavenExitCode":%d,"reports":%d,"tests":%d,"failures":%d,"errors":%d,"skipped":%d,"failingTests":%s,"compilerErrors":%s%s,"missingDependencies":%s,"truncated":%s}' \
+            "$module" "$code" "$reports" "$tests" "$failures" "$errors" "$skipped" "$1" "$2" "$messages" "$missing" "$3" > "$RESULT"
+        }
+        # Tekton stores results in the step's termination message, encoded by
+        # Go's json.Marshal: a quote or backslash takes 2 bytes, and <, > and &
+        # take 6 (\u003c). The kubelet keeps min(4096, 12288 / containers)
+        # bytes per container, 1755 here; the message envelope (result key,
+        # type and the StartedAt entry) takes about 120 of them. Trim the lists
+        # until the encoded summary fits 1600 bytes.
+        escaped() { echo $(( $(wc -c < "$RESULT") + $(tr -cd '"\\' < "$RESULT" | wc -c) + 5 * $(tr -cd '<>&' < "$RESULT" | wc -c) )); }
+        truncated=false
+        # Each step keeps: failing test names, compiler errors, failure
+        # messages and bytes per message. Messages give way before the
+        # names they explain, and the last steps drop them.
+        for keep in "10 5 10 600" "10 5 5 400" "10 5 3 400" "10 5 2 400" "5 3 2 400" "5 3 2 300" "3 1 2 250" \
+                    "3 1 1 300" "3 1 1 180" "1 0 1 180" "1 0 1 100" "1 0 0 0" "0 0 0 0"; do
+          set -- $keep
+          fm="$(fmlist "$3" "$4" "$1")"
+          cut="$truncated"
+          case "$fm" in 1*) cut=true;; esac
+          write "$(list "$(printf '%s\n' "$failing" | head -n "$1")")" "$(list "$(printf '%s\n' "$compile" | head -n "$2")")" "$cut" \
+            "${fm#?}"
+          [ "$(escaped)" -gt 1600 ] || break
+          truncated=true
+        done
+        cat "$RESULT"; echo
+        # The verdict travels in mavenExitCode: Tekton publishes no results
+        # from a failed task, so this step succeeds whenever it wrote one,
+        # unless require-success asks it to fail on a Maven failure.
+        if [ "$code" -ne 0 ]; then
+          echo "Maven exited with $code" >&2
+          [ "${REQUIRE_SUCCESS:-false}" != true ] || exit 1
+        fi

@@ -47,7 +47,7 @@ func mergeJournalFixture(t *testing.T, configure ...func(*fixture)) (*lifecycleF
 	if e != nil {
 		t.Fatal(e)
 	}
-	if _, e = f.Admin.Pool.Exec(`GRANT SELECT,INSERT,UPDATE ON merge_requests,merge_effects TO aisdlc_release_manager; GRANT SELECT ON merged_records TO aisdlc_release_manager; GRANT INSERT(merge_id,payload_digest,payload,receipt,gate,policy,proof_digest,proof,effect_digest,effect,authority_expires_at) ON merged_records TO aisdlc_release_manager`); e != nil {
+	if _, e = f.Admin.Pool.Exec(`GRANT SELECT,INSERT,UPDATE ON merge_requests,merge_effects TO aisdlc_release_manager; GRANT SELECT ON merged_records TO aisdlc_release_manager; GRANT SELECT ON external_review_rounds,external_repair_executions,execution_requests TO aisdlc_release_manager; GRANT INSERT(merge_id,payload_digest,payload,receipt,gate,policy,proof_digest,proof,effect_digest,effect,authority_expires_at) ON merged_records TO aisdlc_release_manager`); e != nil {
 		t.Fatal(e)
 	}
 	var original publication.Command
@@ -583,4 +583,136 @@ func TestMergedRecordSurvivesExpiryWithoutRenewal(t *testing.T) {
 	if _, e = db.ClaimMerge(ctx, r.ID); e == nil {
 		t.Fatal("terminal fact renewed authority")
 	}
+}
+
+// A merged record is readable only with a live merge receipt. The same record
+// re-encoded with every digest kept consistent stays readable; marking its
+// receipt observed (as only reconciliation writes it) makes it unreadable, so
+// an observed receipt can never become a merged record or a build source.
+func TestMergedRecordRefusesAnObservedReceipt(t *testing.T) {
+	for _, observed := range []bool{false, true} {
+		t.Run(map[bool]string{false: "live", true: "observed"}[observed], func(t *testing.T) {
+			f, db, r, cmd := mergeJournalFixture(t)
+			ctx := context.Background()
+			c := queuedMerge(t, db, r)
+			if e := db.FinishMerge(ctx, c, completeMerge(t, db, c, cmd)); e != nil {
+				t.Fatal(e)
+			}
+			var proofRaw, effectRaw []byte
+			if e := f.Admin.Pool.QueryRow(`SELECT proof,effect FROM merged_records WHERE merge_id=$1`, r.ID).Scan(&proofRaw, &effectRaw); e != nil {
+				t.Fatal(e)
+			}
+			var p store.MergeProof
+			var effect store.MergeEvidence
+			if json.Unmarshal(proofRaw, &p) != nil || json.Unmarshal(effectRaw, &effect) != nil {
+				t.Fatal("merged record encoding")
+			}
+			effect.Receipt.Observed, p.Receipt.Observed = observed, observed
+			receipt, _ := json.Marshal(effect.Receipt)
+			effect.ReceiptDigest = authority.Digest(receipt)
+			effectRaw, _ = json.Marshal(effect)
+			p.EffectSHA256 = authority.Digest(effectRaw)
+			proofRaw, _ = json.Marshal(p)
+			if _, e := f.Admin.Pool.Exec(`UPDATE merged_records SET proof=$2,proof_digest=$3,effect=$4,effect_digest=$5 WHERE merge_id=$1`, r.ID, proofRaw, authority.Digest(proofRaw), effectRaw, authority.Digest(effectRaw)); e != nil {
+				t.Fatal(e)
+			}
+			if _, e := f.Admin.Pool.Exec(`UPDATE merge_requests SET proof=$2 WHERE id=$1`, r.ID, proofRaw); e != nil {
+				t.Fatal(e)
+			}
+			_, readErr := db.ReadMergedRecord(ctx, r.ID)
+			_, sourceErr := db.ReadMergedBuildSource(ctx, r.ID)
+			if (readErr == nil) == observed || (sourceErr == nil) == observed {
+				t.Fatal("merged record with an observed receipt", observed, readErr, sourceErr)
+			}
+		})
+	}
+}
+
+// terminalMergeRequest re-signs the fixture's ready merge request over a
+// terminal gate observation of the same head (verifyGateAuthority with
+// refusal): required, a failed required check; otherwise a head held only by
+// failed checks that are not required (issue #1502). runs, when set, are
+// the infrastructure re-run's recorded runs.
+func terminalMergeRequest(t *testing.T, f *lifecycleFixture, r store.MergeRequest, c merging.Command, required bool, runs []mergegate.RunAttempt) store.MergeRequest {
+	t.Helper()
+	var g mergegate.Observation
+	if json.Unmarshal(r.Gate, &g) != nil {
+		t.Fatal("gate fixture")
+	}
+	g.Ready, g.Reasons, g.FailedAt, g.InfraRetryRuns = false, []string{mergegate.ReasonChecksNotPassed}, time.Now().Add(-time.Minute).UTC(), runs
+	g.RequiredCheckFailed, g.NonRequiredCheckFailed = required, !required
+	raw, _ := json.Marshal(g)
+	c.GateSHA256 = authority.Digest(raw)
+	return signedMergeRequest(t, f, r, c, raw)
+}
+
+// The non-required stop accepts only its own reasons (issue #1502). Each
+// other reason is refused for a request its own entry point accepts (a
+// ready request QueueMerge accepts for "", a required failure RefuseMerge
+// accepts, a non-required re-run record RecordInfraRetry accepts, a
+// non-required refusal for not-sent), so only the reason check refuses
+// it, and a refusal writes nothing. The positive controls show each request
+// was valid: its own entry point records it, and the allowed reasons stop
+// the publication.
+func TestMergeJournalRefusesOtherNonRequiredReasons(t *testing.T) {
+	ctx := context.Background()
+	runs := []mergegate.RunAttempt{{RunID: 901, Attempt: 1}}
+	for _, tc := range []struct {
+		reason string
+		build  func(*testing.T, *lifecycleFixture, store.MergeRequest, merging.Command) store.MergeRequest
+		accept func(*store.MergeJournal, store.MergeRequest) error
+	}{
+		{"", func(_ *testing.T, _ *lifecycleFixture, r store.MergeRequest, _ merging.Command) store.MergeRequest {
+			return r
+		}, func(j *store.MergeJournal, r store.MergeRequest) error { return j.QueueMerge(ctx, r) }},
+		{store.MergeRequiredCheckFailed, func(t *testing.T, f *lifecycleFixture, r store.MergeRequest, c merging.Command) store.MergeRequest {
+			return terminalMergeRequest(t, f, r, c, true, nil)
+		}, func(j *store.MergeJournal, r store.MergeRequest) error { return j.RefuseMerge(ctx, r) }},
+		{store.MergeRequiredCheckInfraRetry, func(t *testing.T, f *lifecycleFixture, r store.MergeRequest, c merging.Command) store.MergeRequest {
+			return terminalMergeRequest(t, f, r, c, false, runs)
+		}, func(j *store.MergeJournal, r store.MergeRequest) error { return j.RecordInfraRetry(ctx, r) }},
+		{store.MergeNotSent, func(t *testing.T, f *lifecycleFixture, r store.MergeRequest, c merging.Command) store.MergeRequest {
+			return terminalMergeRequest(t, f, r, c, false, nil)
+		}, func(j *store.MergeJournal, r store.MergeRequest) error {
+			return j.RefuseNonRequiredMerge(ctx, r, store.MergeNonRequiredCheckFailed)
+		}},
+	} {
+		t.Run("reason="+tc.reason, func(t *testing.T) {
+			f, db, r, c := mergeJournalFixture(t)
+			request := tc.build(t, f, r, c)
+			if e := db.RefuseNonRequiredMerge(ctx, request, tc.reason); e == nil {
+				t.Fatal("a non-required refusal admitted another reason", tc.reason)
+			}
+			if n := mergeRequestCount(t, f); n != 0 {
+				t.Fatal("a refused reason wrote to the journal", tc.reason, n)
+			}
+			if e := tc.accept(db, request); e != nil {
+				t.Fatal("control request invalid", tc.reason, e)
+			}
+			if n := mergeRequestCount(t, f); n != 1 {
+				t.Fatal("control request not recorded", tc.reason, n)
+			}
+		})
+	}
+	for _, reason := range []string{store.MergeNonRequiredCheckInfraFailure, store.MergeNonRequiredCheckFailed} {
+		t.Run("allowed="+reason, func(t *testing.T) {
+			f, db, r, c := mergeJournalFixture(t)
+			if e := db.RefuseNonRequiredMerge(ctx, terminalMergeRequest(t, f, r, c, false, nil), reason); e != nil {
+				t.Fatal("an allowed non-required reason refused", reason, e)
+			}
+			var n int
+			if e := f.Admin.Pool.QueryRow(`SELECT count(*) FROM merge_requests WHERE state='failed' AND reason=$1 AND claim_token IS NULL`, reason).Scan(&n); e != nil || n != 1 || mergeRequestCount(t, f) != 1 {
+				t.Fatal("allowed refusal not recorded", reason, n, e)
+			}
+		})
+	}
+}
+
+func mergeRequestCount(t *testing.T, f *lifecycleFixture) int {
+	t.Helper()
+	var n int
+	if e := f.Admin.Pool.QueryRow(`SELECT count(*) FROM merge_requests`).Scan(&n); e != nil {
+		t.Fatal(e)
+	}
+	return n
 }

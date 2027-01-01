@@ -37,13 +37,131 @@ new configuration before replacing it and restarts containerd only when
 adding the handler. A restart failure restores the prior containerd config.
 Conflicting files, foreign ownership and changed installed binaries stop
 reapplication instead of silently replacing them. This is a local node
-prerequisite for either Helm or Kustomize workloads; neither deployment
-surface launches generative Pods yet.
+prerequisite for the Helm chart's workloads; the chart does not launch
+generative Pods yet.
 
 The successful report is written to
 `~/.local/state/ai-sdlc/<cluster>/offline-runtime.json`, including the checked
 source/configuration identities, RuntimeClass UID and probe Pod UID. It is the
 last successful observation, not continuously renewed authorization to execute.
+
+## Sandbox RuntimeClass per platform
+
+Executor, reviewer, verification and repository-tests pods run in one
+configured RuntimeClass. AI-SDLC consumes the platform's standard sandbox
+class; it installs its own class only on kind. The name is installation
+configuration, never request or model content: the chart value
+`sandbox.runtimeClassName` (default `ai-sdlc-offline`) and the matching
+`placement.RuntimeClass` (execution) and `runtimeClass` (review) fields that
+the installer writes only when the name differs from the default. The chart
+rejects a mismatch, and the controllers reject a name that is not a DNS-1123
+subdomain.
+
+| Platform | RuntimeClass |
+|---|---|
+| GKE Sandbox | `gvisor` |
+| OpenShift sandboxed containers | `kata` |
+| AKS Pod Sandboxing | `kata-mshv-vm-isolation` |
+| EKS | Kata on bare-metal node groups |
+| kind | `ai-sdlc-offline` (installed by the installer) |
+
+The worker and the verifier check, read-only, that the configured class exists
+(`get` on that one `runtimeclasses.node.k8s.io` name, granted by a chart
+ClusterRole). Until it does they are not ready. Each poll repeats the check, with
+the configuration and client it then uses, immediately before it claims work
+or creates a pod; expiry, cleanup, rejection and handoff of already approved
+work keep running. There is no fallback to running without the sandbox.
+
+### Transient reads, reasons and the readiness grace
+
+Each check names one bounded reason when it fails. Kubernetes did not answer
+in time (`timeout`), the connection failed (`transport`), or the API server
+answered 429 (`throttled`) or 5xx (`server-error`): these are *unknown*, not
+absent. The other reasons are definite observations or refusals: `not-found`
+(404), `forbidden` (401 or 403), `no-handler`, `terminating`, `invalid`
+(another status, an oversized or malformed body, or another class), `overhead`,
+`scheduling` and `configuration` (no client or an invalid name).
+
+- **Retry within one check.** An unknown read is retried twice, after 200 ms
+  and 400 ms, each read bounded to 2 s and the whole check to 5 s and the
+  caller's deadline. A definite answer is final at once.
+- **New work.** A poll claims work only after a successful read in that poll.
+  An unknown class refuses the claim like a missing one (poll state
+  `sandbox-runtime-class-unknown` instead of `-unavailable`; the stop names the
+  reason, for example `sandbox-runtime-class-timeout` or
+  `sandbox-runtime-class-not-found`). Unknown is never treated as available.
+- **Work in progress.** No in-flight path reads the class again. A running
+  executor, verification or review uses the admission its poll observed before
+  the claim (`Session.Bind` and the exact pod comparison check it), so a later
+  read failure cannot stop it. A test pins the only callers of the read.
+- **Readiness.** The readiness gate stays ready through an unknown read only
+  while it observed the same class name(s) available within the last 60 s. A
+  definite failure, another class or an older observation makes the component
+  not ready at once. The grace covers readiness only, never a claim.
+
+The gate logs only changes, with one of these bounded lines:
+
+```text
+sandbox runtime class available
+sandbox runtime class unavailable: <reason>
+sandbox runtime class unknown: <reason>
+sandbox runtime class unknown: <reason>; within grace
+```
+
+An error the gate cannot name (an unreadable configuration or service account
+token) is `unavailable: preflight`. A readiness probe whose deadline ended
+before or during the read is `unknown: timeout`.
+
+The chart value `probes.readinessTimeoutSeconds` sets the readiness probes'
+`timeoutSeconds` for every runtime component. `/readyz` bounds its own checks
+to 3 s, and the kubelet's default of 1 s cut slow reads short. In evaluation
+battery 24 (issue #790), every `sandbox runtime class unavailable` line from the
+verifier came with a `/readyz` request that ended at exactly 1.000 s. The probe
+had canceled the read; no read ever answered that the class was missing.
+
+The default, 0, omits the field, so the kubelet default applies and an
+installation recorded before this setting renders byte-identically (the
+upgrade tools compare the re-render with the recorded documents). The
+installer sets 5 for new candidate and verification installations, and every
+upgrade carries the recorded value forward unchanged. To adopt it on an
+existing installation, set the value in a deliberate configuration change.
+
+RuntimeClass admission adds the class's `overhead.podFixed` as the pod's
+`spec.overhead` and merges the class's `scheduling` nodeSelector and
+tolerations. The preflight returns exactly those additions and every pod is
+compared with its compiled template plus exactly them; any other added or
+changed field still fails. Tolerations that subsume each other or the API
+defaults are refused (reason `scheduling`), so the merge is an exact union.
+
+Pod overhead counts against each sandbox namespace's ResourceQuota. Set
+`sandbox.podOverhead` (whole millicores and Mi) to grow every sandbox quota by
+that overhead for each pod it admits. The controllers refuse a class whose
+overhead exceeds the declared headroom (reason `overhead`); with no headroom
+only a class without overhead is used. On OpenShift the installer reads the class's overhead and sets the
+headroom, rounded up.
+
+On OpenShift, select the class with
+`./install.sh local --platform openshift --runtime-class kata ...`; the
+installer checks it exists before any change. A later reinstall without
+`--runtime-class` refuses to switch an installation that uses another class
+back to the default; name the class explicitly to keep or change it. On kind
+the installer keeps installing and using `ai-sdlc-offline`.
+
+The chart reads the class field (`placement.RuntimeClass`, `runtimeClass`)
+case-insensitively, as the runtime's JSON decoding does, and refuses a document
+that spells it more than once. In the verifier, an unavailable reviewer class
+stops only new reviews and an unavailable verification class stops only new
+verifications; the handoff of approved work continues in the same cycle.
+
+Known limitation: the preflight accepts any handler, because the handler
+belongs to the platform; choosing a real sandbox class is the installer's
+responsibility.
+
+The `network=none` property below belongs to the kind handler. On another
+platform the namespaces' deny-all NetworkPolicy, enforced by the platform's
+CNI, is the network boundary, and the platform's class provides the kernel
+boundary. Evaluate the platform's sandbox before running untrusted
+generations on it.
 
 ## Why an offline runtime
 
@@ -80,7 +198,34 @@ An offline Pod using the pinned SCC image must then prove:
 
 Only the fixture's structured results establish network denial; exec failures,
 timeouts and unexpected server responses fail verification. Probe namespaces
-and the missing-handler RuntimeClass are deleted with UID preconditions.
+and the missing-handler RuntimeClass are deleted with UID preconditions. When
+a namespace or RuntimeClass `create` fails, it may still have committed
+server-side: the probe looks the resource up by name, adopts it only when it
+carries the `ai-sdlc-offline-conformance` label, and removes it so a retry
+cannot leak it.
+
+A probe command that fails before any result was checked is a launch failure,
+not a denial. A gVisor sandbox start race just after node creation, or a slow
+image pull, can cause one. A positive control — a check inside a probe pod
+that expects `reachable`, like the client to server-a checks — also fails as
+a launch failure: the fixture exits `CONTROL_FAILED` for it, and retrying a
+failed positive control can never hide a denial. The installer retries the
+whole probe in a fresh namespace up to three times, waiting 10 s and then
+20 s. It reports each failure with one class: `timeout`, `pull`, `start` or
+`exit <code>`. The message never includes command output. Some failures are
+never retried and stop the install, as before:
+
+- a failed check;
+- unexpected output;
+- a command inside a probe pod that exits on its own (code below 128): the
+  fixture exits this way when a local check fails;
+- any failed cleanup, so that a later attempt cannot hide leftover resources.
+
+After three launch failures the install stops with
+`no denial inferred (class: ...; attempts: 3)`. A passing report records
+`probeAttempts` and `retriedFailureClasses`. The per-node probe on workers
+follows the same rule, and its results move under `nodeVerification.nodes`.
+
 Native routed IPv6 and remote-cluster behavior are not validated by an
 IPv4-mapped test. No model request, repository task, stage transition or release
 is manufactured by these fixtures.

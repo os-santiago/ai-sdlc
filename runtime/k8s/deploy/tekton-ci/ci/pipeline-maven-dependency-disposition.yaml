@@ -1,0 +1,73 @@
+# Check out one trusted commit (the current base-branch head), resolve one
+# module's dependency listing through the repository manager and decide a
+# dependency advisory against it (#1732 stage 2): not_affected
+# (component_not_present or vulnerable_code_not_present), affected or
+# undetermined. The verdict comes back as a bounded summary; the record, the
+# comment, the OpenVEX document and the listing are under
+# dependency-disposition/ in the source workspace. It holds no credential and
+# publishes nothing; factory routing (#1732 stage 3) runs it before generation.
+apiVersion: tekton.dev/v1
+kind: Pipeline
+metadata:
+  name: ai-sdlc-maven-dependency-disposition
+  namespace: ai-sdlc-ci
+  labels:
+    app.kubernetes.io/part-of: ai-sdlc
+spec:
+  description: Check out a trusted commit, resolve one module's dependency listing and decide a dependency advisory against it.
+  params:
+    - name: repository
+      type: string
+    - name: revision
+      type: string
+    - name: module
+      type: string
+      default: "."
+    - name: issue
+      type: string
+    - name: timestamp
+      type: string
+  workspaces:
+    - name: source
+    - name: maven-cache
+    - name: maven-settings
+  tasks:
+    - name: checkout
+      taskRef:
+        name: source-checkout
+      params:
+        - name: repository
+          value: $(params.repository)
+        - name: revision
+          value: $(params.revision)
+      workspaces:
+        - name: output
+          workspace: source
+    - name: disposition
+      runAfter: [checkout]
+      taskRef:
+        name: maven-dependency-disposition
+      params:
+        - name: module
+          value: $(params.module)
+        - name: issue
+          value: $(params.issue)
+        - name: repository
+          value: $(params.repository)
+        # The record names the commit the checkout holds.
+        - name: revision
+          value: $(tasks.checkout.results.commit)
+        - name: timestamp
+          value: $(params.timestamp)
+      workspaces:
+        - name: source
+          workspace: source
+        - name: maven-cache
+          workspace: maven-cache
+        - name: maven-settings
+          workspace: maven-settings
+  results:
+    - name: commit
+      value: $(tasks.checkout.results.commit)
+    - name: summary
+      value: $(tasks.disposition.results.summary)

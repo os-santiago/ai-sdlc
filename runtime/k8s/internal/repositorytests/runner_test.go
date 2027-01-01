@@ -254,3 +254,66 @@ func TestReapAllWaitsForEveryChild(t *testing.T) {
 		t.Fatal("waiting for no children blocked")
 	}
 }
+
+func TestAnalyzeRunsEachCommandWithItsTimeoutAndCleanEnvironment(t *testing.T) {
+	r, _ := runner(t, []string{"/bin/sh", "-c", "exit 0"}, "")
+	t.Setenv("SECRET", "must-not-leak")
+	if _, err := r.Analyze(context.Background()); err == nil {
+		t.Fatal("analysis without settings must be refused")
+	}
+	r.Verification.Analysis = &project.Analysis{Commands: [][]string{
+		{"/bin/sh", "-c", `test -z "$SECRET" && test "$HOME" = "$TMPDIR"`},
+		{"/bin/sh", "-c", "exit 4"},
+		{"no-such-analyzer-on-the-reviewed-path"},
+		{"/bin/sh", "-c", "sleep 60 & sleep 60"},
+	}, TimeoutSeconds: 1}
+	started := time.Now()
+	got, err := r.Analyze(context.Background())
+	if err != nil || len(got) != 4 || got[0] != 0 || got[1] != 4 || got[2] != 125 || got[3] != 124 || time.Since(started) > 20*time.Second {
+		t.Fatal("analysis exit codes", got, err, time.Since(started))
+	}
+}
+
+func TestRunWithAMissingProgramReadsNoReport(t *testing.T) {
+	r, workspace := runner(t, []string{"no-such-test-runner-on-the-reviewed-path"}, "report.xml")
+	if err := os.WriteFile(filepath.Join(workspace, "report.xml"), []byte("not xml"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := r.Run(context.Background()); err != nil || got.ExitCode != 125 || got.Tests != nil {
+		t.Fatal("a command that could not be found has no report", got, err)
+	}
+}
+
+// Format names a formatter not on the reviewed PATH 127, apart from a
+// command killed by a signal (125), and names the runner's observation as
+// the cause; a formatter's own exit, 125 included, has no cause (issue
+// #1831).
+func TestFormatSeparatesNotFoundFromASignal(t *testing.T) {
+	r, _ := runner(t, nil, "")
+	format := func(command ...string) (int, string) {
+		t.Helper()
+		r.Verification.Format = &project.Format{Command: command, TimeoutSeconds: 30}
+		code, timedOut, cause, err := r.Format(context.Background())
+		if err != nil || timedOut {
+			t.Fatal(command, err, timedOut)
+		}
+		return code, cause
+	}
+	for name, c := range map[string]struct {
+		command []string
+		code    int
+		cause   string
+	}{
+		"not found":   {[]string{"no-such-formatter-1831"}, FormatNotFoundExitCode, FormatCauseUnavailable},
+		"not started": {[]string{"/nonexistent/formatter"}, 125, FormatCauseUnavailable},
+		"signal":      {[]string{"/bin/sh", "-c", "kill -KILL $$"}, 125, FormatCauseSignal},
+		"own 125":     {[]string{"/bin/sh", "-c", "exit 125"}, 125, ""},
+		"own 200":     {[]string{"/bin/sh", "-c", "exit 200"}, 200, ""},
+		"own 2":       {[]string{"/bin/sh", "-c", "exit 2"}, 2, ""},
+		"success":     {[]string{"/bin/sh", "-c", "exit 0"}, 0, ""},
+	} {
+		if code, cause := format(c.command...); code != c.code || cause != c.cause {
+			t.Fatal(name, code, cause)
+		}
+	}
+}

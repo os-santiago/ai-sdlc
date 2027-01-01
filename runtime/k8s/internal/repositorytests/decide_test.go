@@ -160,3 +160,218 @@ func TestWeakDecisionsIgnoreTimeoutsAndUnrunnableCrossRuns(t *testing.T) {
 		}
 	}
 }
+
+func withAnalysis(v project.Verification, commands int) project.Verification {
+	v.Analysis = &project.Analysis{Commands: make([][]string, commands), TimeoutSeconds: 60}
+	for i := range v.Analysis.Commands {
+		v.Analysis.Commands[i] = []string{"lint", strconv.Itoa(i)}
+	}
+	return v
+}
+
+func analysed(r Run, codes ...int) Run {
+	r.Analysis = codes
+	return r
+}
+
+func TestAnalysisRefusesOnlyNewFailures(t *testing.T) {
+	for _, report := range []bool{true, false} {
+		v := withAnalysis(verification(report, 2), 3)
+		c := runs(2, candidate)
+		c[0] = analysed(candidate, 0, 1, 2)
+		b := baseline
+		if !report {
+			b = Run{ExitCode: 0}
+		}
+		// Command 0 passes on both; 1 fails on both (no signal); 2 newly fails.
+		d := Decide(v, Evidence{Baseline: analysed(b, 0, 1, 0), Cross: cross, Candidate: c, Changes: changes})
+		if d.Passed || d.Reason != "candidate-analysis" || d.Summary.AnalysisCommands != 3 || d.Summary.AnalysisBaselineFailing != 1 || d.Summary.AnalysisNewFailures != 1 {
+			t.Fatal("new analysis failure", report, d)
+		}
+		// A candidate that fixes the baseline's finding and adds none passes.
+		c[0] = analysed(candidate, 0, 0, 0)
+		d = Decide(v, Evidence{Baseline: analysed(b, 0, 1, 0), Cross: cross, Candidate: c, Changes: changes})
+		if !d.Passed || d.Reason != "" || d.Summary.AnalysisBaselineFailing != 1 || d.Summary.AnalysisNewFailures != 0 {
+			t.Fatal("clean candidate", report, d)
+		}
+		// A timeout (124) or an analyzer that could not run (125) on the
+		// candidate, after a clean baseline, is a new failure too.
+		for _, code := range []int{124, 125} {
+			c[0] = analysed(candidate, code, 0, 0)
+			if d := Decide(v, Evidence{Baseline: analysed(b, 0, 0, 0), Cross: cross, Candidate: c, Changes: changes}); d.Reason != "candidate-analysis" {
+				t.Fatal("analysis exit", code, d)
+			}
+		}
+	}
+}
+
+func TestAnalysisNeverMasksAnEarlierTestRefusal(t *testing.T) {
+	v := withAnalysis(verification(true, 2), 1)
+	failed := runs(2, Run{ExitCode: 1, Tests: candidate.Tests})
+	failed[0] = analysed(failed[0], 1)
+	d := Decide(v, Evidence{Baseline: analysed(baseline, 0), Cross: cross, Candidate: failed, Changes: changes})
+	if d.Reason != "candidate-failed" || d.Summary.AnalysisNewFailures != 1 {
+		t.Fatal("test refusal must come first", d)
+	}
+}
+
+func TestAnalysisEvidenceMustMatchTheSettings(t *testing.T) {
+	with := withAnalysis(verification(true, 2), 2)
+	ok := runs(2, candidate)
+	ok[0] = analysed(candidate, 0, 0)
+	repeated := runs(2, analysed(candidate, 0, 0))
+	for name, c := range map[string]struct {
+		v project.Verification
+		e Evidence
+	}{
+		"missing on the baseline":   {with, Evidence{Baseline: baseline, Cross: cross, Candidate: ok, Changes: changes}},
+		"missing on the candidate":  {with, Evidence{Baseline: analysed(baseline, 0, 0), Cross: cross, Candidate: runs(2, candidate), Changes: changes}},
+		"too few codes":             {with, Evidence{Baseline: analysed(baseline, 0), Cross: cross, Candidate: ok, Changes: changes}},
+		"on the cross run":          {with, Evidence{Baseline: analysed(baseline, 0, 0), Cross: analysed(cross, 0, 0), Candidate: ok, Changes: changes}},
+		"on a repetition":           {with, Evidence{Baseline: analysed(baseline, 0, 0), Cross: cross, Candidate: repeated, Changes: changes}},
+		"without analysis settings": {verification(true, 2), Evidence{Baseline: analysed(baseline, 0, 0), Cross: cross, Candidate: ok, Changes: changes}},
+	} {
+		if d := Decide(c.v, c.e); d.Passed || d.Reason != "incomplete-evidence" {
+			t.Fatal(name, d)
+		}
+	}
+	if d := Decide(with, Evidence{Baseline: analysed(baseline, 0, 0), Cross: cross, Candidate: ok, Changes: changes}); !d.Passed {
+		t.Fatal("matching evidence", d)
+	}
+}
+
+// Without analysis the summary encodes exactly as before, so decision digests
+// and proofs of existing manifests are unchanged.
+func TestSummaryWithoutAnalysisIsUnchanged(t *testing.T) {
+	d := Decide(verification(true, 2), Evidence{Baseline: baseline, Cross: cross, Candidate: runs(2, candidate), Changes: changes})
+	raw, _ := json.Marshal(d)
+	if strings.Contains(string(raw), "analysis") {
+		t.Fatal("absent analysis encoded", string(raw))
+	}
+	if string(candidate.Encode()) != `{"exitCode":0,"tests":{"`+id("a")+`":"pass","`+id("b")+`":"pass"}}` {
+		t.Fatal("result line changed", string(candidate.Encode()))
+	}
+}
+
+func TestParseRunBoundsAnalysisCodes(t *testing.T) {
+	if r, err := ParseRun([]byte(`{"exitCode":0,"analysis":[0,1,124,255]}`)); err != nil || len(r.Analysis) != 4 {
+		t.Fatal("valid analysis codes", r, err)
+	}
+	for _, bad := range []string{
+		`{"exitCode":0,"analysis":[0,0,0,0,0]}`,
+		`{"exitCode":0,"analysis":[256]}`,
+		`{"exitCode":0,"analysis":[-1]}`,
+		`{"exitCode":0,"analysis":["0"]}`,
+		`{"exitCode":0,"analysis":{}}`,
+	} {
+		if _, err := ParseRun([]byte(bad)); err == nil {
+			t.Fatal("accepted", bad)
+		}
+	}
+}
+
+// A dependency-defining file is harness even when harnessGlobs omit it: the
+// cache the runs read was prefetched from the base revision's files.
+func TestChangingADependencyFileIsAHarnessChange(t *testing.T) {
+	v := verification(true, 2)
+	v.Dependencies = &project.Dependencies{CachePath: "/deps", KeyGlobs: []string{"**/pom.xml", ".mvn/**"}}
+	for _, path := range []string{"pom.xml", "module/pom.xml", ".mvn/maven.config"} {
+		d := Decide(v, Evidence{Baseline: baseline, Cross: cross, Candidate: runs(2, candidate), Changes: append(append([]Change{}, changes...), Change{Path: path})})
+		if d.Passed || d.Reason != "harness-changed" {
+			t.Fatal(path, d)
+		}
+	}
+	if d := Decide(v, Evidence{Baseline: baseline, Cross: cross, Candidate: runs(2, candidate), Changes: changes}); !d.Passed {
+		t.Fatal("a source change was refused", d)
+	}
+}
+
+func dependencyDecision() project.Verification {
+	v := verification(true, 2)
+	v.Dependencies = &project.Dependencies{CachePath: "/deps", KeyGlobs: []string{"**/pom.xml", ".mvn/**"}}
+	return v
+}
+
+func versionChange(path, from, to string) project.DependencyVersionChange {
+	return project.DependencyVersionChange{Path: path, GroupID: "org.apache.commons", ArtifactID: "commons-text", From: from, To: to}
+}
+
+func TestDependencyVersionUpdatesAreNotHarnessChanges(t *testing.T) {
+	v := dependencyDecision()
+	update := Change{Path: "rest-villains/pom.xml", VersionOnly: true, DependencyVersions: []project.DependencyVersionChange{versionChange("rest-villains/pom.xml", "1.9", "1.10.0")}}
+	root := Change{Path: "pom.xml", VersionOnly: true, DependencyVersions: []project.DependencyVersionChange{versionChange("pom.xml", "1.9", "")}}
+	whitespace := Change{Path: "rest-heroes/pom.xml", VersionOnly: true, DependencyVersions: []project.DependencyVersionChange{}}
+	d := Decide(v, Evidence{Baseline: baseline, Cross: cross, Candidate: runs(2, candidate), Changes: append(append([]Change{}, changes...), update, root, whitespace)})
+	if !d.Passed || len(d.Summary.DependencyVersionChanges) != 2 || d.Summary.DependencyVersionChanges[0] != update.DependencyVersions[0] ||
+		d.Summary.DependencyVersionChanges[1] != root.DependencyVersions[0] {
+		t.Fatal("version update refused", d)
+	}
+	raw, _ := json.Marshal(d.Summary)
+	if !strings.Contains(string(raw), `"dependencyVersionChanges":[{"path":"rest-villains/pom.xml","groupId":"org.apache.commons","artifactId":"commons-text","from":"1.9","to":"1.10.0"}`) {
+		t.Fatal("summary", string(raw))
+	}
+	// Without a version update the summary is unchanged.
+	plain := Decide(v, Evidence{Baseline: baseline, Cross: cross, Candidate: runs(2, candidate), Changes: changes})
+	if raw, _ := json.Marshal(plain.Summary); strings.Contains(string(raw), "dependencyVersion") {
+		t.Fatal("a summary without an update changed", string(raw))
+	}
+	// A version update alone still needs a changed test, and a missing
+	// release fails the offline candidate run.
+	if d := Decide(v, Evidence{Baseline: baseline, Cross: cross, Candidate: runs(2, candidate), Changes: []Change{{Path: "Fix.java"}, update}}); d.Reason != "no-test-change" {
+		t.Fatal("update without a test", d.Reason)
+	}
+	failed := Run{ExitCode: 1, Tests: map[string]string{}}
+	if d := Decide(v, Evidence{Baseline: baseline, Cross: cross, Candidate: runs(2, failed), Changes: append(append([]Change{}, changes...), update)}); d.Reason != "candidate-failed" {
+		t.Fatal("offline failure", d.Reason)
+	}
+}
+
+func TestOtherDependencyKeyFileChangesStayHarness(t *testing.T) {
+	v := dependencyDecision()
+	ok := []project.DependencyVersionChange{versionChange("pom.xml", "1.9", "1.10.0")}
+	many := make([]project.DependencyVersionChange, 0, project.MaxDependencyVersionChanges+1)
+	for i := 0; i <= project.MaxDependencyVersionChanges; i++ {
+		c := versionChange("pom.xml", "1.9", "1.10.0")
+		c.ArtifactID += strings.Repeat("x", i)
+		many = append(many, c)
+	}
+	split := func(n int) []project.DependencyVersionChange { return many[:n] }
+	for name, extra := range map[string][]Change{
+		"not version only":     {{Path: "pom.xml", DependencyVersions: ok}},
+		"added pom":            {{Path: "pom.xml", Added: true, VersionOnly: true, DependencyVersions: ok}},
+		"deleted pom":          {{Path: "pom.xml", Deleted: true, VersionOnly: true, DependencyVersions: ok}},
+		"maven config":         {{Path: ".mvn/maven.config", VersionOnly: true, DependencyVersions: []project.DependencyVersionChange{}}},
+		"snapshot recorded":    {{Path: "pom.xml", VersionOnly: true, DependencyVersions: []project.DependencyVersionChange{versionChange("pom.xml", "1.9", "2.0-SNAPSHOT")}}},
+		"other path recorded":  {{Path: "pom.xml", VersionOnly: true, DependencyVersions: []project.DependencyVersionChange{versionChange("a/pom.xml", "1.9", "2.0")}}},
+		"unchanged recorded":   {{Path: "pom.xml", VersionOnly: true, DependencyVersions: []project.DependencyVersionChange{versionChange("pom.xml", "1.9", "1.9")}}},
+		"too many in one file": {{Path: "pom.xml", VersionOnly: true, DependencyVersions: many}},
+		"too many in total": {
+			{Path: "pom.xml", VersionOnly: true, DependencyVersions: split(project.MaxDependencyVersionChanges)},
+			{Path: "a/pom.xml", VersionOnly: true, DependencyVersions: []project.DependencyVersionChange{versionChange("a/pom.xml", "1.9", "2.0")}},
+		},
+		"update next to a harness change": {{Path: "pom.xml", VersionOnly: true, DependencyVersions: ok}, {Path: "Makefile"}},
+	} {
+		d := Decide(v, Evidence{Baseline: baseline, Cross: cross, Candidate: runs(2, candidate), Changes: append(append([]Change{}, changes...), extra...)})
+		if d.Passed || d.Reason != "harness-changed" || d.Summary.DependencyVersionChanges != nil {
+			t.Fatal(name, d.Reason, d.Summary.DependencyVersionChanges)
+		}
+	}
+	// A pom.xml the manifest's own harness globs name stays harness.
+	v.HarnessGlobs = append(v.HarnessGlobs, "pom.xml")
+	if d := Decide(v, Evidence{Baseline: baseline, Cross: cross, Candidate: runs(2, candidate), Changes: append(append([]Change{}, changes...), Change{Path: "pom.xml", VersionOnly: true, DependencyVersions: ok})}); d.Reason != "harness-changed" {
+		t.Fatal("harness glob", d.Reason)
+	}
+	// A POM the test globs match is still not a changed test.
+	tested := dependencyDecision()
+	tested.TestGlobs = append(tested.TestGlobs, "**/pom.xml")
+	update := Change{Path: "pom.xml", VersionOnly: true, DependencyVersions: ok}
+	if d := Decide(tested, Evidence{Baseline: baseline, Cross: cross, Candidate: runs(2, candidate), Changes: []Change{{Path: "Fix.java"}, update}}); d.Reason != "no-test-change" || len(d.Summary.ChangedTestFiles) != 0 {
+		t.Fatal("a version update counted as a test", d.Reason, d.Summary.ChangedTestFiles)
+	}
+	// Without a dependencies section the exception does not exist.
+	plain := verification(true, 2)
+	plain.HarnessGlobs = []string{"**/pom.xml"}
+	if d := Decide(plain, Evidence{Baseline: baseline, Cross: cross, Candidate: runs(2, candidate), Changes: append(append([]Change{}, changes...), Change{Path: "pom.xml", VersionOnly: true, DependencyVersions: ok})}); d.Reason != "harness-changed" {
+		t.Fatal("no dependencies", d.Reason)
+	}
+}

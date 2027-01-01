@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -249,27 +250,6 @@ func TestResourceWaitBindsExactRunningPod(t *testing.T) {
 		})
 	}
 }
-func TestResourceWaitRunningNamesTheExpiredStartDeadline(t *testing.T) {
-	r, _ := resourcesFixture(t, func(_ *Resources, pod core.Pod, w http.ResponseWriter, _ *http.Request) {
-		pod.Status.Phase = core.PodPending
-		pod.Status.ContainerStatuses = nil
-		writeResource(w, 200, pod)
-	})
-	_, pod, _ := bindingFixture(t)
-	r.expires = time.Now().Add(250 * time.Millisecond)
-	session, err := r.WaitRunning(context.Background(), string(pod.UID))
-	if session != nil || !StartDeadline(err) || !errors.Is(err, ErrTransport) {
-		t.Fatal("expired start wait was not named", err)
-	}
-	if err.Error() == ErrTransport.Error() {
-		t.Fatal("deadline kept the coarse message")
-	}
-	for _, other := range []error{nil, ErrTransport, errors.New("sensitive-fixture")} {
-		if StartDeadline(other) {
-			t.Fatal("unrelated failure named as start deadline")
-		}
-	}
-}
 func TestResourceDeleteUsesUIDAndObservesRemoval(t *testing.T) {
 	for _, which := range []string{"pod", "config", "expired", "replacement", "conflict", "still-present", "missing"} {
 		t.Run(which, func(t *testing.T) {
@@ -325,6 +305,12 @@ func TestResourceDeleteUsesUIDAndObservesRemoval(t *testing.T) {
 			}
 			if deletes.Load() != 1 || ((which == "conflict" || which == "missing") && gets.Load() != 0) {
 				t.Fatal("cleanup retried or ignored response")
+			}
+			// The failed removal step is named and bounded; the error still
+			// unwraps to the transport error every caller stops on.
+			want := map[string]string{"conflict": "delete-status-409", "replacement": "observe-identity", "still-present": "observe-timeout"}[which]
+			if got := RemovalStep(err); got != want || (want != "" && (!KnownRemovalStep(got) || !errors.Is(err, ErrTransport))) {
+				t.Fatalf("removal step %q, want %q", got, want)
 			}
 		})
 	}
@@ -459,5 +445,234 @@ func TestReviewRecoveryCleanupIsNamespaceAndUIDBound(t *testing.T) {
 	}
 	if calls.Load() != 3 {
 		t.Fatal("unexpected cleanup calls", calls.Load())
+	}
+}
+
+func TestRemovalStepsAreBounded(t *testing.T) {
+	for _, good := range []string{"invalid-uid", "delete-request", "delete-permission", "observe-request", "observe-permission", "observe-timeout", "observe-decode", "observe-identity", "delete-status-409", "observe-status-5xx", "delete-status-invalid"} {
+		if !KnownRemovalStep(good) {
+			t.Fatal(good)
+		}
+	}
+	for _, bad := range []string{"", "delete-status-418", "observe-status-6xx", "delete-status-409x", "observe", "delete-sensitive"} {
+		if KnownRemovalStep(bad) {
+			t.Fatal(bad)
+		}
+	}
+	for status, want := range map[int]string{409: "409", 404: "4xx", 503: "503", 302: "3xx", 700: "invalid", 0: "invalid"} {
+		if got := statusClass(status); got != want || !KnownRemovalStep("delete-status-"+got) {
+			t.Fatal(status, got)
+		}
+	}
+	if RemovalStep(ErrTransport) != "" {
+		t.Fatal("an unrelated error has no removal step")
+	}
+}
+
+// A dropped connection or an overloaded API server during removal is retried
+// within the same bound (evaluation battery 27 stopped a review at
+// cleanup-config-observe-request after one failed GET); a refusal is not.
+func TestResourceRemovalRetriesTransientFailures(t *testing.T) {
+	for _, which := range []string{"delete-503", "delete-429", "delete-dropped", "observe-dropped", "observe-503", "observe-502", "observe-forbidden", "delete-forbidden", "delete-always-503", "observe-always-dropped"} {
+		t.Run(which, func(t *testing.T) {
+			var deletes, gets atomic.Int32
+			drop := func(w http.ResponseWriter) {
+				conn, _, err := w.(http.Hijacker).Hijack()
+				if err == nil {
+					_ = conn.Close()
+				}
+			}
+			r, _ := resourcesFixture(t, func(_ *Resources, _ core.Pod, w http.ResponseWriter, request *http.Request) {
+				if request.Method == "DELETE" {
+					n := deletes.Add(1)
+					switch {
+					case which == "delete-503" && n == 1, which == "delete-always-503":
+						w.WriteHeader(503)
+					case which == "delete-429" && n == 1:
+						w.WriteHeader(429)
+					case which == "delete-forbidden":
+						w.WriteHeader(403)
+					case which == "delete-dropped" && n == 1:
+						drop(w)
+					default:
+						writeResource(w, 200, meta.Status{Status: "Success"})
+					}
+					return
+				}
+				n := gets.Add(1)
+				switch {
+				case which == "observe-always-dropped", which == "observe-dropped" && n == 1:
+					drop(w)
+				case which == "observe-503" && n == 1:
+					w.WriteHeader(503)
+				case which == "observe-502" && n == 1:
+					w.WriteHeader(502)
+				case which == "observe-forbidden":
+					w.WriteHeader(403)
+				default:
+					w.WriteHeader(404)
+				}
+			})
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			started := time.Now()
+			err := r.DeleteConfig(ctx, fixtureConfigUID)
+			if time.Since(started) > 3*time.Second {
+				t.Fatal("removal exceeded its bound")
+			}
+			switch which {
+			case "delete-forbidden":
+				if RemovalStep(err) != "delete-permission" || deletes.Load() != 1 || gets.Load() != 0 {
+					t.Fatalf("delete refusal retried or misnamed: %v deletes=%d", err, deletes.Load())
+				}
+			case "delete-always-503":
+				if RemovalStep(err) != "delete-status-503" || deletes.Load() < 2 || gets.Load() != 0 {
+					t.Fatalf("persistent delete failure %q deletes=%d", RemovalStep(err), deletes.Load())
+				}
+			case "observe-forbidden":
+				if RemovalStep(err) != "observe-permission" || gets.Load() != 1 {
+					t.Fatalf("refusal retried or misnamed: %v gets=%d", err, gets.Load())
+				}
+			case "observe-always-dropped":
+				if step := RemovalStep(err); step != "observe-request" && step != "observe-timeout" {
+					t.Fatalf("persistent failure step %q", step)
+				}
+				if gets.Load() < 2 {
+					t.Fatal("transient observation failure not retried")
+				}
+			default:
+				if err != nil {
+					t.Fatalf("transient failure not retried: %v", err)
+				}
+			}
+		})
+	}
+}
+
+// A dropped connection or a 503 while waiting for the pod is repeated within
+// the read's bound (battery 28 stopped an attempt at readiness-request); a
+// refusal is named at once.
+func TestResourceReadinessRetriesTransientReads(t *testing.T) {
+	for _, which := range []string{"dropped", "503", "forbidden"} {
+		t.Run(which, func(t *testing.T) {
+			var reads atomic.Int32
+			r, _ := resourcesFixture(t, func(_ *Resources, pod core.Pod, w http.ResponseWriter, _ *http.Request) {
+				n := reads.Add(1)
+				switch {
+				case which == "forbidden":
+					w.WriteHeader(403)
+					return
+				case which == "dropped" && n == 1:
+					if conn, _, err := w.(http.Hijacker).Hijack(); err == nil {
+						_ = conn.Close()
+					}
+					return
+				case which == "503" && n == 1:
+					w.WriteHeader(503)
+					return
+				}
+				writeResource(w, 200, pod)
+			})
+			_, pod, _ := bindingFixture(t)
+			session, err := r.WaitRunning(context.Background(), string(pod.UID))
+			if which == "forbidden" {
+				if err == nil || ReadinessStep(err) != "permission" || reads.Load() != 1 {
+					t.Fatalf("refusal retried or misnamed: %q reads=%d", ReadinessStep(err), reads.Load())
+				}
+				return
+			}
+			if err != nil || session == nil || reads.Load() < 2 {
+				t.Fatalf("transient read not retried: %v reads=%d", err, reads.Load())
+			}
+		})
+	}
+}
+
+// A read reserve keeps a retry from starving the caller's next step (audit of
+// #805): with too little room for the reserve plus a full attempt, a
+// transient failure is returned after the first attempt; without a reserve,
+// or with room for it, the read retries.
+func TestReadReserveLimitsRetries(t *testing.T) {
+	failing := func(calls *int) func() ([]byte, int, error) {
+		return func() ([]byte, int, error) {
+			*calls++
+			return nil, 0, ErrTransport
+		}
+	}
+	expires := time.Now().Add(time.Minute)
+	for _, tc := range []struct {
+		name    string
+		budget  time.Duration
+		reserve time.Duration
+		retried bool
+	}{
+		{"no-reserve", 2 * time.Second, 0, true},
+		{"reserve-too-large", 5 * time.Second, 10 * time.Second, false},
+		{"room-for-reserve", 20 * time.Second, time.Second, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), tc.budget)
+			defer cancel()
+			if tc.reserve > 0 {
+				ctx = withReadReserve(ctx, tc.reserve)
+			}
+			calls := 0
+			if _, _, err := retryTransient(ctx, expires, failing(&calls)); err == nil {
+				t.Fatal("failure hidden")
+			}
+			if (calls > 1) != tc.retried {
+				t.Fatalf("calls=%d, want retried=%v", calls, tc.retried)
+			}
+		})
+	}
+}
+
+// Every read that shares its budget with a side-effecting or long step that
+// follows keeps a reserve (audits of #805): the first ConfigMap read before
+// the pod POST, the start and import observations, the candidate and review
+// export observations, and the publication observation.
+func TestReadReserveCallSites(t *testing.T) {
+	want := map[string][]string{
+		"resources.go": {"r.getConfig(withReadReserve(ctx, readAttemptBound+time.Second), configUID)"},
+		"workspace.go": {
+			"s.observe(withReadReserve(ctx, 30*time.Second+readAttemptBound), false)",
+			"s.observe(withReadReserve(ctx, readAttemptBound+time.Second), false)",
+			"s.inspect(withReadReserve(ctx, 30*time.Second+readAttemptBound), true)",
+		},
+		"exchange.go": {"s.inspect(withReadReserve(ctx, 2*readAttemptBound), true)"},
+		"review.go":   {"s.inspect(withReadReserve(ctx, 2*readAttemptBound), true)"},
+	}
+	for file, sites := range want {
+		raw, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, site := range sites {
+			if !strings.Contains(string(raw), site) {
+				t.Errorf("%s lost the read reserve %q", file, site)
+			}
+		}
+	}
+}
+
+// Each export failure is named by a bounded step (battery 30 lost a candidate
+// at a bare "export"); the error still unwraps to the transport error.
+func TestExportStepsAreBounded(t *testing.T) {
+	for _, step := range []string{"before", "before-running", "helper-transport", "helper-exit-1", "helper-exit-255", "helper-exit", "decode", "after", "after-identity"} {
+		if !KnownExportStep(step) {
+			t.Errorf("%q not known", step)
+		}
+	}
+	for _, step := range []string{"", "helper-exit-0", "helper-exit-256", "export", "before-x"} {
+		if KnownExportStep(step) {
+			t.Errorf("%q accepted", step)
+		}
+	}
+	if helperExitStep(3) != "helper-exit-3" || helperExitStep(0) != "helper-exit" || helperExitStep(300) != "helper-exit" {
+		t.Fatal("helper exit step")
+	}
+	err := exportFailure("decode", ErrTransport)
+	if ExportStep(err) != "decode" || !errors.Is(err, ErrTransport) {
+		t.Fatal("export step lost or hides the transport error")
 	}
 }

@@ -1,0 +1,7 @@
+---
+# run_battery.py budget and cell label (./install.sh eval sets them).
+ai_sdlc_eval_attempts: 2
+ai_sdlc_eval_timeout_minutes: 15
+ai_sdlc_eval_settle_minutes: 5
+# Model label of the evaluation cell (run_battery.py --cell-model-path).
+ai_sdlc_eval_cell: ""

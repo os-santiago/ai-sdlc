@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "repository": "os-santiago/otel-example-quarkus",
+  "baseBranch": "main",
+  "modules": {
+    ".": {
+      "status": "supported",
+      "services": [
+        "none"
+      ],
+      "mavenArgs": [],
+      "note": "Single-module repository: pom.xml at the root (module \".\"), Quarkus 3.36.3 on Java 21 (maven.compiler.release 21; the catalog's Maven image is JDK 25), packaging jar with the default fast-jar under target/quarkus-app. The tests use in-memory H2 and disable the OpenTelemetry SDK in the %test profile, so they need no service and no network. Reviewed from the repository files on 2026-12-18; no cluster run yet. maven-image needs --image otel-example-quarkus, the image repository name (deploy/ansible/local-evaluation/roles/production module path \".\")."
+    }
+  }
+}
