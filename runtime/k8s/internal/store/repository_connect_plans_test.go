@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // These tests cover the repository connect plans (migration 0101, issue
@@ -364,25 +365,19 @@ func TestConnectPlanAbortAndRecordRaceInBothOrders(t *testing.T) {
 			}
 			var wg sync.WaitGroup
 			var abortErr, connectErr error
-			retry := func(call func() error) error {
-				for attempt := 0; attempt < 200; attempt++ {
-					err := call()
-					if !errors.Is(err, ErrConnectPlan) {
-						return err
-					}
-				}
-				return ErrConnectPlan
-			}
 			wg.Add(2)
 			go func() {
 				defer wg.Done()
-				abortErr = retry(func() error { _, err := f.admin.AbortConnectPlan(ctx, plan); return err })
+				abortErr = retryConnectPlanLock(connectPlanLockBudget, func() error { _, err := f.admin.AbortConnectPlan(ctx, plan); return err })
 			}()
 			go func() {
 				defer wg.Done()
-				connectErr = retry(func() error { _, err := f.admin.ConnectRepository(ctx, toRequest(plan, target)); return err })
+				connectErr = retryConnectPlanLock(connectPlanLockBudget, func() error { _, err := f.admin.ConnectRepository(ctx, toRequest(plan, target)); return err })
 			}()
 			wg.Wait()
+			if errors.Is(abortErr, errConnectPlanLockStarved) || errors.Is(connectErr, errConnectPlanLockStarved) {
+				t.Fatal("the maintenance lock was never acquired", abortErr, connectErr)
+			}
 			var targetRows int
 			if err := f.admin.Pool.QueryRow(`SELECT count(*) FROM repository_connections WHERE repository=$1`, target).Scan(&targetRows); err != nil {
 				t.Fatal(err)
@@ -393,6 +388,106 @@ func TestConnectPlanAbortAndRecordRaceInBothOrders(t *testing.T) {
 			default:
 				t.Fatal("the race left an inconsistent state", state, abortErr, connectErr, targetRows)
 			}
+		}
+	})
+}
+
+// errConnectPlanLockStarved is what a spent retry budget reports: the
+// maintenance lock was never acquired inside it. It is a distinct sentinel
+// so an exhausted budget fails as the test's own wait failing, never as the
+// refusal sentinel a real call returned.
+var errConnectPlanLockStarved = errors.New("repository connect plan: the maintenance lock was never acquired")
+
+// connectPlanLockBudget bounds one abort/record attempt's wait for the
+// maintenance lock. The contender holds it inside a transaction bounded by
+// its own timeouts (10 s context, 5 s statement), so a spent budget is a
+// stuck holder, not a runner that could not keep up — the bound is time,
+// never a count of tight retries a loaded runner could burn in a burst.
+const connectPlanLockBudget = 30 * time.Second
+
+// connectPlanLockBackoff spaces two retries so the loser does not spin
+// transactions against the winner's lock.
+const connectPlanLockBackoff = 5 * time.Millisecond
+
+// retryConnectPlanLock calls call until it returns anything but the bare
+// ErrConnectPlan a refused maintenance try-lock surfaces as
+// (ErrRepositoryConnection folds into it), or the budget is spent. No
+// named refusal wraps ErrConnectPlan — every terminal answer (aborted,
+// connected, unknown, ...) is its own sentinel — so one is never retried
+// past. A spent budget returns errConnectPlanLockStarved, never the
+// refusal sentinel itself.
+func retryConnectPlanLock(budget time.Duration, call func() error) error {
+	deadline := time.Now().Add(budget)
+	for {
+		if err := call(); !errors.Is(err, ErrConnectPlan) {
+			return err
+		}
+		if !time.Now().Before(deadline) {
+			return errConnectPlanLockStarved
+		}
+		time.Sleep(connectPlanLockBackoff)
+	}
+}
+
+// retryConnectPlanLock, deterministically and without a database: a fake
+// call refuses on the lock a bounded number of times, then answers. Each
+// mutant runs under its own name.
+func TestRetryConnectPlanLock(t *testing.T) {
+	t.Run("success-first-call", func(t *testing.T) {
+		calls := 0
+		if err := retryConnectPlanLock(time.Second, func() error { calls++; return nil }); err != nil || calls != 1 {
+			t.Fatal("a succeeding call was retried", err, calls)
+		}
+	})
+	t.Run("terminal-refusal-not-retried", func(t *testing.T) {
+		calls := 0
+		err := retryConnectPlanLock(time.Hour, func() error { calls++; return ErrConnectPlanAborted })
+		if !errors.Is(err, ErrConnectPlanAborted) || calls != 1 {
+			t.Fatal("a named refusal was retried or rewritten", err, calls)
+		}
+	})
+	t.Run("other-error-not-retried", func(t *testing.T) {
+		other := errors.New("unrelated failure")
+		calls := 0
+		if err := retryConnectPlanLock(time.Hour, func() error { calls++; return other }); !errors.Is(err, other) || calls != 1 {
+			t.Fatal("an error outside the refusal family was retried or rewritten", err, calls)
+		}
+	})
+	t.Run("success-after-n-lock-refusals", func(t *testing.T) {
+		calls := 0
+		err := retryConnectPlanLock(connectPlanLockBudget, func() error {
+			calls++
+			if calls <= 3 {
+				return ErrConnectPlan
+			}
+			return nil
+		})
+		if err != nil || calls != 4 {
+			t.Fatal("the answer after lock refusals was not returned", err, calls)
+		}
+	})
+	t.Run("terminal-after-n-lock-refusals", func(t *testing.T) {
+		calls := 0
+		err := retryConnectPlanLock(connectPlanLockBudget, func() error {
+			calls++
+			if calls <= 2 {
+				return ErrConnectPlan
+			}
+			return ErrConnectPlanConnected
+		})
+		if !errors.Is(err, ErrConnectPlanConnected) || calls != 3 {
+			t.Fatal("the terminal refusal after lock refusals was not returned", err, calls)
+		}
+	})
+	t.Run("starved-budget-reports-lock", func(t *testing.T) {
+		calls := 0
+		start := time.Now()
+		err := retryConnectPlanLock(50*time.Millisecond, func() error { calls++; return ErrConnectPlan })
+		if !errors.Is(err, errConnectPlanLockStarved) || calls == 0 {
+			t.Fatal("a spent budget did not report the lock starved", err, calls)
+		}
+		if elapsed := time.Since(start); elapsed > 5*time.Second {
+			t.Fatal("the budget did not bound the retries", elapsed, calls)
 		}
 	})
 }

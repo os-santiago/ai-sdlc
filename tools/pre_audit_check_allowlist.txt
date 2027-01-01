@@ -105,6 +105,7 @@ runtime/k8s/internal/podtransport/review_kind_test.go:1:polls the kind cluster
 runtime/k8s/internal/podtransport/workspace_kind_test.go:1:polls the kind cluster
 runtime/k8s/internal/repositorytests/ready_linux_test.go:1:lets WaitReady start before PublishReady
 runtime/k8s/internal/repositorytests/runner_test.go:1:waits for the killed process to leave /proc
+runtime/k8s/internal/store/repository_connect_plans_test.go:1:paces the maintenance-lock retries of the abort/record race
 runtime/k8s/internal/store/repair_lock_test.go:1:polls for the lock holder
 runtime/k8s/internal/store/repair_model_lifecycle_test.go:2:polls, then waits out the remaining lifetime
 runtime/k8s/internal/store/upgrade_fence_test.go:2:polls for the fence holder
