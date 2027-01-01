@@ -1,0 +1,691 @@
+/* Shared chrome of the PatternFly timeline view: filters, funnel, problems,
+ * detail panel, live feed, work strip and legend. Everything but the SVG
+ * chart itself. Class prefix tlc-; surfaces and text use PatternFly tokens. */
+
+.tlc-filterbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--pf-t--global--spacer--sm) var(--pf-t--global--spacer--lg);
+  margin-block-end: var(--pf-t--global--spacer--md);
+}
+
+.tlc-filterbar-cluster {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--pf-t--global--spacer--sm) var(--pf-t--global--spacer--md);
+  min-width: 0;
+}
+
+/* Bounded controls: no select or search may swallow the row. */
+.tlc-field .pf-v6-c-form-control {
+  max-width: 11rem;
+}
+
+.tlc-field input[type='search'] {
+  width: 10rem;
+}
+
+.tlc-field {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--pf-t--global--spacer--xs);
+  font-size: var(--pf-t--global--font--size--sm);
+  color: var(--pf-t--global--text--color--subtle);
+}
+
+.tlc-follow[aria-pressed='true'] {
+  font-weight: var(--pf-t--global--font--weight--body--bold);
+}
+
+/* ---------- funnel ---------- */
+
+.tlc-funnel {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: stretch;
+  gap: 2px;
+  margin-block-end: var(--pf-t--global--spacer--md);
+}
+
+.tlc-funnel-title {
+  align-self: center;
+  margin-inline-end: var(--pf-t--global--spacer--sm);
+  font-weight: var(--pf-t--global--font--weight--body--bold);
+}
+
+.tlc-funnel-band {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--pf-t--global--spacer--xs);
+  padding: 2px 6px;
+  border: 1px solid var(--pf-t--global--border--color--default);
+  border-radius: var(--pf-t--global--border--radius--small);
+  background: var(--pf-t--global--background--color--primary--default);
+  color: var(--pf-t--global--text--color--regular);
+  font: inherit;
+  cursor: pointer;
+}
+
+.tlc-funnel-band.tlc-zero {
+  opacity: 0.55;
+}
+
+/* The active funnel band filtering the chart gets the accent ring. */
+.tlc-funnel-band.tlc-active {
+  border-color: var(--pf-t--global--border--color--clicked, var(--pf-t--global--color--brand--default));
+  background: var(--pf-t--global--background--color--action--plain--clicked, rgb(0 102 204 / 10%));
+}
+
+.tlc-funnel-count {
+  font-weight: var(--pf-t--global--font--weight--body--bold);
+}
+
+.tlc-funnel-name {
+  display: inline-flex;
+  flex-direction: column;
+  text-align: start;
+}
+
+.tlc-funnel-name small {
+  color: var(--pf-t--global--text--color--subtle);
+}
+
+.tlc-swatch {
+  display: inline-block;
+  width: 0.9rem;
+  height: 0.9rem;
+  border-radius: 0.2rem;
+  flex: none;
+}
+
+.tlc-swatch-outline {
+  border: 1.5px dashed var(--pf-t--global--text--color--subtle);
+}
+
+.tlc-swatch-hatch {
+  border: 1px solid var(--pf-t--global--color--status--warning--default);
+  background: repeating-linear-gradient(45deg, var(--pf-t--global--color--status--warning--default), var(--pf-t--global--color--status--warning--default) 2px, transparent 2px, transparent 5px);
+}
+
+/* ---------- section headers: one shared rhythm ---------- */
+
+.tlc-section-head,
+.tlc-work-title {
+  display: flex;
+  align-items: baseline;
+  gap: var(--pf-t--global--spacer--sm);
+  margin: 0 0 var(--pf-t--global--spacer--sm);
+  font-size: var(--pf-t--global--font--size--lg);
+  font-weight: var(--pf-t--global--font--weight--body--bold);
+}
+
+.tlc-problems-count {
+  margin-inline-start: auto;
+  font-size: var(--pf-t--global--font--size--sm);
+  font-weight: var(--pf-t--global--font--weight--body--bold);
+  color: var(--pf-t--global--text--color--status--danger--default, var(--pf-t--global--color--status--danger--default));
+  background: var(--pf-t--global--color--status--danger--default, transparent);
+  background: color-mix(in srgb, var(--pf-t--global--color--status--danger--default, #c9190b) 12%, transparent);
+  border-radius: 999px;
+  padding: 0 var(--pf-t--global--spacer--sm);
+  line-height: 1.6;
+}
+
+/* ---------- problems ---------- */
+
+.tlc-problems {
+  margin-block-end: var(--pf-t--global--spacer--md);
+}
+
+.tlc-problem-list {
+  display: grid;
+  gap: var(--pf-t--global--spacer--xs);
+  padding: 0;
+  margin: 0 0 var(--pf-t--global--spacer--sm);
+  list-style: none;
+}
+
+.tlc-problem-list button,
+.tlc-problem-btn {
+  display: flex;
+  justify-content: flex-start;
+  align-items: center;
+  gap: var(--pf-t--global--spacer--sm);
+  width: 100%;
+  padding: var(--pf-t--global--spacer--xs) var(--pf-t--global--spacer--sm);
+  border: 0;
+  border-inline-start: 0.25rem solid var(--pf-t--global--color--status--danger--default);
+  border-radius: var(--pf-t--global--border--radius--small);
+  background: var(--pf-t--global--background--color--secondary--default, rgb(128 128 128 / 12%));
+  color: inherit;
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
+}
+
+.tlc-problem-text {
+  flex: 1 1 auto;
+  overflow-wrap: anywhere;
+}
+
+.tlc-problem-note {
+  margin-inline-start: auto;
+  color: var(--pf-t--global--text--color--subtle);
+  font-size: var(--pf-t--global--font--size--sm);
+  white-space: nowrap;
+}
+
+/* ---------- work strip ---------- */
+
+.tlc-work {
+  margin-block-end: var(--pf-t--global--spacer--md);
+}
+
+.tlc-work-share {
+  color: var(--pf-t--global--text--color--subtle);
+  font-size: var(--pf-t--global--font--size--sm);
+  font-weight: var(--pf-t--global--font--weight--body);
+}
+
+.tlc-work-bar {
+  display: flex;
+  min-height: 0.875rem;
+  overflow: hidden;
+  border-radius: var(--pf-t--global--border--radius--small);
+  background: var(--pf-t--global--background--color--secondary--default, transparent);
+  margin-block-end: var(--pf-t--global--spacer--sm);
+}
+
+.tlc-work-seg {
+  min-width: 0.25rem;
+}
+
+/* Work-class identity: generative is purple, automated is teal. The colors
+ * say "which class of work", not a status — the old info/warning status
+ * tokens wrongly read as "information" and "warning". */
+.tlc-work-generative {
+  background: var(--aisf-gen);
+}
+
+.tlc-work-automated {
+  background: var(--aisf-auto);
+}
+
+.tlc-work-sentence {
+  margin-block: 0 var(--pf-t--global--spacer--xs);
+}
+
+/* Work stats: one chip-like group per class of work — colored identity glyph,
+ * a bold count and a muted duration — instead of a flat run-on sentence. */
+.tlc-work-stats {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--pf-t--global--spacer--sm) var(--pf-t--global--spacer--lg);
+  margin-block: 0 var(--pf-t--global--spacer--xs);
+}
+
+.tlc-work-stat {
+  display: inline-flex;
+  align-items: baseline;
+  gap: var(--pf-t--global--spacer--xs);
+  white-space: nowrap;
+}
+
+.tlc-work-stat-time {
+  color: var(--pf-t--global--text--color--subtle);
+  font-size: var(--pf-t--global--font--size--sm);
+}
+
+.tlc-work-key {
+  margin: 0;
+  color: var(--pf-t--global--text--color--subtle);
+  font-size: var(--pf-t--global--font--size--sm);
+  display: flex;
+  flex-direction: column;
+}
+
+.tlc-work-glyph-generative {
+  color: var(--aisf-gen);
+}
+
+.tlc-work-glyph-automated {
+  color: var(--aisf-auto);
+}
+
+/* ---------- lane detail panel ---------- */
+
+.tlc-detail-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--pf-t--global--spacer--sm);
+}
+
+.tlc-detail-head h2 {
+  margin: 0;
+}
+
+.tlc-detail-title {
+  display: flex;
+  align-items: baseline;
+  gap: var(--pf-t--global--spacer--sm);
+  min-width: 0;
+}
+
+.tlc-flow-open {
+  flex: none;
+  font-size: var(--pf-t--global--font--size--sm);
+  white-space: nowrap;
+}
+
+/* Compact milestone progress bar of the lane (legacy .panel-progress /
+ * .pg-bar): one equal segment per configured milestone, state as colour and
+ * texture, the flow's one-line reading below it. */
+.tlc-panelpg {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.tlc-pg-bar {
+  display: flex;
+  gap: 2px;
+  height: 5px;
+  min-width: 0;
+  max-width: 220px;
+}
+
+.tlc-pg-seg {
+  flex: 1;
+  min-width: 3px;
+  border-radius: 2px;
+  background: var(--pf-t--global--background--color--secondary--default);
+}
+
+.tlc-pg-seg.tlc-pg-reached {
+  background: var(--pf-t--global--color--status--success--default);
+}
+
+.tlc-pg-seg.tlc-pg-current {
+  background: var(--pf-t--global--color--status--info--default);
+}
+
+.tlc-pg-seg.tlc-pg-blocked {
+  background: repeating-linear-gradient(135deg, var(--pf-t--global--color--status--warning--default) 0 3px, transparent 3px 5px);
+}
+
+.tlc-pg-seg.tlc-pg-failed {
+  background: linear-gradient(90deg, var(--pf-t--global--color--status--danger--default) 70%, transparent 70% 80%, var(--pf-t--global--color--status--danger--default) 80%);
+}
+
+.tlc-pg-seg.tlc-pg-stopped {
+  background: linear-gradient(90deg, var(--pf-t--global--color--status--warning--default) 70%, transparent 70% 80%, var(--pf-t--global--color--status--warning--default) 80%);
+}
+
+/* The lane's generative/automated split (legacy .panel-work): the same
+ * two-part bar as the work strip, smaller, with the glyph key inline. */
+.tlc-panelwork {
+  display: flex;
+  flex-direction: column;
+  gap: var(--pf-t--global--spacer--xs);
+}
+
+.tlc-panelwork-bar {
+  max-width: 220px;
+  min-height: 0.5rem;
+  margin-block-end: 0;
+}
+
+.tlc-panelwork-key {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--pf-t--global--spacer--xs) var(--pf-t--global--spacer--md);
+  color: var(--pf-t--global--text--color--subtle);
+  font-size: var(--pf-t--global--font--size--sm);
+}
+
+.tlc-bd {
+  margin-block: var(--pf-t--global--spacer--md);
+}
+
+.tlc-bd-head {
+  display: flex;
+  justify-content: space-between;
+  gap: var(--pf-t--global--spacer--sm);
+  margin-block-end: var(--pf-t--global--spacer--xs);
+}
+
+.tlc-bd-title {
+  font-weight: var(--pf-t--global--font--weight--body--bold);
+}
+
+.tlc-bd-sub,
+.tlc-bd-note {
+  color: var(--pf-t--global--text--color--subtle);
+  font-size: var(--pf-t--global--font--size--sm);
+}
+
+.tlc-bd-bar {
+  display: flex;
+  height: 1rem;
+  overflow: hidden;
+  border-radius: var(--pf-t--global--border--radius--small);
+  margin-block-end: var(--pf-t--global--spacer--xs);
+}
+
+.tlc-bd-seg {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 0.2rem;
+  overflow: hidden;
+  background: var(--tlc-seg, var(--pf-t--global--color--status--info--default));
+  color: #fff;
+  font-size: var(--pf-t--global--font--size--xs);
+}
+
+.tlc-bd-seg.tlc-bd-wait {
+  opacity: 0.35;
+  background: repeating-linear-gradient(45deg, var(--tlc-seg, #888), var(--tlc-seg, #888) 2px, transparent 2px, transparent 6px);
+  color: var(--pf-t--global--text--color--regular);
+}
+
+.tlc-bd-seg.tlc-bd-open {
+  border-inline-end: 2px dashed var(--tlc-seg, #888);
+}
+
+.tlc-events {
+  padding: 0;
+  margin: 0;
+  list-style: none;
+}
+
+.tlc-events li {
+  display: flex;
+  align-items: baseline;
+  gap: var(--pf-t--global--spacer--sm);
+  padding-block: 0.15rem;
+}
+
+.tlc-events li.tlc-group {
+  margin-block-start: var(--pf-t--global--spacer--sm);
+  font-weight: var(--pf-t--global--font--weight--body--bold);
+}
+
+/* Event rows are focusable for keyboard reading (roving tabindex, arrows
+ * move between rows); they are informational, not buttons. */
+.tlc-events li[data-ev]:focus-visible {
+  outline: 2px solid var(--pf-t--global--border--color--clicked, var(--pf-t--global--color--brand--default));
+  outline-offset: -2px;
+  border-radius: var(--pf-t--global--border--radius--small);
+}
+
+.tlc-ev-time {
+  flex: none;
+  color: var(--pf-t--global--text--color--subtle);
+  font-variant-numeric: tabular-nums;
+}
+
+.tlc-ev-dot {
+  flex: none;
+  align-self: center;
+  width: 0.6rem;
+  height: 0.6rem;
+  border-radius: 999px;
+  background: var(--pf-t--global--text--color--subtle);
+}
+
+.tlc-ev-dot[data-kind='completed'] { background: var(--pf-t--global--color--status--success--default); }
+.tlc-ev-dot[data-kind='failed'] { background: var(--pf-t--global--color--status--danger--default); }
+.tlc-ev-dot[data-kind='stopped-safely'] { background: var(--pf-t--global--color--status--warning--default); }
+.tlc-ev-dot[data-kind='started'],
+.tlc-ev-dot[data-kind='progressed'] { background: var(--pf-t--global--color--status--info--default); }
+.tlc-ev-dot[data-kind='quarantined'] { background: var(--pf-t--global--color--status--danger--default); }
+.tlc-ev-dot[data-kind='degraded'],
+.tlc-ev-dot[data-kind='blocked'] { background: var(--pf-t--global--color--status--warning--default); }
+
+.tlc-ev-detail {
+  color: var(--pf-t--global--text--color--subtle);
+  font-size: var(--pf-t--global--font--size--sm);
+  overflow-wrap: anywhere;
+}
+
+/* Time semantics on duration text: green is working/processing time (value
+ * gained), amber is queue or other waiting (time wasted). Applied only to
+ * the duration text itself; row outcome styling stays untouched. */
+.tlc-dur-run {
+  color: var(--pf-t--global--color--status--success--default);
+}
+
+.tlc-dur-wait {
+  color: var(--pf-t--global--color--status--warning--default);
+}
+
+/* ---------- live feed ---------- */
+
+.tlc-feed-filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  row-gap: var(--pf-t--global--spacer--xs);
+  column-gap: var(--pf-t--global--spacer--md);
+  margin-block-end: var(--pf-t--global--spacer--sm);
+}
+
+/* PatternFly form controls render a .pf-v6-c-form-control wrapper at
+   width: 100%, which would force the filter row to stack vertically; cap
+   the wrappers so search, kind select and the every-event checkbox share
+   one compact line. */
+.tlc-feed-filters > .pf-v6-c-form-control:has(input[type='search']) {
+  flex: 1 1 12rem;
+  max-width: 20rem;
+  min-width: 8rem;
+}
+
+.tlc-feed-filters > .pf-v6-c-form-control:has(select) {
+  flex: none;
+  width: auto;
+}
+
+.tlc-feed-filters select {
+  width: auto;
+  max-width: 12rem;
+}
+
+.tlc-feed-filters .pf-v6-c-check {
+  flex: none;
+  white-space: nowrap;
+}
+
+.tlc-feed-list {
+  padding: 0;
+  margin: 0;
+  list-style: none;
+  max-height: 60vh;
+  overflow-y: auto;
+}
+
+.tlc-feed-list li {
+  display: grid;
+  grid-template-columns: 4.2rem 1fr;
+  column-gap: var(--pf-t--global--spacer--sm);
+  padding: var(--pf-t--global--spacer--xs) var(--pf-t--global--spacer--sm);
+  border-inline-start: 0.2rem solid transparent;
+  border-block-end: 1px solid var(--pf-t--global--border--color--default);
+  line-height: 1.35;
+}
+
+.tlc-feed-list li:last-child {
+  border-block-end: 0;
+}
+
+.tlc-feed-list li:hover {
+  background: var(--pf-t--global--background--color--secondary--default, rgb(128 128 128 / 8%));
+}
+
+.tlc-feed-list li[role='button'] {
+  cursor: pointer;
+}
+
+.tlc-feed-list li:focus-visible {
+  outline: 2px solid var(--pf-t--global--border--color--clicked, var(--pf-t--global--color--brand--default));
+  outline-offset: -2px;
+}
+
+.tlc-feed-list .tlc-ev-time {
+  font-variant-numeric: tabular-nums;
+  color: var(--pf-t--global--text--color--subtle);
+  font-size: var(--pf-t--global--font--size--sm);
+  padding-block-start: 1px;
+}
+
+.tlc-feed-list li.tlc-problem {
+  background: var(--pf-t--global--background--color--secondary--default, rgb(128 128 128 / 12%));
+}
+
+.tlc-feed-what {
+  overflow-wrap: anywhere;
+}
+
+.tlc-feed-detail {
+  grid-column: 2;
+  color: var(--pf-t--global--text--color--subtle);
+  font-size: var(--pf-t--global--font--size--sm);
+  overflow-wrap: anywhere;
+}
+
+/* ---------- legend ---------- */
+
+.tlc-legend {
+  --tlc-ink: #0e0e0d;
+  --tlc-badge: #f0efec;
+  --tlc-degraded: var(--pf-t--global--color--status--warning--default);
+  --tlc-blocked: var(--pf-t--global--color--status--warning--default);
+  --tlc-quarantined: var(--pf-t--global--color--status--danger--default);
+  --tlc-muted: var(--pf-t--global--text--color--subtle);
+  --tlc-surface: var(--pf-t--global--background--color--primary--default);
+  margin-block-start: var(--pf-t--global--spacer--md);
+}
+
+.tlc-legend h2 {
+  margin-block: 0 var(--pf-t--global--spacer--sm);
+}
+
+.tlc-legend-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+  gap: var(--pf-t--global--spacer--lg);
+  align-items: start;
+}
+
+.tlc-legend-group h3 {
+  margin: 0 0 var(--pf-t--global--spacer--sm);
+  font-size: var(--pf-t--global--font--size--sm);
+  font-weight: var(--pf-t--global--font--weight--body--bold);
+  color: var(--pf-t--global--text--color--subtle);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  padding-block-end: var(--pf-t--global--spacer--xs);
+  border-block-end: 1px solid var(--pf-t--global--border--color--default);
+}
+
+.tlc-legend ul {
+  display: grid;
+  gap: var(--pf-t--global--spacer--xs);
+  padding: 0;
+  margin: 0;
+  list-style: none;
+}
+
+/* The thirteen stages, two even columns inside their group. */
+.tlc-legend-stages {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  column-gap: var(--pf-t--global--spacer--md);
+}
+
+.tlc-legend li {
+  display: flex;
+  align-items: center;
+  gap: var(--pf-t--global--spacer--sm);
+  min-width: 0;
+}
+
+.tlc-legend li > span:last-child {
+  overflow-wrap: anywhere;
+}
+
+.tlc-legend-items svg {
+  inline-size: 40px;
+}
+
+.tlc-legend svg {
+  flex: none;
+}
+
+.tlc-legend .tlc-gen-tick {
+  stroke: #fff;
+  stroke-width: 1.4;
+}
+
+.tlc-legend .tlc-tool-run {
+  stroke: var(--tlc-ink);
+  stroke-width: 1.4;
+}
+
+.tlc-legend .tlc-count {
+  fill: var(--tlc-ink);
+  font-size: 9px;
+  font-weight: 700;
+}
+
+/* The work-class badge teaches the console-wide identity colors (generative
+ * purple, automated teal) on the legend swatches. The chart's bar ticks stay
+ * ink-neutral: one mark must read on all thirteen stage fills of both themes
+ * — teal on external-review or production-verify, purple on build, would
+ * vanish. */
+.tlc-legend .tlc-work-badge circle {
+  stroke: var(--tlc-surface);
+  stroke-width: 1;
+}
+
+.tlc-legend .tlc-work-badge-generative circle {
+  fill: var(--aisf-gen);
+}
+
+.tlc-legend .tlc-work-badge-automated circle {
+  fill: var(--aisf-auto);
+}
+
+.tlc-legend .tlc-work-badge text {
+  fill: #fff;
+  font-size: 7px;
+  font-weight: 700;
+}
+
+/* ---------- work-now row: funnel left, view controls right ---------- */
+
+.tlc-worknow-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--pf-t--global--spacer--sm) var(--pf-t--global--spacer--lg);
+  margin-block-end: var(--pf-t--global--spacer--md);
+}
+
+.tlc-worknow-row .tlc-funnel {
+  margin-block-end: 0;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+/* The view controls never shrink; they pin to the right end even when the
+   row wraps. */
+.tlc-worknow-row .tlc-filterbar-view {
+  flex: none;
+  margin-inline-start: auto;
+}

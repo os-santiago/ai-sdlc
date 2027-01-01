@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 
 export const CONSOLE_POLL_MS = 10000;
 
-export function usePolledResource<T>(loadResource: (signal?: AbortSignal) => Promise<T>) {
+export function usePolledResource<T>(loadResource: (signal?: AbortSignal) => Promise<T>, intervalMs: number = CONSOLE_POLL_MS) {
   const [data, setData] = useState<T | null>(null);
   const [failed, setFailed] = useState(false);
   const loadResourceRef = useRef(loadResource);
@@ -29,7 +29,7 @@ export function usePolledResource<T>(loadResource: (signal?: AbortSignal) => Pro
       timer = window.setTimeout(() => {
         timer = undefined;
         load();
-      }, CONSOLE_POLL_MS);
+      }, intervalMs);
     };
 
     const load = async () => {

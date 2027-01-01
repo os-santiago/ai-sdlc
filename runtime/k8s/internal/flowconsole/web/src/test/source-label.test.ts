@@ -27,6 +27,11 @@ describe('source indicator', () => {
     expect(sourceLabel(en, { healthy: true }, false).text).toBe(en('src.live', { source: en('src.journal') }));
   });
 
+  it('drops to the offline state when connectivity is lost', () => {
+    expect(sourceLabel(en, { healthy: true }, true)).toEqual({ color: 'red', text: en('src.offline') });
+    expect(sourceLabel(en, { healthy: true }, false, false)).toEqual({ color: 'red', text: en('src.offline') });
+  });
+
   it('translates an unhealthy source instead of showing the problem key', () => {
     expect(sourceLabel(en, { healthy: false, problem: 'journal-connecting' }, false)).toEqual({ color: 'red', text: en('src.connecting', { source: en('src.journal') }) });
     const other = sourceLabel(en, { healthy: false, problem: 'journal-unreadable' }, false);

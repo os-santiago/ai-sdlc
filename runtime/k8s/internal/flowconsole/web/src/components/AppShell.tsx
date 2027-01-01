@@ -17,11 +17,13 @@ import {
   Tooltip
 } from '@patternfly/react-core';
 import { MoonIcon, SunIcon } from '@patternfly/react-icons';
-import type { ReactNode } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import { fetchSnapshotStatus } from '../api/client';
+import { shortStamp } from '../format';
 import { usePolledResource } from '../api/usePolledResource';
 import type { Language, Translate } from '../i18n';
-import type { ConsoleStatus } from '../types';
+import type { ConsoleStatus, FactoryWindow } from '../types';
+import { windowText } from '../utils/factory';
 import { CONSOLE_VIEWS, type ConsoleView } from '../utils/navigation';
 import { focusMainContent } from '../utils/skipToContent';
 
@@ -32,6 +34,7 @@ export type Theme = 'light' | 'dark';
 interface AppShellProps {
   t: Translate;
   lang: Language;
+  windowInfo?: FactoryWindow;
   theme: Theme;
   view: ConsoleView;
   onLanguageChange(lang: Language): void;
@@ -40,16 +43,36 @@ interface AppShellProps {
   children: ReactNode;
 }
 
+const STATUS_POLL_MS = 5000;
+
 function useConsoleStatus() {
-  const { data: status, failed } = usePolledResource(fetchSnapshotStatus);
+  const { data: status, failed } = usePolledResource(fetchSnapshotStatus, STATUS_POLL_MS);
   return { status, failed };
+}
+
+// useOnline tracks the browser's own connectivity events so the masthead
+// badge drops the moment the network link dies, without waiting for the
+// next poll to fail.
+function useOnline() {
+  const [online, setOnline] = useState(() => navigator.onLine);
+  useEffect(() => {
+    const up = () => setOnline(true);
+    const down = () => setOnline(false);
+    window.addEventListener('online', up);
+    window.addEventListener('offline', down);
+    return () => {
+      window.removeEventListener('online', up);
+      window.removeEventListener('offline', down);
+    };
+  }, []);
+  return online;
 }
 
 // sourceLabel mirrors the legacy console's source indicator (ui/app.js
 // describeStatus): a known problem is translated, never shown as its key, and
 // a healthy but partial or truncated read keeps its notice.
-export function sourceLabel(t: Translate, status: ConsoleStatus | null, failed: boolean) {
-  if (failed) return { color: 'red' as const, text: t('src.unavailable', { source: t('src.journal') }) };
+export function sourceLabel(t: Translate, status: ConsoleStatus | null, failed: boolean, online = true) {
+  if (!online || failed) return { color: 'red' as const, text: t('src.offline') };
   if (!status) return { color: 'grey' as const, text: '…' };
   const source = status.source === 'fixture' ? t('src.fixture') : t('src.journal');
   if (status.healthy === false) {
@@ -60,9 +83,11 @@ export function sourceLabel(t: Translate, status: ConsoleStatus | null, failed: 
   return { color: 'green' as const, text: t('src.live', { source }) + notice };
 }
 
-export function AppShell({ t, lang, theme, view, onLanguageChange, onThemeChange, onViewChange, children }: AppShellProps) {
+export function AppShell({ t, lang, windowInfo, theme, view, onLanguageChange, onThemeChange, onViewChange, children }: AppShellProps) {
   const { status, failed } = useConsoleStatus();
-  const source = sourceLabel(t, status, failed);
+  const online = useOnline();
+  const source = sourceLabel(t, status, failed, online);
+  const live = !online || failed ? false : status?.healthy !== false && Boolean(status);
 
   const masthead = (
     <Masthead>
@@ -72,8 +97,24 @@ export function AppShell({ t, lang, theme, view, onLanguageChange, onThemeChange
       <MastheadContent>
         <Toolbar id="console-toolbar" isFullHeight>
           <ToolbarContent>
-            <ToolbarItem align={{ default: 'alignEnd' }}>
-              <Label color={source.color} isCompact>{source.text}</Label>
+            {windowInfo?.from && (
+              <ToolbarItem align={{ default: 'alignEnd' }} className="appshell-window-item">
+                <Tooltip content={windowText(windowInfo, t)}>
+                  <span className="appshell-window" data-testid="window-chip">
+                    {shortStamp(windowInfo.from, lang)}{' → '}{shortStamp(windowInfo.to || windowInfo.now, lang)}
+                  </span>
+                </Tooltip>
+              </ToolbarItem>
+            )}
+            <ToolbarItem align={{ default: windowInfo?.from ? undefined : 'alignEnd' }}>
+              <Label
+                color={source.color}
+                isCompact
+                className="appshell-status"
+                icon={live ? <span className="appshell-pulse" aria-hidden="true" /> : undefined}
+              >
+                {source.text}
+              </Label>
             </ToolbarItem>
             <ToolbarItem>
               <Button
@@ -107,6 +148,7 @@ export function AppShell({ t, lang, theme, view, onLanguageChange, onThemeChange
       mainContainerId="main-content"
       mainTabIndex={-1}
       isContentFilled
+      isPlain
     >
       <PageSection type="tabs" padding={{ default: 'noPadding' }}>
         <Tabs

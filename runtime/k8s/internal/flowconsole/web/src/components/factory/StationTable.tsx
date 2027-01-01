@@ -53,6 +53,7 @@ export function StationTable({ stations, bottleneck, t }: StationTableProps) {
               {stations.map((station) => {
                 const isBottleneck = bottleneck?.station === station.station;
                 const share = totalLoad > 0 ? (station.queueTotalMs + station.processingTotalMs) / totalLoad : 0;
+                const workClass = station.work === 'generative' ? 'gen' : 'auto';
                 return (
                   <Tr key={station.station} className={isBottleneck ? 'aisf-bottleneck-row' : undefined}>
                     <Td dataLabel={t('fx.col.station')}>
@@ -60,26 +61,32 @@ export function StationTable({ stations, bottleneck, t }: StationTableProps) {
                       {isBottleneck && <Label color="orange" isCompact>{t('fx.bn.chip')}</Label>}
                     </Td>
                     <Td dataLabel={t('fx.col.work')} modifier="nowrap">
-                      <span aria-hidden="true">{station.work === 'generative' ? '✦' : '⚙'}</span> {t(`w.${station.work}`)}
+                      <span className={`aisf-work-chip aisf-work-chip-${workClass}`}>
+                        <span aria-hidden="true">{station.work === 'generative' ? '✦' : '⚙'}</span> {t(`w.${station.work}`)}
+                      </span>
                     </Td>
                     <Td dataLabel={t('fx.col.completed')} modifier="nowrap">{station.completed}</Td>
                     <Td dataLabel={t('fx.col.wip')} modifier="nowrap">{station.wip}</Td>
                     <Td dataLabel={t('fx.col.queue')} modifier="nowrap">
                       {station.waits || station.waiting ? (
-                        <>
+                        <span className="aisf-time-queue">
                           {dur(station.queueP50Ms)} / {dur(station.queueP90Ms)}
                           {station.waiting ? ` · ${t('fx.waiting', { n: station.waiting })}` : ''}
                           {station.staleWaiting ? ` · ${t('fx.stale', { n: station.staleWaiting })}` : ''}
-                        </>
+                        </span>
                       ) : '–'}
                     </Td>
                     <Td dataLabel={t('fx.col.processing')} modifier="nowrap">
-                      {station.measured ? (station.runs ? `${dur(station.processingP50Ms)} / ${dur(station.processingP90Ms)}` : '–') : (
+                      {station.measured ? (station.runs ? (
+                        <span className="aisf-time-processing">{dur(station.processingP50Ms)} / {dur(station.processingP90Ms)}</span>
+                      ) : '–') : (
                         <span className="aisf-muted" title={t('fx.notmeasured.help')}>{t('fx.notmeasured')}</span>
                       )}
                     </Td>
                     <Td dataLabel={t('fx.col.stops')} modifier="nowrap">
-                      {station.refused + station.stopped ? t('fx.stops', { r: station.refused, s: station.stopped }) : '0'}
+                      {station.refused + station.stopped ? (
+                        <span className="aisf-count-danger">{t('fx.stops', { r: station.refused, s: station.stopped })}</span>
+                      ) : '0'}
                     </Td>
                     <Td dataLabel={t('fx.col.share')} modifier="nowrap">
                       {totalLoad > 0 ? (
@@ -93,7 +100,7 @@ export function StationTable({ stations, bottleneck, t }: StationTableProps) {
                           aria-label={`${pct(share)} · ${t('fx.share.help', { q: dur(station.queueTotalMs), p: dur(station.processingTotalMs) })}`}
                         >
                           <span className="aisf-share-track" aria-hidden="true">
-                            <span className="aisf-share-bar" style={{ width: `${share * 100}%` }} />
+                            <span className={`aisf-share-bar aisf-share-bar-${workClass}`} style={{ width: `${share * 100}%` }} />
                           </span>
                           <span>{pct(share)}</span>
                         </div>

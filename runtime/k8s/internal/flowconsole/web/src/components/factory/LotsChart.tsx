@@ -1,9 +1,7 @@
-import { Card, CardBody, CardTitle, ExpandableSection } from '@patternfly/react-core';
-import { Table, Tbody, Td, Th, Thead, Tr } from '@patternfly/react-table';
-import { clock, day, dur, stamp } from '../../format';
+import { Card, CardBody, CardTitle } from '@patternfly/react-core';
+import { clock, day, dur } from '../../format';
 import type { Translate } from '../../i18n';
 import type { FactoryLots } from '../../types';
-import { laneName } from '../../utils/factory';
 
 export function LotsChart({ lots, t }: { lots: FactoryLots; t: Translate }) {
   const width = 640;
@@ -67,30 +65,6 @@ export function LotsChart({ lots, t }: { lots: FactoryLots; t: Translate }) {
         <p className="aisf-muted">
           {lots.count ? t('fx.lots.note', { n: lots.count, p50: dur(lots.leadP50Ms), p90: dur(lots.leadP90Ms) }) : t('fx.lead.none')}
         </p>
-        <ExpandableSection toggleText={t('fx.lots.table')}>
-          <div className="aisf-table-scroll">
-            <Table aria-label={t('fx.lots.table')} variant="compact">
-              <Thead>
-                <Tr>
-                  <Th>{t('fx.col.merged')}</Th>
-                  <Th>{t('fx.col.flow')}</Th>
-                  <Th>{t('fx.col.attempt')}</Th>
-                  <Th>{t('fx.col.lead')}</Th>
-                </Tr>
-              </Thead>
-              <Tbody>
-                {lots.deliveries.map((delivery, index) => (
-                  <Tr key={delivery.id || `${delivery.lane}:${delivery.time}:${delivery.attempt || 1}:${delivery.leadTimeMs}:${index}`}>
-                    <Td dataLabel={t('fx.col.merged')}>{stamp(delivery.time)}</Td>
-                    <Td dataLabel={t('fx.col.flow')} title={delivery.lane}>{laneName(delivery.lane, delivery.issue)}</Td>
-                    <Td dataLabel={t('fx.col.attempt')}>{delivery.attempt || 1}</Td>
-                    <Td dataLabel={t('fx.col.lead')}>{dur(delivery.leadTimeMs)}</Td>
-                  </Tr>
-                ))}
-              </Tbody>
-            </Table>
-          </div>
-        </ExpandableSection>
       </CardBody>
     </Card>
   );

@@ -1,3 +1,28 @@
+/* Semantic work-type identity colors. PatternFly's nonstatus tokens are
+   pastel label FILLS (meant to sit behind dark text), not foreground colors —
+   invisible as text or bars on a light background. These tokens are readable
+   foregrounds in both themes; use the -soft pair for chip/fill backgrounds. */
+:root {
+  --aisf-gen: #5e40be;
+  --aisf-gen-soft: #d0c5f4;
+  --aisf-auto: #0f766e;
+  --aisf-auto-soft: #b9e5e5;
+}
+
+html.pf-v6-theme-dark {
+  --aisf-gen: #b6a6e9;
+  --aisf-gen-soft: #5e40be;
+  --aisf-auto: #5fc9c0;
+  --aisf-auto-soft: #0f766e;
+}
+
+/* Content that grows past the viewport (an expanded flow row, a long list)
+   pops the page scrollbar in and out, shifting everything horizontally.
+   Reserving the gutter keeps the layout put. */
+html {
+  scrollbar-gutter: stable;
+}
+
 .aisf-muted {
   color: var(--pf-t--global--text--color--subtle);
   font-size: var(--pf-t--global--font--size--sm);
@@ -83,6 +108,51 @@
   display: block;
   height: 100%;
   background: var(--pf-t--global--color--status--info--default);
+}
+
+/* Work-type identity: generative work is purple, automated work is teal — the
+   same pair that marks the work class in chips and in the definitions legend. */
+.aisf-share-bar-gen {
+  background: var(--aisf-gen);
+}
+
+.aisf-share-bar-auto {
+  background: var(--aisf-auto);
+}
+
+.aisf-work-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--pf-t--global--spacer--xs);
+  padding: 0 var(--pf-t--global--spacer--sm);
+  border-radius: 999px;
+  font-size: var(--pf-t--global--font--size--sm);
+  font-weight: var(--pf-t--global--font--weight--body--bold);
+  white-space: nowrap;
+}
+
+.aisf-work-chip-gen {
+  color: var(--aisf-gen);
+  background: color-mix(in srgb, var(--aisf-gen-soft) 45%, transparent);
+}
+
+.aisf-work-chip-auto {
+  color: var(--aisf-auto);
+  background: color-mix(in srgb, var(--aisf-auto-soft) 45%, transparent);
+}
+
+/* Lean time semantics: processing is value-add time (green), queue time is
+   waiting waste (amber); refused and stopped counts stay danger. */
+.aisf-time-processing {
+  color: var(--pf-t--global--color--status--success--default);
+}
+
+.aisf-time-queue {
+  color: var(--pf-t--global--color--status--warning--default);
+}
+
+.aisf-count-danger {
+  color: var(--pf-t--global--color--status--danger--default);
 }
 
 .aisf-failure-list {
@@ -173,11 +243,17 @@
 
 .aisf-flow-name {
   font-weight: var(--pf-t--global--font--weight--body--bold);
+  /* Long work-item lane names (no issue number) ellipsis instead of breaking
+     the table layout; the full lane key stays in the title tooltip. */
+  display: inline-block;
+  max-width: 15rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  vertical-align: bottom;
 }
 
 .aisf-progress-block {
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
   gap: var(--pf-t--global--spacer--sm);
   min-width: 12rem;
@@ -223,10 +299,44 @@
 .aisf-progress-text {
   color: var(--pf-t--global--text--color--subtle);
   font-size: var(--pf-t--global--font--size--sm);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
 }
 
+/* The expanded row of a flow: a compact auto-fit grid of term-over-value
+   fields. Every value is one line with an ellipsis and the full text in the
+   title, so the expanded cell can never stretch the table's columns. */
 .aisf-flow-detail {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(16rem, 1fr));
+  gap: var(--pf-t--global--spacer--sm) var(--pf-t--global--spacer--lg);
   margin-block-start: var(--pf-t--global--spacer--md);
+}
+
+.aisf-detail-item {
+  min-width: 0;
+}
+
+.aisf-detail-item dd {
+  margin: 0;
+}
+
+.aisf-detail-term {
+  font-size: var(--pf-t--global--font--size--sm);
+  font-weight: var(--pf-t--global--font--weight--body--bold);
+  color: var(--pf-t--global--text--color--subtle);
+}
+
+.aisf-detail-value {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.aisf-detail-wide {
+  grid-column: 1 / -1;
 }
 
 .aisf-milestone-list {
@@ -234,6 +344,13 @@
   gap: var(--pf-t--global--spacer--xs);
   padding-inline-start: var(--pf-t--global--spacer--lg);
   margin: 0;
+  font-size: var(--pf-t--global--font--size--sm);
+}
+
+.aisf-milestone-list li {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .aisf-review-findings {
@@ -250,6 +367,254 @@
 .aisf-defs {
   display: grid;
   gap: var(--pf-t--global--spacer--sm);
+}
+
+/* The visual half of the definitions card: grouped swatch legend above the
+   fine-print ExpandableSection (.aisf-defs keeps the detailed text). */
+.aisf-defs-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+  gap: var(--pf-t--global--spacer--lg);
+  align-items: start;
+}
+
+.aisf-defs-group h3 {
+  margin: 0 0 var(--pf-t--global--spacer--sm);
+  font-size: var(--pf-t--global--font--size--sm);
+  font-weight: var(--pf-t--global--font--weight--body--bold);
+  color: var(--pf-t--global--text--color--subtle);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  padding-block-end: var(--pf-t--global--spacer--xs);
+  border-block-end: 1px solid var(--pf-t--global--border--color--default);
+}
+
+.aisf-defs-group ul {
+  display: grid;
+  gap: var(--pf-t--global--spacer--xs);
+  padding: 0;
+  margin: 0;
+  list-style: none;
+}
+
+.aisf-defs-group li {
+  display: flex;
+  align-items: center;
+  gap: var(--pf-t--global--spacer--sm);
+  min-width: 0;
+}
+
+.aisf-defs-group li > span:last-child {
+  overflow-wrap: anywhere;
+}
+
+.aisf-defs-swatch {
+  flex: none;
+  width: 1rem;
+  height: 1rem;
+  border-radius: var(--pf-t--global--border--radius--small);
+}
+
+.aisf-defs-swatch-processing {
+  background: var(--pf-t--global--color--status--success--default);
+}
+
+.aisf-defs-swatch-queue {
+  background: var(--pf-t--global--color--status--warning--default);
+}
+
+.aisf-defs-details {
+  margin-block-start: var(--pf-t--global--spacer--lg);
+}
+
+/* Per-flow drill-down (#/flow/<owner>/<repo>/<n>): the PatternFly port of the
+   legacy .fv-* / .pg-stepper styles of ui/app.css. */
+
+.aisf-flow-head {
+  display: flex;
+  align-items: baseline;
+  gap: var(--pf-t--global--spacer--sm);
+  flex-wrap: wrap;
+  margin-block-end: var(--pf-t--global--spacer--lg);
+}
+
+.aisf-flow-head h1 {
+  margin-block-end: 0;
+}
+
+.aisf-flow-head h1:focus {
+  outline: none;
+}
+
+.aisf-flow-summary {
+  font-size: var(--pf-t--global--font--size--lg);
+  font-weight: var(--pf-t--global--font--weight--body--bold);
+  margin-block: 0 var(--pf-t--global--spacer--xs);
+}
+
+.aisf-flow-activity {
+  margin-block: 0 var(--pf-t--global--spacer--sm);
+}
+
+.aisf-flow-links {
+  display: flex;
+  gap: var(--pf-t--global--spacer--lg);
+  flex-wrap: wrap;
+  font-size: var(--pf-t--global--font--size--sm);
+  margin-block: 0 var(--pf-t--global--spacer--lg);
+}
+
+.aisf-stepper {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(6rem, 1fr));
+  row-gap: var(--pf-t--global--spacer--md);
+}
+
+.aisf-step {
+  position: relative;
+  padding: 1.75rem 0.625rem 0.25rem 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: var(--pf-t--global--font--size--sm);
+  min-width: 0;
+}
+
+.aisf-step::before {
+  content: '';
+  position: absolute;
+  top: 0.625rem;
+  left: 0;
+  right: 0;
+  height: 4px;
+  background: var(--pf-t--global--background--color--secondary--default, rgb(128 128 128 / 20%));
+}
+
+.aisf-step-reached::before {
+  background: var(--pf-t--global--color--status--success--default);
+}
+
+.aisf-step-dot {
+  position: absolute;
+  top: 0.1875rem;
+  left: 0;
+  width: 1.125rem;
+  height: 1.125rem;
+  border-radius: 50%;
+  background: var(--pf-t--global--background--color--secondary--default, rgb(128 128 128 / 20%));
+  border: 3px solid var(--pf-t--global--background--color--primary--default, transparent);
+  box-sizing: border-box;
+}
+
+.aisf-step-reached .aisf-step-dot {
+  background: var(--pf-t--global--color--status--success--default);
+}
+
+.aisf-step-current .aisf-step-dot {
+  background: var(--pf-t--global--color--status--info--default);
+  box-shadow: 0 0 0 3px rgb(0 102 204 / 35%);
+}
+
+.aisf-step-blocked .aisf-step-dot {
+  background: repeating-linear-gradient(135deg, var(--pf-t--global--color--status--warning--default) 0 3px, transparent 3px 5px);
+}
+
+.aisf-step-failed .aisf-step-dot,
+.aisf-step-stopped .aisf-step-dot {
+  background: var(--pf-t--global--color--status--danger--default);
+  border-radius: 3px;
+}
+
+.aisf-step-not-configured .aisf-step-dot {
+  background: transparent;
+  border: 2px dashed var(--pf-t--global--border--color--default);
+}
+
+.aisf-step-not-configured::before {
+  background: repeating-linear-gradient(90deg, var(--pf-t--global--background--color--secondary--default, rgb(128 128 128 / 20%)) 0 4px, transparent 4px 8px);
+}
+
+.aisf-step-name {
+  font-weight: var(--pf-t--global--font--weight--body--bold);
+}
+
+.aisf-step-pending .aisf-step-name,
+.aisf-step-not-configured .aisf-step-name {
+  color: var(--pf-t--global--text--color--subtle);
+  font-weight: normal;
+}
+
+.aisf-step-state {
+  color: var(--pf-t--global--text--color--subtle);
+}
+
+.aisf-step-failed .aisf-step-state,
+.aisf-step-stopped .aisf-step-state {
+  color: var(--pf-t--global--color--status--danger--default);
+}
+
+.aisf-step-blocked .aisf-step-state {
+  color: var(--pf-t--global--color--status--warning--default);
+}
+
+.aisf-step-current .aisf-step-state {
+  color: var(--pf-t--global--color--status--info--default);
+}
+
+.aisf-step-time {
+  font-variant-numeric: tabular-nums;
+}
+
+/* The gap between timed milestones is elapsed wait: waste, in amber. */
+.aisf-step-gap {
+  color: var(--pf-t--global--color--status--warning--default);
+  font-variant-numeric: tabular-nums;
+}
+
+.aisf-step-attempt,
+.aisf-step-trace {
+  color: var(--pf-t--global--text--color--subtle);
+  font-variant-numeric: tabular-nums;
+}
+
+.aisf-step-diag {
+  color: var(--pf-t--global--color--status--danger--default);
+  overflow-wrap: anywhere;
+}
+
+.aisf-step-trace {
+  overflow-wrap: anywhere;
+}
+
+.aisf-flow-modules h2 {
+  margin-block: var(--pf-t--global--spacer--md) var(--pf-t--global--spacer--xs);
+  font-size: var(--pf-t--global--font--size--sm);
+  font-weight: var(--pf-t--global--font--weight--body--bold);
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+  color: var(--pf-t--global--text--color--subtle);
+}
+
+.aisf-flow-modules ul {
+  margin: 0;
+  padding-inline-start: var(--pf-t--global--spacer--lg);
+  font-size: var(--pf-t--global--font--size--sm);
+}
+
+.aisf-module-failed,
+.aisf-module-stopped {
+  color: var(--pf-t--global--color--status--danger--default);
+}
+
+.aisf-module-blocked {
+  color: var(--pf-t--global--color--status--warning--default);
+}
+
+.aisf-flow-note {
+  margin-block: var(--pf-t--global--spacer--md) 0;
 }
 
 @media (max-width: 48rem) {
@@ -318,6 +683,63 @@
   font-weight: var(--pf-t--global--font--weight--body--bold);
 }
 
+/* The DORA tiles ride inside the factory-summary card: a divided group with a
+   quiet subtitle instead of a second sparse card. */
+.aisf-tiles-group {
+  margin-block-start: var(--pf-t--global--spacer--lg);
+  padding-block-start: var(--pf-t--global--spacer--lg);
+  border-block-start: 1px solid var(--pf-t--global--border--color--default);
+}
+
+.aisf-tiles-subtitle {
+  margin: 0 0 var(--pf-t--global--spacer--md);
+  font-size: var(--pf-t--global--font--size--sm);
+  font-weight: var(--pf-t--global--font--weight--body--bold);
+  color: var(--pf-t--global--text--color--subtle);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
 .aisf-outcomes {
   margin-block-start: var(--pf-t--global--spacer--sm);
+}
+
+/* Masthead live-status badge: a small pulsing dot while the stream of events
+   is healthy; the pulse stops (and the badge turns red) when connectivity is
+   lost. */
+.appshell-status .appshell-pulse {
+  display: inline-block;
+  width: 0.5rem;
+  height: 0.5rem;
+  border-radius: 50%;
+  background: currentColor;
+  animation: appshell-pulse-beat 2s ease-in-out infinite;
+}
+
+@keyframes appshell-pulse-beat {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.35; transform: scale(0.75); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .appshell-status .appshell-pulse {
+    animation: none;
+  }
+}
+
+/* Masthead window chip: compact event-window range. The full description
+ * (events count, span, read time, truncation) lives in its tooltip. Hidden on
+ * narrow viewports where the masthead runs out of room. */
+.appshell-window {
+  color: var(--pf-t--global--text--color--subtle);
+  font-size: var(--pf-t--global--font--size--sm);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  cursor: default;
+}
+
+@media (max-width: 75rem) {
+  .appshell-window-item {
+    display: none;
+  }
 }

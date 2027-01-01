@@ -1,11 +1,14 @@
-import type { FactoryBlockedModule, FactoryDocument, FactoryDORA, FactoryEngineEfficiency, FactoryEngineMetrics, FactoryEngineRate, FactoryFlow, FactoryIncident, FactoryMilestone, FactoryModule, FactoryYield } from '../types';
-import { dur, pct, secs } from '../format';
+import type { FactoryBlockedModule, FactoryDocument, FactoryDORA, FactoryEngineEfficiency, FactoryEngineMetrics, FactoryEngineRate, FactoryFlow, FactoryIncident, FactoryMilestone, FactoryModule, FactoryWindow, FactoryYield } from '../types';
+import { dur, pct, secs, stamp } from '../format';
 import type { Translate } from '../i18n';
 
 export const STATIONS = ['intake', 'admission', 'generation', 'verification', 'review', 'publication', 'external-review', 'repair', 'merge'];
 export const MILESTONES = ['issue-received', 'admitted', 'generating', 'verified', 'reviewed', 'pr-published', 'merged', 'built', 'released', 'deployed', 'production-verified'];
 export const STATES = ['reached', 'current', 'blocked', 'failed', 'stopped', 'pending', 'not-configured'];
 const REPAIRS = ['verification', 'review', 'external-review'];
+const REPOSITORY = /^[a-z0-9][a-z0-9._-]{0,99}\/[a-z0-9][a-z0-9._-]{0,99}$/;
+// Same grammar as flowconsole.ProductionURLPattern: anything else is dropped.
+const PRODUCTION = /^https?:\/\/[A-Za-z0-9.-]+(:([1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))?(\/([-A-Za-z0-9._~!$&()*+,;=:@/?]|%[0-9A-Fa-f]{2})*)?$/;
 
 export { pct, dur };
 
@@ -191,9 +194,58 @@ export function laneName(lane: string, issue?: number): string {
 }
 
 export function laneRoute(lane: string): string | null {
-  const repository = /^[a-z0-9][a-z0-9._-]{0,99}\/[a-z0-9][a-z0-9._-]{0,99}$/;
   const match = /^([^#]+)#([1-9][0-9]{0,9})$/.exec(lane || '');
-  return match && repository.test(match[1]) ? `#/flow/${match[1]}/${match[2]}` : null;
+  return match && REPOSITORY.test(match[1]) ? `#/flow/${match[1]}/${match[2]}` : null;
+}
+
+// Milliseconds from the previous reached milestone with a time to each
+// milestone with a time; null where either end is unknown (ui/progress.js
+// gaps — the stepper's "+{d}" column).
+export function milestoneGaps(milestones: FactoryMilestone[] | undefined): (number | null)[] {
+  let prev: number | null = null;
+  return (milestones || []).map((m) => {
+    if (!m.at || !['reached', 'failed', 'stopped'].includes(m.state)) return null;
+    const at = Date.parse(m.at);
+    const gap = prev === null || !isFinite(at) ? null : Math.max(0, at - prev);
+    if (m.state === 'reached' && isFinite(at)) prev = at;
+    return gap;
+  });
+}
+
+// The flow has a published pull request once the pr-published milestone was
+// reached or the publication station ran (ui/app.js renderFlow).
+export function flowPublished(flow: FactoryFlow): boolean {
+  return (flow.milestones || []).some((m) => m.name === 'pr-published' && m.state === 'reached')
+    || (flow.path || []).includes('publication');
+}
+
+// Forge links, built only from the validated repository and the issue number
+// (ui/progress.js issueURL/pullsURL). The flow events carry no pull request
+// number: the PR link is a search for the issue's ai-sdlc/issue-<n>- branches.
+export function issueURL(repository: string, issue: number): string | null {
+  return REPOSITORY.test(repository || '') && Number.isInteger(issue) && issue > 0
+    ? `https://github.com/${repository}/issues/${issue}`
+    : null;
+}
+
+export function pullsURL(repository: string, issue: number): string | null {
+  return issueURL(repository, issue)
+    ? `https://github.com/${repository}/pulls?q=${encodeURIComponent(`is:pr head:ai-sdlc/issue-${issue}-`)}`
+    : null;
+}
+
+export function productionURL(raw: string | undefined): string | null {
+  return typeof raw === 'string' && raw.length <= 512 && PRODUCTION.test(raw) ? raw : null;
+}
+
+// windowText is the full, human description of the event window — the masthead
+// chip shows only the compact range and keeps this as its tooltip.
+export function windowText(w: FactoryWindow, t: Translate): string {
+  let text = w.from ? t('fx.window', { from: stamp(w.from), to: stamp(w.to || w.now), n: w.events }) : t('fx.window.empty');
+  if (w.span) text += t('fx.window.span', { span: w.span });
+  text += t('fx.window.read', { t: stamp(w.now) });
+  if (w.truncated) text += t('fx.window.truncated');
+  return text;
 }
 
 // Engine efficiency panel (engine.efficiency, issue #1672), as the legacy

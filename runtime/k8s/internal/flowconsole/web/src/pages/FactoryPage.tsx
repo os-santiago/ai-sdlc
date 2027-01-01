@@ -23,7 +23,6 @@ import { dur, pct } from '../format';
 import type { Translate } from '../i18n';
 import type { FactoryDocument } from '../types';
 import { doraTiles, hasDoraData, productionNote, type MetricTile } from '../utils/factory';
-import { windowText } from './OverviewPage';
 
 interface FactoryPageProps {
   doc: FactoryDocument;
@@ -31,9 +30,63 @@ interface FactoryPageProps {
   t: Translate;
 }
 
+// The visual quick reference of the definitions card: the same color
+// semantics the station table and the drill-down use (generative purple,
+// automated teal; processing green, queue amber; outcome colors as in the
+// outcome bar). The ExpandableSection below keeps the fine print.
+function DefinitionsLegend({ t }: { t: Translate }) {
+  return (
+    <div className="aisf-defs-grid">
+      <div className="aisf-defs-group">
+        <h3>{t('fxdef.group.work')}</h3>
+        <ul>
+          <li>
+            <span className="aisf-work-chip aisf-work-chip-gen"><span aria-hidden="true">✦</span> {t('w.generative')}</span>
+            <span>{t('fxdef.work.generative')}</span>
+          </li>
+          <li>
+            <span className="aisf-work-chip aisf-work-chip-auto"><span aria-hidden="true">⚙</span> {t('w.automated')}</span>
+            <span>{t('fxdef.work.automated')}</span>
+          </li>
+        </ul>
+      </div>
+      <div className="aisf-defs-group" title={t('fx.def.times')}>
+        <h3>{t('fxdef.group.times')}</h3>
+        <ul>
+          <li>
+            <span className="aisf-defs-swatch aisf-defs-swatch-processing" aria-hidden="true" />
+            <span>{t('fxdef.time.processing')}</span>
+          </li>
+          <li>
+            <span className="aisf-defs-swatch aisf-defs-swatch-queue" aria-hidden="true" />
+            <span>{t('fxdef.time.queue')}</span>
+          </li>
+        </ul>
+      </div>
+      <div className="aisf-defs-group">
+        <h3>{t('fxdef.group.outcomes')}</h3>
+        <ul>
+          <li>
+            <span className="aisf-defs-swatch aisf-outcome-delivered" aria-hidden="true" />
+            <span>{t('fxdef.out.delivered')}</span>
+          </li>
+          <li>
+            <span className="aisf-defs-swatch aisf-outcome-failed" aria-hidden="true" />
+            <span>{t('fxdef.out.failed')}</span>
+          </li>
+          <li>
+            <span className="aisf-defs-swatch aisf-outcome-inflight" aria-hidden="true" />
+            <span>{t('fxdef.out.inprogress')}</span>
+          </li>
+        </ul>
+      </div>
+    </div>
+  );
+}
+
 function MetricList({ tiles }: { tiles: MetricTile[] }) {
   return (
-    <DescriptionList isCompact columnModifier={{ default: '1Col', lg: '2Col' }}>
+    <DescriptionList isCompact columnModifier={{ default: '1Col', md: '2Col', xl: '3Col' }}>
       {tiles.map((tile) => (
         <DescriptionListGroup key={tile.label}>
           <DescriptionListTermHelpText>
@@ -69,7 +122,6 @@ export function FactoryPage({ doc, failed, t }: FactoryPageProps) {
     <PageSection>
       <div className="aisf-page-head">
         <Title headingLevel="h1">{t('fx.title')}</Title>
-        <p className="aisf-muted">{windowText(doc, t)}</p>
       </div>
       {failed && <Alert variant="warning" title={t('fx.error')} isInline className="aisf-alert" />}
 
@@ -88,26 +140,24 @@ export function FactoryPage({ doc, failed, t }: FactoryPageProps) {
             <CardTitle component="h2">{t('fx.tiles')}</CardTitle>
             <CardBody>
               <MetricList tiles={yieldTiles(doc, t)} />
+              {hasDoraData(doc.dora) && (
+                <div className="aisf-tiles-group">
+                  <h3 className="aisf-tiles-subtitle">{t('fx.dora.title')}</h3>
+                  <MetricList tiles={doraTiles(doc.dora, t)} />
+                </div>
+              )}
             </CardBody>
           </Card>
         </GridItem>
-        {hasDoraData(doc.dora) && (
-          <GridItem span={12}>
-            <Card>
-              <CardTitle component="h2">{t('fx.dora.title')}</CardTitle>
-              <CardBody>
-                <MetricList tiles={doraTiles(doc.dora, t)} />
-              </CardBody>
-            </Card>
-          </GridItem>
-        )}
         <GridItem span={12}>
           <EngineEfficiency doc={doc} t={t} renderTiles={(tiles) => <MetricList tiles={tiles} />} />
         </GridItem>
         <GridItem span={12}>
           <Card>
+            <CardTitle component="h2">{t('fx.defs')}</CardTitle>
             <CardBody>
-              <ExpandableSection toggleText={t('fx.defs')}>
+              <DefinitionsLegend t={t} />
+              <ExpandableSection toggleText={t('fx.defs')} className="aisf-defs-details">
                 <ul className="aisf-defs">
                   {['flow', 'outcome', 'rates', 'cause', 'stations', 'times', 'bottleneck', 'lots', 'dora', 'engine', 'incidents', 'window'].map((key) => (
                     <li key={key}>{t(`fx.def.${key}`)}</li>

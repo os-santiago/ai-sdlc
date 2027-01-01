@@ -5,6 +5,7 @@ import {
   PageSection,
   Title
 } from '@patternfly/react-core';
+import { DeliveriesTable } from '../components/factory/DeliveriesTable';
 import { LotsChart } from '../components/factory/LotsChart';
 import {
   AttentionCard,
@@ -12,7 +13,6 @@ import {
   PerformanceCard,
   StatusCard
 } from '../components/overview/OverviewCards';
-import { stamp } from '../format';
 import type { Translate } from '../i18n';
 import type { FactoryDocument } from '../types';
 
@@ -22,21 +22,11 @@ interface OverviewPageProps {
   t: Translate;
 }
 
-export function windowText(doc: FactoryDocument, t: Translate): string {
-  const w = doc.window;
-  let text = w.from ? t('fx.window', { from: stamp(w.from), to: stamp(w.to || w.now), n: w.events }) : t('fx.window.empty');
-  if (w.span) text += t('fx.window.span', { span: w.span });
-  text += t('fx.window.read', { t: stamp(w.now) });
-  if (w.truncated) text += t('fx.window.truncated');
-  return text;
-}
-
 export function OverviewPage({ doc, failed, t }: OverviewPageProps) {
   return (
     <PageSection>
       <div className="aisf-page-head">
         <Title headingLevel="h1">{t('view.overview')}</Title>
-        <p className="aisf-muted">{windowText(doc, t)}</p>
       </div>
       {failed && <Alert variant="warning" title={t('fx.error')} isInline className="aisf-alert" />}
 
@@ -55,6 +45,9 @@ export function OverviewPage({ doc, failed, t }: OverviewPageProps) {
         </GridItem>
         <GridItem xl={5} md={12}>
           <LotsChart lots={doc.lots} t={t} />
+        </GridItem>
+        <GridItem span={12}>
+          <DeliveriesTable lots={doc.lots} t={t} />
         </GridItem>
       </Grid>
     </PageSection>

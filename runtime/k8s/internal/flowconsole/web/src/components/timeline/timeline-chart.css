@@ -1,0 +1,440 @@
+/* TimelineChart (tlc-): the swimlane timeline of the flow console, ported
+   from the legacy ui/app.css. Chrome colors (text, borders, surfaces) follow
+   PatternFly tokens with legacy fallbacks; outcome hues and the stage palette
+   keep the hexes validated per surface. The component sets tlc--dark or
+   tlc--light on the root to pick the set. */
+.tlc {
+  --tlc-lane-h: 44px;
+  --tlc-label-w: 232px;
+  --tlc-axis-h: 34px;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  font-size: 13px;
+}
+.tlc--dark {
+  --tlc-surface-0: #121211;
+  --tlc-surface-1: var(--pf-t--global--background--color--secondary--default, #1a1a19);
+  --tlc-surface-2: #232321;
+  --tlc-line: var(--pf-t--global--border--color--default, #383835);
+  --tlc-grid: #2a2a28;
+  --tlc-grid-major: #3a3a37;
+  --tlc-text-primary: var(--pf-t--global--text--color--regular, #f0efec);
+  --tlc-text-secondary: #c3c2b7;
+  --tlc-text-muted: var(--pf-t--global--text--color--subtle, #9c9b93);
+  --tlc-accent: var(--pf-t--global--color--brand--default, #3987e5);
+  --tlc-now: #f0efec;
+  --tlc-failed: #d03b3b;
+  --tlc-blocked: #c98500;
+  --tlc-quarantined: #9085e9;
+  --tlc-degraded: #fab219;
+  --tlc-ok-text: #7fd6b3;
+  --tlc-bad-text: #f09a9a;
+  --tlc-warn-text: #f2c46b;
+  --tlc-info-text: #9cc4f3;
+  --tlc-diag-text: #f2c4a0;
+  --tlc-alt-row: rgba(255, 255, 255, 0.015);
+  --tlc-gen-tick: rgba(14, 14, 13, 0.75);
+}
+.tlc--light {
+  --tlc-surface-0: #f4f3ef;
+  --tlc-surface-1: var(--pf-t--global--background--color--primary--default, #fcfcfb);
+  --tlc-surface-2: #f0efec;
+  --tlc-line: var(--pf-t--global--border--color--default, #d3d2cb);
+  --tlc-grid: #e8e7e2;
+  --tlc-grid-major: #c9c8c1;
+  --tlc-text-primary: var(--pf-t--global--text--color--regular, #141413);
+  --tlc-text-secondary: #3d3c38;
+  --tlc-text-muted: var(--pf-t--global--text--color--subtle, #5c5b55);
+  --tlc-accent: var(--pf-t--global--color--brand--default, #2a78d6);
+  --tlc-now: #141413;
+  --tlc-failed: #c03030;
+  --tlc-blocked: #a86b00;
+  --tlc-quarantined: #6250d6;
+  --tlc-degraded: #c98500;
+  --tlc-ok-text: #0b6b48;
+  --tlc-bad-text: #b02a2a;
+  --tlc-warn-text: #7f5300;
+  --tlc-info-text: #1d5fb0;
+  --tlc-diag-text: #8f420f;
+  --tlc-alt-row: rgba(0, 0, 0, 0.025);
+  --tlc-gen-tick: rgba(14, 14, 13, 0.75);
+}
+
+/* ---------- frame: axis row + label column + chart ---------- */
+.tlc-axis-row {
+  display: flex;
+  border-bottom: 1px solid var(--tlc-line);
+  height: var(--tlc-axis-h);
+  flex: none;
+}
+.tlc-lane-head {
+  width: var(--tlc-label-w);
+  flex: none;
+  padding: 4px 14px;
+  color: var(--tlc-text-secondary);
+  font-size: 12px;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+  border-right: 1px solid var(--tlc-line);
+  display: flex;
+  flex-direction: row;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  white-space: nowrap;
+}
+.tlc-tz {
+  text-transform: none;
+  letter-spacing: 0;
+  color: var(--tlc-text-muted);
+  font-size: 11px;
+  cursor: help;
+}
+.tlc-axis {
+  flex: 1;
+  height: var(--tlc-axis-h);
+  display: block;
+}
+.tlc-body {
+  display: flex;
+  min-width: 0;
+}
+.tlc-labels {
+  width: var(--tlc-label-w);
+  flex: none;
+  border-right: 1px solid var(--tlc-line);
+  box-sizing: border-box;
+}
+.tlc-chart-box {
+  flex: 1;
+  min-width: 0;
+}
+.tlc-chart {
+  display: block;
+}
+
+/* ---------- label column ---------- */
+.tlc-label {
+  height: var(--tlc-lane-h);
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 2px;
+  padding: 0 10px 0 14px;
+  border-bottom: 1px solid var(--tlc-grid);
+  cursor: pointer;
+  min-width: 0;
+  color: var(--tlc-text-primary);
+}
+.tlc-label-top {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+.tlc-label-sub {
+  font-size: 11.5px;
+  color: var(--tlc-text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.tlc-label-sub--problem {
+  color: var(--tlc-warn-text);
+}
+.tlc-attempts {
+  font-size: 11px;
+  color: var(--tlc-text-secondary);
+  border: 1px solid var(--tlc-line);
+  border-radius: 4px;
+  padding: 0 4px;
+}
+.tlc-label:hover,
+.tlc-label--active {
+  background: var(--tlc-surface-2);
+}
+.tlc-label:focus-visible {
+  outline: 2px solid var(--tlc-accent);
+  outline-offset: -2px;
+  background: var(--tlc-surface-2);
+}
+.tlc-issue {
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--tlc-text-primary);
+  text-decoration: none;
+}
+a.tlc-issue:hover {
+  text-decoration: underline;
+}
+.tlc-repo {
+  color: var(--tlc-text-muted);
+  font-size: 12px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  flex: 1;
+  min-width: 0;
+}
+.tlc-chip {
+  font-size: 11px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--tlc-line);
+  color: var(--tlc-text-secondary);
+  white-space: nowrap;
+}
+.tlc-chip--delivered {
+  color: var(--tlc-ok-text);
+  border-color: rgba(25, 158, 112, 0.6);
+}
+.tlc-chip--failed {
+  color: var(--tlc-bad-text);
+  border-color: rgba(208, 59, 59, 0.7);
+}
+.tlc-chip--blocked {
+  color: var(--tlc-warn-text);
+  border-color: rgba(201, 133, 0, 0.7);
+}
+.tlc-chip--inflight {
+  color: var(--tlc-info-text);
+  border-color: rgba(57, 135, 229, 0.7);
+}
+
+/* ---------- svg chrome ---------- */
+.tlc svg text {
+  font-family: inherit;
+}
+.tlc-tick text {
+  fill: var(--tlc-text-muted);
+  font-size: 11px;
+}
+.tlc-tick line {
+  stroke: var(--tlc-grid);
+}
+.tlc-tick--major text {
+  fill: var(--tlc-text-secondary);
+  font-weight: 600;
+}
+.tlc-grid-line {
+  stroke: var(--tlc-grid);
+  stroke-width: 1;
+}
+.tlc-grid-line-major {
+  stroke: var(--tlc-grid-major);
+  stroke-width: 1;
+}
+.tlc-lane-bg-alt {
+  fill: var(--tlc-alt-row);
+}
+.tlc-lane-sep {
+  stroke: var(--tlc-grid);
+}
+.tlc-attempt-divider {
+  stroke: var(--tlc-text-muted);
+  stroke-width: 1;
+  stroke-dasharray: 2 3;
+}
+.tlc-attempt-label {
+  fill: var(--tlc-text-muted);
+  font-size: 10px;
+}
+
+/* ---------- bars ---------- */
+.tlc-bar {
+  stroke: var(--tlc-surface-1);
+  stroke-width: 1;
+}
+.tlc-instant {
+  stroke: var(--tlc-surface-1);
+  stroke-width: 1.2;
+}
+.tlc-bar-label {
+  fill: #0e0e0d;
+  font-size: 11px;
+  font-weight: 650;
+  pointer-events: none;
+}
+.tlc-bar-label--light {
+  fill: var(--tlc-text-primary);
+}
+.tlc-chip-label {
+  fill: #0e0e0d;
+  font-size: 8px;
+  font-weight: 700;
+  pointer-events: none;
+}
+.tlc-count {
+  fill: #0e0e0d;
+  font-size: 9px;
+  font-weight: 700;
+  pointer-events: none;
+}
+.tlc-count-badge {
+  fill: #f0efec;
+  stroke: var(--tlc-surface-1);
+  stroke-width: 1;
+}
+/* Per-fill label ink overrides, applied by fillInkClass() in TimelineChart for
+   WCAG 2.2 SC 1.4.3 (small text on stage fills): pure black for the mid-dark
+   fills #0e0e0d misses (e.g. dark-theme deploy #b0603a, 4.58:1), white for
+   fills too dark for black. Declared after the label rules to win at equal
+   specificity. */
+.tlc-ink-black {
+  fill: #000000;
+}
+.tlc-ink-light {
+  fill: #ffffff;
+}
+.tlc-diag {
+  fill: var(--tlc-diag-text);
+  font-size: 11.5px;
+  font-weight: 600;
+  pointer-events: none;
+}
+.tlc-diag--blocked {
+  fill: var(--tlc-warn-text);
+}
+/* The work marks on bars stay ink-neutral on purpose: one mark must read on
+ * all thirteen stage fills in both themes, and the work-class identity hues
+ * would vanish on the violet and teal stages (build #7a6fd0/#9188e0,
+ * external-review #2fa5b5/#33b5c6, production-verify #3a9a8f/#4ab3a7). The
+ * purple/teal coding is taught by the legend badge and the chrome glyphs. */
+.tlc-gen-tick {
+  stroke: var(--tlc-gen-tick);
+  stroke-width: 1.5;
+}
+.tlc-tool-run {
+  stroke: #f0efec;
+  stroke-width: 2;
+  stroke-linecap: round;
+  opacity: 0.85;
+}
+.tlc-hit {
+  fill: transparent;
+  cursor: pointer;
+}
+/* Keyboard focus reaches hit rects only through the lane row (roving
+   tabIndex={-1}); a dashed accent ring shows which span/marker is focused. */
+.tlc-hit:focus-visible {
+  outline: none;
+  stroke: var(--tlc-accent);
+  stroke-width: 1.5;
+  stroke-dasharray: 3 2;
+}
+
+/* ---------- markers ---------- */
+.tlc-marker-ink {
+  stroke: #0e0e0d;
+  fill: none;
+  stroke-linecap: round;
+}
+.tlc-marker-degraded {
+  fill: var(--tlc-degraded);
+  stroke: var(--tlc-surface-1);
+  stroke-width: 1.2;
+}
+.tlc-marker-retried {
+  fill: #f0efec;
+  stroke: var(--tlc-text-secondary);
+  stroke-width: 1.2;
+}
+.tlc-marker-stale {
+  fill: var(--tlc-surface-1);
+  stroke: var(--tlc-degraded);
+  stroke-width: 1.6;
+}
+.tlc-marker-stale-hands {
+  stroke: var(--tlc-degraded);
+  stroke-width: 1.4;
+  fill: none;
+  stroke-linecap: round;
+}
+.tlc-marker-quarantined {
+  fill: var(--tlc-quarantined);
+  stroke: var(--tlc-surface-1);
+  stroke-width: 1.2;
+}
+.tlc-marker-blocked {
+  fill: var(--tlc-blocked);
+  stroke: var(--tlc-surface-1);
+  stroke-width: 1.2;
+}
+.tlc-closed-line {
+  stroke: var(--tlc-text-muted);
+  stroke-width: 1.5;
+}
+.tlc-closed-flag {
+  fill: var(--tlc-text-muted);
+}
+
+/* ---------- now ---------- */
+.tlc-now-line {
+  stroke: var(--tlc-now);
+  stroke-width: 1.5;
+  stroke-dasharray: 4 3;
+}
+.tlc-axis text.tlc-now-label,
+.tlc-now-label {
+  fill: var(--tlc-surface-0);
+  font-size: 10px;
+  font-weight: 700;
+}
+.tlc-now-pill {
+  fill: var(--tlc-now);
+}
+
+/* ---------- running stripes ---------- */
+.tlc-stripes-anim {
+  animation: tlc-slide 1.2s linear infinite;
+}
+@keyframes tlc-slide {
+  from {
+    transform: translateX(0);
+  }
+  to {
+    transform: translateX(10px);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .tlc-stripes-anim {
+    animation: none;
+  }
+}
+.tlc--reduced .tlc-stripes-anim {
+  animation: none;
+}
+
+/* ---------- tooltip ---------- */
+.tlc-tooltip {
+  position: fixed;
+  z-index: 20;
+  pointer-events: none;
+  background: #0b0b0a;
+  color: #f0efec;
+  border: 1px solid var(--tlc-line);
+  border-radius: 8px;
+  padding: 8px 11px;
+  font-size: 12.5px;
+  max-width: 340px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+}
+.tlc-tooltip-title {
+  font-weight: 650;
+  margin-bottom: 4px;
+}
+.tlc-tooltip dl {
+  margin: 0;
+  display: grid;
+  grid-template-columns: auto auto;
+  gap: 2px 12px;
+}
+.tlc-tooltip dt {
+  color: #9c9b93;
+}
+.tlc-tooltip dd {
+  margin: 0;
+  font-variant-numeric: tabular-nums;
+}

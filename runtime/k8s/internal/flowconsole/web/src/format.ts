@@ -37,3 +37,13 @@ export function dur(ms: number | null | undefined): string {
 }
 
 export const secs = (s: number | null | undefined) => (s === undefined || s === null ? null : s * 1000);
+
+// shortStamp renders a compact, locale-aware "13 dic 20:10" / "Dec 13, 20:10"
+// for the masthead window chip — much lighter than the full ISO-ish stamp.
+export function shortStamp(iso: string, lang: string): string {
+  const d = parseDate(iso);
+  if (!d) return '–';
+  return new Intl.DateTimeFormat(lang === 'es' ? 'es' : 'en', {
+    day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit', hour12: false
+  }).format(d);
+}

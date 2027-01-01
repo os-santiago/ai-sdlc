@@ -107,14 +107,14 @@ function refused(): FactoryFlow {
 describe('FlowList review findings', () => {
   it('lists the failed criteria and a category and severity chip per finding', () => {
     const html = renderToStaticMarkup(<FlowList flows={[refused()]} totalFlows={1} t={en} />);
-    expect(html).toContain('<dt>Review findings</dt>');
+    expect(html).toContain('<dt class="aisf-detail-term">Review findings</dt>');
     expect(html).toContain('Failed acceptance criteria: 1, 3');
     expect(html).toContain('<span data-color="red">Criterion not met · blocking</span>');
     expect(html).toContain('<span data-color="orange">Missing test · major</span>');
     expect(html).toContain('<span data-color="grey">Other · minor</span>');
     expect(html).toContain('More findings were recorded than shown.');
     const spanish = renderToStaticMarkup(<FlowList flows={[refused()]} totalFlows={1} t={es} />);
-    expect(spanish).toContain('<dt>Hallazgos de la revisión</dt>');
+    expect(spanish).toContain('<dt class="aisf-detail-term">Hallazgos de la revisión</dt>');
     expect(spanish).toContain('Criterios de aceptación fallidos: 1, 3');
     expect(spanish).toContain('Falta una prueba · mayor');
   });
