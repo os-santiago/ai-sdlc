@@ -1236,7 +1236,8 @@ class LocalGateWiringTests(unittest.TestCase):
         for name in install.UNBOUND_SAFE:
             with self.subTest(unbound_safe=name):
                 self.assertTrue(name in install.COMMAND_EFFECTS or name.split(' ')[0] in dispatched)
-        self.assertEqual({name for name in install.UNBOUND_SAFE if name in install.COMMAND_EFFECTS}, {'uninstall'})
+        self.assertEqual({name for name in install.UNBOUND_SAFE if name in install.COMMAND_EFFECTS},
+                         {'uninstall', 'uninstall-runtime'})
 
     def test_rotation_intent_is_only_accepted_inside_the_running_rotation(self):
         with tempfile.TemporaryDirectory() as directory:

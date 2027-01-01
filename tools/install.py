@@ -1048,7 +1048,8 @@ PARSED_COMMANDS = ('plan', 'local', 'status', 'tools', 'host', 'credentials', 's
 COMMAND_EFFECTS = {
     'runtime-upgrade': WRITES, 'upgrade-plan': READS, 'initial-runtime': WRITES, 'release-target': WRITES,
     'prepare': WRITES, 'build-foundation': WRITES, 'registry-node': WRITES, 'supply-chain': WRITES,
-    'quickstart': DELEGATES, 'console': READS, 'uninstall': WRITES, 'openshift': DELEGATES, 'doctor': READS,
+    'quickstart': DELEGATES, 'console': READS, 'uninstall': WRITES, 'uninstall-runtime': WRITES,
+    'openshift': DELEGATES, 'doctor': READS,
     'model-upstream': READS, 'init-manifest': READS, 'sample-target': READS, 'first-issue': READS,
     'repository': DELEGATES, 'eval': DELEGATES,
     'plan': READS, 'local': WRITES, 'status': READS, 'tools': READS, 'host': READS, 'credentials': WRITES,
@@ -1060,7 +1061,8 @@ COMMAND_EFFECTS = {
 # repository again. Every other WRITES command is refused while unbound, and
 # every READS command runs; openshift down and bridge-sync are the openshift
 # front door's, runtime-upgrade status its read-only subcommands.
-UNBOUND_SAFE = frozenset({'uninstall', 'openshift down', 'openshift bridge-sync', 'runtime-upgrade status'})
+UNBOUND_SAFE = frozenset({'uninstall', 'uninstall-runtime', 'openshift down', 'openshift bridge-sync',
+                          'runtime-upgrade status'})
 
 
 def _main(argv, stack):
@@ -1109,6 +1111,12 @@ def _main(argv, stack):
         # a dry run unless --yes (docs/quickstart.md#uninstall).
         import install_uninstall
         return install_uninstall.main(selected[1:])
+    if selected and selected[0] == 'uninstall-runtime':
+        # Remove installer-owned runtime resources of the recorded release,
+        # retaining data, credentials and recovery metadata; a read-only plan
+        # unless --apply (docs/operations/uninstall.md, issue #443).
+        import uninstall
+        return uninstall.main(selected[1:])
     if selected and selected[0] == 'openshift':
         # The OpenShift beta in one command: up, down, status, bridge-sync --config FILE
         # (docs/operations/openshift.md#quick-start-one-command).
@@ -1145,6 +1153,7 @@ def _main(argv, stack):
         return kit.main(selected[1:])
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('command', choices=ARGPARSE_COMMANDS)
+
     parser.add_argument('--configure-host', action='store_true', help='Raise inotify limits to committed minima for this boot; requires root')
     parser.add_argument('--config', type=Path, help='Reviewed local installation JSON; credentials remain explicit CLI choices')
     parser.add_argument('--platform', choices=['kind', 'konflux', 'openshift'])
