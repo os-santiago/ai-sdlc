@@ -1049,6 +1049,7 @@ COMMAND_EFFECTS = {
     'runtime-upgrade': WRITES, 'upgrade-plan': READS, 'initial-runtime': WRITES, 'release-target': WRITES,
     'prepare': WRITES, 'build-foundation': WRITES, 'registry-node': WRITES, 'supply-chain': WRITES,
     'quickstart': DELEGATES, 'console': READS, 'uninstall': WRITES, 'openshift': DELEGATES, 'doctor': READS,
+    'issue-status': READS,
     'model-upstream': READS, 'init-manifest': READS, 'sample-target': READS, 'first-issue': READS,
     'repository': DELEGATES, 'eval': DELEGATES,
     'plan': READS, 'local': WRITES, 'status': READS, 'tools': READS, 'host': READS, 'credentials': WRITES,
@@ -1118,6 +1119,10 @@ def _main(argv, stack):
         # Read-only diagnosis of an existing installation (docs/operations/doctor.md).
         import install_doctor
         return install_doctor.main(selected[1:])
+    if selected and selected[0] == 'issue-status':
+        # Read-only issue-correlated status (#435, docs/operations/doctor.md).
+        import issue_status
+        return issue_status.main(selected[1:])
     if selected and selected[0] == 'model-upstream':
         # Model upstream presets: document and credential file (epic #1113 Q4).
         import install_model_presets
@@ -1162,6 +1167,7 @@ def _main(argv, stack):
     parser.add_argument('--release-images', type=Path, help='Reviewed pinned deployer publication; requires release target')
     parser.add_argument('--timeout', default='10m')
     parser.add_argument('--repository')
+    parser.add_argument('--issue', type=int, help='Read-only issue-correlated status; valid only with status')
     parser.add_argument('--environment')
     parser.add_argument('--profile', choices=['maintenance', 'shadow', 'candidate', 'verification'])
     parser.add_argument('--merge', action='store_true', default=None, help='Enable low-risk reviewed-repository merge after authenticated required checks')
@@ -1553,6 +1559,8 @@ def _main(argv, stack):
         raise ValueError('Credential refresh requires local or credentials with --github-auth gh-cli')
     if args.configure_host and args.command not in ('local', 'host'):
         raise ValueError('--configure-host is valid only with local or host')
+    if args.issue is not None and (args.command != 'status' or not 1 <= args.issue <= 2147483647):
+        raise ValueError('--issue is a bounded positive issue number valid only with status')
     if args.command == 'host':
         print(json.dumps({'inotify': host_prerequisites(args.configure_host)}, indent=2))
         return 0
@@ -2087,6 +2095,15 @@ def _main(argv, stack):
         except ValueError:
             served = None
         print(json.dumps({'repository': install_repository_rotate.binding_summary(state, served, authority)}, indent=2))
+        if args.issue is not None:
+            # Read-only issue-correlated status (#435): the observation is
+            # bound to the installed authority scope when one is recorded.
+            import issue_status
+            if served and served != args.repository:
+                raise ValueError('Issue status observes the installed authority scope (' + served +
+                                 '); pass the matching --repository')
+            report = issue_status.observe(kubectl + ['-n', NAMESPACE], served or args.repository, args.issue)
+            print(json.dumps(report, indent=2, sort_keys=True))
         if args.tekton_ci:
             observation = (tekton_ci_install.observe_openshift(run, kubectl) if openshift
                            else tekton_ci_install.observe(run, kubectl))

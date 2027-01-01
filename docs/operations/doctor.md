@@ -370,6 +370,62 @@ doctor` later.
   it covers the current intake pod only. The repository readiness result is
   read from the worker's log the same way.
 - Not part of this slice (still open in #435): database migrations, GitHub App
-  scopes, issue-correlated status, metrics and support bundles. Model
-  connectivity is covered by `model-upstream`, and cluster egress to GitHub by
-  `cluster-egress`.
+  scopes, metrics and support bundles. Issue-correlated status is covered by
+  `status --issue` below; model connectivity is covered by `model-upstream`,
+  and cluster egress to GitHub by `cluster-egress`.
+
+## Issue status
+
+`./install.sh status --issue N` (or `./install.sh issue-status`) traces a
+single issue through the delivery chain, read-only, from the same journals
+the runtime writes. Like the doctor it has no stage-advance, resume, approve
+or dispatch capability: its only cluster calls are `get` and one fixed
+`exec ai-sdlc-postgres-0 psql` invocation whose statements always run inside
+`BEGIN READ ONLY` (`tools/issue_status.py`).
+
+```bash
+./install.sh status --provider podman --issue 435 --repository os-santiago/ai-sdlc
+./install.sh issue-status --provider podman --issue 435
+```
+
+The status traces the latest intake revision for `repository#issue` through
+`revision → admission → plan → execution → verification → review →
+publication → merge → release → deployment`, keyed by the revision's
+`correlation_id`. Stages that do not exist yet report `unavailable`; stages
+that exist but are sealed by row-level security for the observation role
+report `observation-denied` instead of failing the whole report. When the
+installation has a recorded authority scope, the observation is bound to it:
+a mismatched `--repository` is refused.
+
+### Stable reason codes
+
+`none`, `in-progress`, `unavailable`, `issue-not-observed`,
+`observation-denied`, `awaiting-human`, `dependency-blocked`,
+`authority-denied`, `credentials-missing`, `rate-limited`,
+`budget-exhausted`, `evidence-failed`, `changes-requested`, `expired`,
+`rejected`, `uncertain`, `stopped`.
+
+The required distinctions map directly: blocked work items →
+`dependency-blocked`; `authority-revoked` stops and rejected admissions →
+`authority-denied`; absent credential Secret names → `credentials-missing`;
+HTTP 429 responses in the model ledger → `rate-limited`; stopped/exhausted
+model budgets or the 16-attempt execution bound → `budget-exhausted`;
+failed verification, review, publication, merge or executor evidence →
+`evidence-failed`.
+
+### Metrics
+
+`intakeLagSeconds`, `queueAgeSeconds`, `retryCounts` (intake, execution,
+verification, review), `activeWork` (queued/claimed/running) and
+`terminalFailures` per bounded stage key — fixed-name aggregates only, so
+label cardinality cannot grow with cluster content.
+
+### Read-only and redaction contract
+
+Every generated statement runs inside `BEGIN READ ONLY` and selects only
+statuses, enum-constrained reasons, timestamps, counts and digests — never
+payloads, receipts, proofs, credentials, issue prose, model transcripts or
+source content. `tools/test_issue_status.py` asserts the fixed exec argv,
+the `BEGIN READ ONLY` envelope on every query, rejection of injection-shaped
+scopes before SQL construction, and that every emitted reason code comes
+from the bounded set.

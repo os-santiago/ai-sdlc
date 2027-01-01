@@ -471,6 +471,8 @@ AI_SDLC_TEST_HELM=<verified-helm-path> python3 -m unittest discover -s tools -p 
 ./install.sh local --provider podman
 python3 tools/verify_local_install.py --provider podman
 ./install.sh status --provider podman
+./install.sh doctor --provider podman
+./install.sh status --provider podman --issue <number>
 ```
 
 `./install.sh quickstart` runs the prerequisite checks, `plan`, `local` and
@@ -484,6 +486,11 @@ cluster and its local state (a dry run until `--yes`). See
 read-only and prints a JSON report with a stable reason code and a remedy per
 check; it exits nonzero when a check fails. See
 [Installation doctor](operations/doctor.md).
+
+`./install.sh status --issue <number>` traces an issue's admission, plan,
+attempt, publication, merge and release/deployment evidence read-only, with
+stable reason codes; missing stages are explicitly `unavailable`. See
+[issue status](operations/doctor.md#issue-status).
 
 `test_helm.py` needs the pinned Python packages in
 [`quality-requirements.txt`](../tools/quality-requirements.txt). CI uses Docker
