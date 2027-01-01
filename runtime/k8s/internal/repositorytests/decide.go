@@ -72,11 +72,15 @@ const Recipe = "repository-tests/v1"
 // advised dependency override (issue #1531, BuildTreesWith): for an issue
 // whose marker names it, one BOM import added ahead of every import of the
 // named pom.xml, which is never an upgrade for the maintenance rule; v14
-// refines the infrastructure kill rule's precedence (issue #1832): when a
-// baseline or cross run was killed, but every candidate repetition completed
-// and failed deterministically at test collection with the same SyntaxError
-// or ImportError in the candidate's own changed files, decide
-// "candidate-failed" (repairable) instead of stopping as infrastructure.
+// adds the collection-failure rule (issue #1870, see CollectionErrorModules): a
+// new test of a changed Python test file whose module could not be
+// collected on the base code (a pytest collection error in the cross run)
+// counts as failing on the base code; it also refines the infrastructure kill
+// rule's precedence (issue #1832): when a baseline or cross run was killed,
+// but every candidate repetition completed and failed deterministically at
+// test collection with the same SyntaxError or ImportError in the candidate's
+// own changed files, decide "candidate-failed" (repairable) instead of
+// stopping as infrastructure.
 const RulesVersion = "decide/v14"
 
 // AlreadySatisfied is the reason of a refusal that names an outcome rather
@@ -119,11 +123,19 @@ const (
 	VerificationOutOfMemory = project.VerificationOutOfMemory
 )
 
+// VerificationWindow is the reason of a verification stopped because the
+// signed command's window ended while its runs were going (issue #1852). No
+// decision reaches it: the verifier names the stop with it. It is an
+// infrastructure outcome like VerificationTimeout: no refusal, failure
+// record or repair.
+const VerificationWindow = project.VerificationWindow
+
 // InfrastructureReason reports whether a non-pass decision reason is an
 // infrastructure outcome rather than a refusal of the candidate: the
 // verifier then stops safely without recording a refusal.
 func InfrastructureReason(reason string) bool {
-	return reason == CandidateDependenciesUnavailable || reason == VerificationTimeout || reason == VerificationOutOfMemory
+	return reason == CandidateDependenciesUnavailable || reason == VerificationTimeout || reason == VerificationOutOfMemory ||
+		reason == VerificationWindow
 }
 
 // DependencyMaintenance is the reason of a decision that passed by the
@@ -147,12 +159,36 @@ func PassedReason(reason string) bool {
 	return reason == "" || reason == DependencyMaintenance
 }
 
-// Bounds of one runner result line.
+// Bounds of one runner result line (issue #1868).
+//
+// MaxTests is the most test cases one JUnit report may hold (counted with
+// duplicates, see ParseJUnit) and the most Tests and Classes entries one
+// result line may carry. It was 512, sized to a 96 KiB line, which refused
+// the report of a mid-size repository (about 878 pytest cases) and left no
+// verification able to decide.
+//
+// MaxResultBytes is derived from it, not chosen by hand: every test adds at
+// most ResultBytesPerTest to a line, and every other field at its bound
+// (Diagnostic, Failure, CompileErrors, Analysis and the fixed fields) fits
+// ResultReserveBytes. The encoding and the 64-hex test identity are the
+// same as at 512 cases; only the line is longer, so no digest is shortened
+// and a controller built before this bound refuses a longer line
+// (ErrResult) instead of misreading it. At MaxTests the bound is 1,331,200
+// bytes (about 1.27 MiB); podtransport keeps a pod's log of at most
+// project.MaxVerificationRepeat lines within the kubelet's default log
+// rotation size.
 const (
-	// 512 tests encode to about 38 KiB (64-hex id plus status per test),
-	// and their Classes to about 43 KiB more (64-hex id plus 16-hex key).
-	MaxResultBytes = 96 * 1024
-	MaxTests       = 512
+	MaxTests = 8192
+	// ResultBytesPerTest is the most one test adds to a result line: its
+	// Tests entry `"<64 hex>":"pass",` (74 bytes; every status has four
+	// letters) and its Classes entry `"<64 hex>":"<16 hex>",` (86 bytes).
+	ResultBytesPerTest = 74 + 86
+	// ResultReserveBytes holds every field other than Tests and Classes at
+	// its bound, and the two objects' keys and braces. It was 16 KiB until
+	// the analysis findings (issue #1872), which add about 2.5 KiB at their
+	// bound to a candidate line that may carry every other field too.
+	ResultReserveBytes = 20 * 1024
+	MaxResultBytes     = MaxTests*ResultBytesPerTest + ResultReserveBytes
 )
 
 var (
@@ -184,6 +220,10 @@ type Run struct {
 	Tests      map[string]string `json:"tests,omitempty"`
 	Analysis   []int             `json:"analysis,omitempty"`
 	Diagnostic string            `json:"diagnostic,omitempty"`
+	// AnalysisFindings is set only on a first result line whose analysis
+	// failed, by a runner given SummarizeArgument: see AnalysisFindings
+	// (issue #1872). Never evidence.
+	AnalysisFindings *AnalysisFindings `json:"analysisFindings,omitempty"`
 	// Failure is set only on a failed run of a runner given
 	// SummarizeArgument: see FailureSummary. Never evidence.
 	Failure *FailureSummary `json:"failure,omitempty"`
@@ -203,6 +243,15 @@ type Run struct {
 	// report has a case with a class: each such case's ClassKey by its test
 	// identity. The compile-failure rule reads the candidate's.
 	Classes map[string]string `json:"classes,omitempty"`
+	// CollectionErrorModules is set only on a failed run of a runner given
+	// LocateArgument (the cross run) whose report has a pytest collection
+	// error (issue #1870, CollectionFailureMessage): each such case's test
+	// identity, a failing test of Tests, keyed to the ClassKey of the
+	// module it names. Its identities are never in Classes (the case has
+	// no class), so a test adds at most one 16-hex entry to either map and
+	// a line still fits MaxResultBytes. Like CompileErrors it is evidence
+	// read from untrusted output: see the collection-failure rule in Decide.
+	CollectionErrorModules map[string]string `json:"collectionErrorModules,omitempty"`
 	// MissingDependencies is set only on a failed run of a runner given
 	// LocateArgument whose output named an artifact missing from the
 	// offline cache (MissingDependencyMarkers) on a line the capture kept
@@ -341,9 +390,10 @@ func changedTestClassKeys(file string, keys map[string]bool) {
 	}
 }
 
-// MaxCompileErrorFiles bounds the files a CompileErrors lists. With MaxTests
-// tests and every file at failuresummary.MaxName bytes, a cross result still
-// fits MaxResultBytes.
+// MaxCompileErrorFiles bounds the files a CompileErrors lists. With every
+// file at failuresummary.MaxName bytes, the list fits ResultReserveBytes
+// with the other optional fields, so a cross result at MaxTests still fits
+// MaxResultBytes.
 const MaxCompileErrorFiles = 16
 
 // CompileErrors is the set of repository files the compiler reported an
@@ -427,6 +477,9 @@ func ParseRun(raw []byte) (Run, error) {
 	if r.Failure != nil && (r.ExitCode == 0 || !ValidFailureSummary(*r.Failure)) {
 		return Run{}, ErrResult
 	}
+	if !validAnalysisFindings(r) {
+		return Run{}, ErrResult
+	}
 	if r.CompileErrors != nil && (r.ExitCode == 0 || !validCompileErrors(*r.CompileErrors)) {
 		return Run{}, ErrResult
 	}
@@ -449,6 +502,17 @@ func ParseRun(raw []byte) (Run, error) {
 	}
 	for id, class := range r.Classes {
 		if _, ok := r.Tests[id]; !ok || !classKeyPattern.MatchString(class) {
+			return Run{}, ErrResult
+		}
+	}
+	// A collection error is a failing case of a failed run, without a
+	// class: a subset of Tests disjoint from Classes, so within MaxTests.
+	if len(r.CollectionErrorModules) > 0 && r.ExitCode == 0 {
+		return Run{}, ErrResult
+	}
+	for id, module := range r.CollectionErrorModules {
+		_, classed := r.Classes[id]
+		if r.Tests[id] != Fail || classed || !classKeyPattern.MatchString(module) {
 			return Run{}, ErrResult
 		}
 	}
@@ -496,11 +560,18 @@ type Change struct {
 	// content has a non-blank line the base content lacks. A modified file
 	// that only gained blank lines (or only lost them) is no evidence.
 	AddsLines bool
-	// SharedClassKeys are set by BuildTrees on the same files: the class
-	// keys of the file (changedTestClassKeys) that another file of the
-	// candidate tree also has, for example an unchanged class with the same
-	// fully qualified name in another module. A report case with such a
-	// class cannot be attributed to this file.
+	// SharedClassKeys are set by BuildTrees on the same files, and since
+	// decide/v14 on an added test file too: the class keys of the file
+	// (changedTestClassKeys) that another file of the candidate tree also
+	// has, for example an unchanged class with the same fully qualified name
+	// in another module. A report case with such a class cannot be
+	// attributed to this file. For a Python source (".py") a key of a
+	// directory that holds a conftest.py (in the base or candidate tree)
+	// is shared too: pytest names an import error in tests/sub/conftest.py
+	// "tests.sub", which a module file tests/sub.py would otherwise claim.
+	// An __init__.py that raises is reported under each module instead,
+	// and a data directory (tests/test_foo/ beside tests/test_foo.py) is
+	// no package, so neither shares a key.
 	SharedClassKeys []string
 }
 
@@ -554,6 +625,15 @@ type Summary struct {
 	// behaviour, so the reviewer must judge them.
 	CompileFailToPass int      `json:"compileFailToPass,omitempty"`
 	CompileErrorFiles []string `json:"compileErrorFiles,omitempty"`
+	// With the collection-failure rule only (decide/v14, issue #1870;
+	// omitted otherwise, so other summaries are unchanged): how many of
+	// FailToPass count only because their test module could not be
+	// collected (imported) on the base code, and those modules' files,
+	// sorted. Like the compile-failure fields this is file-level evidence:
+	// it shows the tests depend on the change, not that they check the
+	// requested behaviour, so the reviewer must judge them.
+	CollectionFailToPass int      `json:"collectionFailToPass,omitempty"`
+	CollectionErrorFiles []string `json:"collectionErrorFiles,omitempty"`
 	// With a dependency version update only (omitted otherwise, so other
 	// summaries are unchanged): every dependency whose version the
 	// candidate's pom.xml files change, sorted, at most
@@ -685,6 +765,54 @@ const (
 // their module did not compile (they are in the baseline report). What the
 // rule cannot show is that the tests check the requested behaviour; the
 // summary marks it for the reviewer.
+//
+// The collection-failure rule (decide/v14, issue #1870) is the
+// compile-failure rule for pytest. A new test module that imports a name
+// only the candidate adds cannot be imported on the base code: pytest then
+// writes one error case named after the module (CollectionFailureMessage)
+// instead of the module's tests, and interrupts the session (exit code 2).
+// With a report, a test also counts as failing to pass when all of these
+// hold:
+//
+//   - the cross run exited non-zero, not by a timeout (124) or a command
+//     that could not run (125), and its runner recorded at least one
+//     collection error (Run.CollectionErrorModules);
+//   - every collection error is attributable (collectionFailure): its
+//     module key belongs to exactly one changed test file, a ".py" file
+//     (never a harness file: a candidate that changes one is refused
+//     earlier) whose key no other candidate file shares,
+//     and the baseline report does not have the error;
+//   - the test is new: it is in neither the baseline nor the cross report,
+//     so existing tests of a modified module, missing only because the
+//     module did not import, never count;
+//   - it passes on the candidate (every repetition agrees, or the decision
+//     is "uncertain"), and its class, as the candidate run recorded it, is
+//     the module key of an attributed collection error: a pytest module
+//     function, whose classname is the module's dotted path. A test method
+//     of a pytest class (its classname adds the class) never maps, and
+//     neither does a report written with a classname prefix.
+//
+// Those tests are counted in FailToPass and CollectionFailToPass, and their
+// files are listed in the summary for the reviewer (CollectionErrorFiles).
+// The evidence is at file level: it shows that the module depends on the
+// change, not which test checks what.
+//
+// Gaming: as for the compile-failure rule, the rule grants nothing an
+// explicit failure could not. The cross tree differs from the candidate
+// tree only in the candidate's non-test files, so a module that imports on
+// the candidate and not on the base code observes that change, which a test
+// can already do explicitly (by importing the new name inside the test, or
+// by reading a changed file). The candidate's test code runs in the cross
+// run and can forge a collection error case or rewrite the report; a forged
+// case grants only what such an explicit failure grants, and only for a
+// changed, non-harness test file whose new tests pass on the candidate. A
+// module that fails to import on purpose, or whose tests assert nothing,
+// passes the rule as the same tests would pass the explicit one: the rules
+// never judge what a test asserts, and the reviewer is told the evidence is
+// file-level. The conditions guard against misattribution: an unchanged
+// test file, a helper or a harness file that does not import, a module key
+// two files share, a module the base code could not import on its own, and
+// collateral existing tests.
 //
 // The missing-dependency rule (decide/v6, issue #1082) names a failed
 // candidate "candidate-dependencies-unavailable" instead of
@@ -1051,6 +1179,11 @@ func DecideWith(v project.Verification, e Evidence, policy Policy) Decision {
 		for _, file := range compiled {
 			fileClassKeys(file, compiledClasses)
 		}
+		// collected maps the module key of each attributed pytest
+		// collection error to its changed test file (the collection-failure
+		// rule), or is nil.
+		collected := collectionFailure(e, tests)
+		collectedFiles := map[string]bool{}
 		if len(first.Tests) == 0 || (len(e.Cross.Tests) == 0 && compiled == nil) {
 			// Without a cross report (for example the base code failed to
 			// compile with the new tests) only the compile-failure rule can
@@ -1088,10 +1221,23 @@ func DecideWith(v project.Verification, e Evidence, policy Policy) Decision {
 			case !inCross && !inBaseline && compiled != nil && compiledClasses[first.Classes[id]]:
 				s.FailToPass++
 				s.CompileFailToPass++
+			case !inCross && !inBaseline && collected[first.Classes[id]] != "":
+				s.FailToPass++
+				s.CollectionFailToPass++
+				collectedFiles[collected[first.Classes[id]]] = true
 			}
 		}
 		if s.CompileFailToPass > 0 {
 			s.CompileErrorFiles = compiled
+		}
+		if s.CollectionFailToPass > 0 {
+			for file := range collectedFiles {
+				s.CollectionErrorFiles = append(s.CollectionErrorFiles, file)
+			}
+			sort.Strings(s.CollectionErrorFiles)
+			if len(s.CollectionErrorFiles) > MaxSummaryPaths {
+				s.CollectionErrorFiles = s.CollectionErrorFiles[:MaxSummaryPaths]
+			}
 		}
 		if s.Regressions > 0 {
 			return result(false, "regression")
@@ -1441,6 +1587,63 @@ func compileFailure(cross Run, tests map[string]bool) []string {
 		}
 	}
 	return append([]string{}, c.Files...)
+}
+
+// collectionFailure returns, by module key, the changed test file each
+// pytest collection error of a failed cross run is attributed to (the
+// collection-failure rule, see Decide), or nil when the rule does not apply:
+// the cross run passed, was killed by the timeout (124) or could not run
+// (125), has no collection error, or has one that is not attributable. A
+// collection error is attributable when its module key belongs to exactly
+// one changed test file (tests, which never holds a deleted file), that
+// file is a Python source (".py"), no other file
+// of the candidate tree has the key (Change.SharedClassKeys), and the
+// baseline report does not have the error (the base code with its own
+// test files could not collect it either). A harness file is never one:
+// Decide refuses a candidate that changes one ("harness-changed") before
+// any rule reads the runs. One collection error that is
+// not attributable makes the whole rule refuse: an unchanged test file, a
+// helper or a harness file that does not import on the base code means
+// something other than the candidate's new tests failed.
+func collectionFailure(e Evidence, tests map[string]bool) map[string]string {
+	cross := e.Cross
+	if cross.ExitCode == 0 || cross.ExitCode == 124 || cross.ExitCode == 125 || len(cross.CollectionErrorModules) == 0 {
+		return nil
+	}
+	shared := map[string]map[string]bool{}
+	for _, change := range e.Changes {
+		if !tests[change.Path] {
+			continue
+		}
+		for _, key := range change.SharedClassKeys {
+			if shared[change.Path] == nil {
+				shared[change.Path] = map[string]bool{}
+			}
+			shared[change.Path][key] = true
+		}
+	}
+	owners := map[string][]string{}
+	for file := range tests {
+		keys := map[string]bool{}
+		changedTestClassKeys(file, keys)
+		for key := range keys {
+			owners[key] = append(owners[key], file)
+		}
+	}
+	out := map[string]string{}
+	for id, module := range cross.CollectionErrorModules {
+		files := owners[module]
+		if len(files) != 1 {
+			return nil
+		}
+		file := files[0]
+		_, inBaseline := e.Baseline.Tests[id]
+		if inBaseline || cross.Tests[id] != Fail || !strings.HasSuffix(file, ".py") || shared[file][module] {
+			return nil
+		}
+		out[module] = file
+	}
+	return out
 }
 
 // dependenciesUnavailable reports whether the missing-dependency rule (see

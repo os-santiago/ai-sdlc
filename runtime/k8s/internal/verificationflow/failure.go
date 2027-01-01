@@ -25,14 +25,23 @@ import (
 // an orchestrator that predates what it does not carry; a record with a
 // message its version does not admit is refused, so a reader never takes
 // prose from a record that claims none.
+//
+// FailureRecordAnalysisVersion names the record of a "candidate-analysis"
+// refusal, whose summary lists failed analysis commands and nothing else
+// (issue #1872); an orchestrator that predates it refuses it, so it derives
+// no repair from it.
 const (
 	FailureRecordVersion             = "ai-sdlc.verification-failure/v1"
 	FailureRecordMessagesVersion     = "ai-sdlc.verification-failure/v2"
 	FailureRecordTestMessagesVersion = "ai-sdlc.verification-failure/v3"
+	FailureRecordAnalysisVersion     = "ai-sdlc.verification-failure/v4"
 )
 
 // failureRecordVersion is the version a record of summary s is written with.
 func failureRecordVersion(s repositorytests.FailureSummary) string {
+	if failuresummary.HasAnalysis(s) {
+		return FailureRecordAnalysisVersion
+	}
 	if failuresummary.HasTestMessages(s) {
 		return FailureRecordTestMessagesVersion
 	}
@@ -96,11 +105,14 @@ func ParseFailureRecord(raw []byte, id, payloadDigest string) (FailureRecord, er
 	return r, nil
 }
 
-// valid admits a "candidate-failed" record, or a missing-tests record
-// ("no-test-change", "no-failing-test") whose summary is exactly empty: its
-// repair feedback is fixed text, so nothing candidate-derived is recorded.
+// valid admits a "candidate-failed" record without analysis failures, a
+// "candidate-analysis" record whose summary lists only analysis failures
+// (issue #1872), or a fixed-feedback record ("no-test-change",
+// "no-failing-test", a publication scope or module mismatch refusal) whose
+// summary is exactly empty: its repair feedback is fixed text, so nothing
+// candidate-derived is recorded (repair.SummaryShape).
 func (r FailureRecord) valid() bool {
-	reason := r.Reason == store.VerificationFailureReason || (repair.FixedFeedbackRefusal(r.Reason) && failuresummary.IsEmpty(r.Summary))
+	reason := repair.SummaryShape(r.Reason, r.Summary)
 	return r.Version == failureRecordVersion(r.Summary) && verificationIDPattern.MatchString(r.VerificationID) && workspacebundle.ValidDigest(r.PayloadDigest) &&
 		reason && workspacebundle.ValidDigest(r.CandidateTreeSHA256) && workspacebundle.ValidDigest(r.CandidateResultSHA256) &&
 		repositorytests.ValidFailureSummary(r.Summary)
@@ -121,12 +133,14 @@ func testsPod(c verification.Command, run, tree string, v project.Verification, 
 // failureToRecord is the record a stopping verification writes with its
 // refusal: only with the installation option, only for a refusal recorded
 // under the live claim ("comparison-failed"), and only when the decision
-// kept a summary. A missing-tests refusal (its summary is empty) is recorded
-// only with repairable (verification repair enabled), where it is what the
-// repair handoff queues from. Anything else, or a record that does not
+// kept a summary. A missing-tests refusal (its summary is empty) and a
+// candidate-analysis refusal (issue #1872) are recorded only with repairable
+// (verification repair enabled), where they are what the repair handoff
+// queues from. Anything else, or a record that does not
 // encode, records none.
 func failureToRecord(summarize, repairable bool, reason string, refused DecisionError, id, payloadDigest, candidateTree string) ([]byte, bool) {
-	if !summarize || reason != "comparison-failed" || refused.Failure == nil || (repair.FixedFeedbackRefusal(refused.Reason) && !repairable) {
+	if !summarize || reason != "comparison-failed" || refused.Failure == nil ||
+		((repair.FixedFeedbackRefusal(refused.Reason) || refused.Reason == repair.AnalysisRefusal) && !repairable) {
 		return nil, false
 	}
 	record, err := encodeFailureRecord(FailureRecord{Version: failureRecordVersion(*refused.Failure), VerificationID: id, PayloadDigest: payloadDigest,

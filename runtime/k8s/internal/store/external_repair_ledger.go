@@ -102,7 +102,7 @@ func readExternalRepairReservation(ctx context.Context, q Querier, request, conf
 func (db *DB) ActivateExternalRepairLifecycleModel(ctx context.Context, l Lifecycle, b ModelBudget, a ModelAllocation, config string) (ModelScope, error) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	if a.Attempt < 2 || a.Attempt > 5 || a.ExpiresAt.After(b.ExpiresAt) || a.ExpiresAt.After(l.Claim.Until) || !modelUUID.MatchString(a.PodUID) {
+	if a.Attempt < 2 || a.Attempt > 6 || a.ExpiresAt.After(b.ExpiresAt) || a.ExpiresAt.After(l.Claim.Until) || !modelUUID.MatchString(a.PodUID) {
 		return ModelScope{}, ErrExecution
 	}
 	err := db.WithTx(ctx, func(tx *sql.Tx) error {

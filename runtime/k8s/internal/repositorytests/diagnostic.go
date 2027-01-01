@@ -58,6 +58,9 @@ type outputTail struct {
 	sawOutput bool
 	// failure, when set, inspects every line for a FailureSummary.
 	failure *failureCollector
+	// analysis, when set, inspects every line of an analysis command for
+	// its tool's locations (issue #1872).
+	analysis *analysisCollector
 	// progress records the last test-runner progress percentage (0..100)
 	// observed in output (issue #1832).
 	progress    int
@@ -121,12 +124,17 @@ func (t *outputTail) end() {
 	}
 	// A line cut at the capture bound is inspected only for its compiler
 	// file: its tail is gone.
-	if t.failure != nil {
+	if t.failure != nil || t.analysis != nil {
 		text := line.text
 		if strings.IndexByte(text, 0x1b) >= 0 {
 			text = terminalEscape.ReplaceAllString(text, "")
 		}
-		t.failure.line(text, line.cut)
+		if t.failure != nil {
+			t.failure.line(text, line.cut)
+		}
+		if t.analysis != nil {
+			t.analysis.line(text, line.cut)
+		}
 	}
 	if errorLine(line.text) && len(t.errors) < maxErrorLines {
 		t.errors = append(t.errors, line)

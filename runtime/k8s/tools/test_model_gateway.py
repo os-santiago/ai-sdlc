@@ -1,8 +1,10 @@
 """Model adapters, startup benchmark and gateway keep one loopback contract."""
 import contextlib
+import http.client
 import io
 import json
 import os
+import socket
 import tempfile
 import time
 import threading
@@ -16,6 +18,7 @@ import codexcli_openai_wrapper as wrapper
 import model_adapters as adapters
 import model_benchmark
 import model_gateway
+import upstream_policy
 
 TOOLS = [{"type": "function", "function": {"name": "read_file", "description": "Read a file",
           "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}}}]
@@ -786,8 +789,9 @@ class GatewayTests(unittest.TestCase):
             def failing(request, seconds=None, probe=False):
                 raise ValueError("truncated completion with secret-fixture text")
             self.adapter.complete = failing
-            # The response mapping is unchanged: ValueError 400, others 502.
-            self.assertEqual(self.call("/v1/chat/completions", REQUEST)[0], 400)
+            # A truncation is answered 502 and named for the broker (#1846);
+            # its event still reads failed/truncated. Others are unchanged.
+            self.assertEqual(self.call("/v1/chat/completions", REQUEST)[0], 502)
             def deadline(request, seconds=None, probe=False):
                 raise RuntimeError("completion deadline exceeded")
             self.adapter.complete = deadline
@@ -1612,6 +1616,203 @@ class TransientRetryTests(unittest.TestCase):
         self.assertEqual((status, header, event["reason"]), (502, None, "deadline"))
         self.assertNotIn("retryStop", event)
 
+    @staticmethod
+    def answered_deadline():
+        """A deadline on an answer the upstream had accepted with 200 (the
+        #1849 evidence: ``reason=deadline upstreamStatus=200``)."""
+        error = RuntimeError("completion deadline exceeded")
+        error.answered_status = 200
+        return error
+
+    def script_to_deadline(self, *before):
+        """``before`` failures (0.5 s each), then an accepted answer that
+        runs into the deadline."""
+        steps = list(before)
+        self.advance_on_sleep()
+
+        def complete(request, budget=None, probe=False):
+            self.attempts.append((self.now[0], budget))
+            if steps:
+                self.now[0] += 0.5
+                raise steps.pop(0)
+            self.now[0] += budget
+            raise self.answered_deadline()
+        self.adapter.complete = complete
+
+    def seed(self, seconds, count=5):
+        """``count`` successful answers of ``seconds`` in the gateway's
+        recent-answer history."""
+        for _ in range(count):
+            self.server.answers.record(seconds)
+
+    def test_a_deadline_the_paced_waits_caused_is_named_rate_limited(self):
+        """Issue #1849, daily-release run 6: 429s paced for 67 s of a 300 s
+        call, then a 200 answer that runs out the remaining 230.5 s (over
+        half the budget, so #1818's rule does not claim it). Recent answers
+        took up to 280 s: one would not fit 230.5 s but would with the 67 s
+        given back. The call is answered like a final 429 (the broker then
+        stops as model-provider-rate-limited), and its failed event keeps
+        the attempt's own reason and status beside every retry field."""
+        self.seed(280)
+        self.script_to_deadline(*[self.busy(1)] * 5)
+        status, header, event = self.post_with_headers("300")
+        self.assertEqual((status, header), (502, [model_gateway.RATE_LIMITED_FAILURE]))
+        self.assertEqual(self.waits(), [2, 5, 10, 20, 30])
+        self.assertEqual({key: event.get(key) for key in ("outcome", "reason", "upstreamStatus", "retried", "retriedReason",
+                                                          "retriedStatus", "retryWaitSeconds", "retryStop")},
+                         {"outcome": "failed", "reason": "deadline", "upstreamStatus": 200, "retried": 5,
+                          "retriedReason": "backend", "retriedStatus": 429, "retryWaitSeconds": 67,
+                          "retryStop": model_gateway.STOP_DEADLINE_PACED})
+        # At exactly the material threshold (30 s of 300 s) still named; one
+        # second under it, the model's own deadline: no header, yet the
+        # failed event still reports the retry fields.
+        self.attempts.clear()
+        self.sleep.reset_mock()
+        self.script_to_deadline(self.busy(30))
+        status, header, event = self.post_with_headers("300")
+        self.assertEqual((status, header, event["retryStop"]), (502, [model_gateway.RATE_LIMITED_FAILURE],
+                                                                 model_gateway.STOP_DEADLINE_PACED))
+        self.sleep.reset_mock()
+        self.script_to_deadline(self.busy(29))
+        status, header, event = self.post_with_headers("300")
+        self.assertEqual((status, header, event["reason"], event["upstreamStatus"]), (502, None, "deadline", 200))
+        self.assertEqual((event["retried"], event["retriedStatus"], event["retryWaitSeconds"]), (1, 429, 29))
+        self.assertNotIn("retryStop", event)
+
+    def test_a_hung_model_after_a_paced_storm_stays_model_provider(self):
+        """Audit P2 on #1851, the twin: the same 67 s storm, but recent
+        answers took at most 20 s, so an attempt on 230.5 s that times out
+        is the model's own (hung), answered without the rate-limit header
+        (model-provider / deadline). With no history at all, the same."""
+        for history in (20, None):
+            self.attempts.clear()
+            self.sleep.reset_mock()
+            self.server.answers = model_gateway.AnswerLatency()
+            if history is not None:
+                self.seed(history)
+            self.script_to_deadline(*[self.busy(1)] * 5)
+            status, header, event = self.post_with_headers("300")
+            self.assertEqual((status, header, event["reason"], event["retried"], event["retryWaitSeconds"]),
+                             (502, None, "deadline", 5, 67), history)
+            self.assertNotIn("retryStop", event)
+
+    def test_a_deadline_after_unpaced_or_connection_failures_is_not_named(self):
+        """#1495: the same waits after unpaced 502s, or a connection failure
+        right before the deadline, stay the model provider's deadline."""
+        self.seed(280)
+        for before in ((backend_failure(502),) * 4, (self.busy(30), backend_failure())):
+            self.attempts.clear()
+            self.sleep.reset_mock()
+            self.script_to_deadline(*before)
+            status, header, event = self.post_with_headers("300")
+            self.assertEqual((status, header, event["reason"]), (502, None, "deadline"), before)
+            self.assertGreaterEqual(event["retryWaitSeconds"], 30)
+            self.assertNotIn("retryStop", event)
+
+    def test_a_truncated_answer_after_material_paced_waits_stays_truncated(self):
+        self.seed(280)
+        self.advance_on_sleep()
+        self.script((0.5, self.busy(30)), (5, RuntimeError("truncated completion")))
+        status, header, event = self.post_with_headers("300")
+        self.assertEqual((status, header, event["reason"]), (502, [model_gateway.ANSWER_TRUNCATED_FAILURE], "truncated"))
+        self.assertEqual((event["retried"], event["retryWaitSeconds"]), (1, 30))
+        self.assertNotIn("retryStop", event)
+
+    def test_the_history_takes_answering_attempts_only_and_never_refuses_a_retry(self):
+        """Audit P1 on #1851: with a history of 100 s answers, a 429 at
+        150 s of a 250 s call is still retried, and the 5 s answer after it
+        succeeds. Failed calls never feed the history; the answering
+        attempt's 5 s does, not the 157 s of the whole call."""
+        self.advance_on_sleep()
+        for _ in range(5):
+            self.script((0.5, self.busy(1)), (150, RuntimeError("completion deadline exceeded")))
+            self.post_with_headers()
+        self.assertEqual(list(self.server.answers._samples), [])
+        self.seed(100, 4)
+        self.sleep.reset_mock()
+        self.attempts.clear()
+        self.script((150, self.busy(1)), (5, None))
+        status, header, event = self.post_with_headers()
+        self.assertEqual((status, header, self.waits(), len(self.attempts)), (200, None, [2], 2))
+        self.assertEqual((event["outcome"], event["retried"]), ("ok", 1))
+        self.assertEqual(list(self.server.answers._samples), [100.0] * 4 + [5.0])
+
+    def abandon_during_wait(self, *steps, advance=0):
+        """Posts a call scripted with ``steps`` whose caller leaves during
+        the first wait of at least 50 s; the clock moves ``advance`` seconds
+        into that wait before the caller leaves. The events."""
+        import contextlib, io
+
+        def sleeper(seconds):
+            if seconds < 50:
+                self.now[0] += seconds
+            else:
+                self.now[0] += advance
+                threading.Event().wait(1.5)  # the caller leaves meanwhile
+        self.server.retry_sleep = sleeper
+        self.script(*steps)
+        out = io.StringIO()
+        request = urllib.request.Request(self.base + "/v1/chat/completions", data=json.dumps(REQUEST).encode(),
+                                         headers={"Authorization": "Bearer " + TOKEN, model_gateway.CALL_SECONDS_HEADER: "250"})
+        with contextlib.redirect_stdout(out):
+            with self.assertRaises(OSError):
+                urllib.request.urlopen(request, timeout=0.5)
+            self.assertTrue(self.server.model_slot.acquire(timeout=10), "the wait was not cancelled")
+            self.server.model_slot.release()
+        return [json.loads(line) for line in out.getvalue().splitlines() if '"model-call"' in line]
+
+    def test_an_abandoned_call_reports_the_retries_it_spent(self):
+        """Issue #1849: a call the broker gives up on during a paced wait is
+        logged ``abandoned`` with its retries, counting the one it was
+        waiting for (audit LOW on #1851: also during the first wait), and
+        the waits so far including the one in progress (audit M26)."""
+        events = self.abandon_during_wait((0, self.busy(1)), (0, self.busy(100)), (0, None), advance=7)
+        self.assertEqual([(e["outcome"], e.get("retried"), e.get("retriedReason"), e.get("retriedStatus"),
+                           e.get("retryWaitSeconds")) for e in events],
+                         [("abandoned", 2, "backend", 429, 9)])
+        self.assertEqual(len(self.attempts), 2)
+        self.attempts.clear()
+        events = self.abandon_during_wait((0, self.busy(100)), (0, None))
+        self.assertEqual([(e["outcome"], e.get("retried"), e.get("retriedStatus")) for e in events],
+                         [("abandoned", 1, 429)])
+        self.assertEqual(len(self.attempts), 1)
+
+    def test_an_error_that_refuses_attributes_still_reports_its_retries(self):
+        """Audit M27 on #1851: the failed event reads the call's own
+        Attempts, not an attribute on the error."""
+        class Frozen(RuntimeError):
+            def __setattr__(self, name, value):
+                raise AttributeError(name)
+        self.advance_on_sleep()
+        self.script((0, self.busy(1)), (5, Frozen("invalid completion")))
+        status, header, event = self.post_with_headers()
+        self.assertEqual((status, event["outcome"], event["reason"], event["retried"], event["retriedStatus"],
+                          event["retryWaitSeconds"]), (502, "failed", "invalid", 1, 429, 2))
+
+    def test_a_call_abandoned_before_its_answer_never_feeds_the_history(self):
+        """CodeRabbit on #1851: the caller leaves, then the upstream answers.
+        The call's one event is ``abandoned`` and its duration is no answer
+        latency."""
+        import contextlib, io
+        real = self.real
+
+        def complete(request, budget=None, probe=False):
+            threading.Event().wait(1.5)  # the caller leaves meanwhile
+            self.now[0] += 100
+            return real(request, budget, probe)
+        self.adapter.complete = complete
+        out = io.StringIO()
+        request = urllib.request.Request(self.base + "/v1/chat/completions", data=json.dumps(REQUEST).encode(),
+                                         headers={"Authorization": "Bearer " + TOKEN, model_gateway.CALL_SECONDS_HEADER: "250"})
+        with contextlib.redirect_stdout(out):
+            with self.assertRaises(OSError):
+                urllib.request.urlopen(request, timeout=0.5)
+            self.assertTrue(self.server.model_slot.acquire(timeout=10))
+            self.server.model_slot.release()
+        events = [json.loads(line) for line in out.getvalue().splitlines() if '"model-call"' in line]
+        self.assertEqual([e["outcome"] for e in events], ["abandoned"])
+        self.assertEqual(list(self.server.answers._samples), [])
+
     def test_an_unpaced_502_keeps_the_retry_window(self):
         """A 502 with no 429 before it is not pacing: the 60 s window bounds
         it as before (#1634), with no rate-limit header."""
@@ -1751,7 +1952,9 @@ class TransientRetryTests(unittest.TestCase):
         events = [json.loads(line) for line in out.getvalue().splitlines()]
         self.assertEqual([e.get("retryStop") for e in events], [None, None, model_gateway.STOP_CANCELLED])
         self.assertEqual(set(model_gateway.RETRY_STOPS), {"budget-exhausted-while-paced", "budget-exhausted",
-                                                         "window-exhausted", "retry-cap", "cancelled"})
+                                                         "window-exhausted", "retry-cap", "cancelled",
+                                                         "deadline-after-pacing"})
+        self.assertEqual(set(model_gateway.PACED_STOPS), {"budget-exhausted-while-paced", "deadline-after-pacing"})
 
     def test_the_installation_retry_window_bounds_the_waits(self):
         self.advance_on_sleep()
@@ -1941,7 +2144,7 @@ class TransientRetryTests(unittest.TestCase):
 
     def test_policy_and_contract_failures_are_never_retried(self):
         for failure, status in ((ValueError("invalid completion"), 400), (ValueError("invalid proposed tool"), 400),
-                                (ValueError("truncated completion"), 400), (adapters.DegenerateCompletion(1), 400),
+                                (ValueError("truncated completion"), 502), (adapters.DegenerateCompletion(1), 400),
                                 (ValueError("completion response exceeded bound"), 400),
                                 (RuntimeError("completion deadline exceeded"), 502), (RuntimeError("upstream status"), 502),
                                 (RuntimeError("model upstream unavailable"), 502), (RuntimeError("anything else"), 502),
@@ -1954,6 +2157,25 @@ class TransientRetryTests(unittest.TestCase):
             got, _, event = self.post()
             self.assertEqual((got, event["outcome"], len(self.attempts)), (status, "failed", 1), failure)
             self.assertNotIn("retried", event)
+        self.sleep.assert_not_called()
+
+    def test_a_truncated_answer_is_named_for_the_broker_and_never_retried(self):
+        """Issue #1846: an answer cut at the token limit is not retried (the
+        same request would be cut again); it is answered 502 with the
+        answer-truncated failure header, never with upstream text, and its
+        one event stays failed/truncated. No other failure carries it."""
+        self.attempts.clear()
+        self.script((5, ValueError("truncated completion secret-fixture")), (5, None))
+        status, header, event = self.post_with_headers()
+        self.assertEqual((status, header), (502, [model_gateway.ANSWER_TRUNCATED_FAILURE]))
+        self.assertEqual((event["outcome"], event["reason"], len(self.attempts)), ("failed", "truncated", 1))
+        self.assertNotIn("retried", event)
+        for failure in (ValueError("invalid completion"), adapters.DegenerateCompletion(1),
+                        RuntimeError("completion deadline exceeded"), backend_failure(500)):
+            self.script((5, failure), (5, None))
+            status, header, event = self.post_with_headers()
+            self.assertNotEqual(header, [model_gateway.ANSWER_TRUNCATED_FAILURE], failure)
+            self.assertNotEqual(event["reason"], "truncated", failure)
         self.sleep.assert_not_called()
 
     def test_a_refused_request_is_not_retried(self):
@@ -2420,6 +2642,606 @@ class UnavailableUpstreamTests(UpstreamCase):
                 self.assertEqual(log.read(), "model-upstream-unavailable: x")
             # Outside Kubernetes the file may not be writable: never an error.
             model_gateway.write_termination("x", os.path.join(directory, "missing", "log"))
+
+class StallUpstream(BaseHTTPRequestHandler):
+    """An upstream scripted per request (issue #1857): ``("hang", seconds)``
+    sends nothing for that long and then answers 502, as the provider's own
+    gateway did in run 8 (``("hang", seconds, status)``: another status); ``("stream", delay, pieces, drip)`` answers 200
+    after ``delay`` and streams ``pieces`` ``drip`` seconds apart. The last
+    step repeats."""
+    protocol_version = "HTTP/1.0"
+    script = []
+    seen = []
+    cut = []
+
+    def log_message(self, *_):
+        pass
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        StallUpstream.seen.append(body)
+        step = StallUpstream.script[min(len(StallUpstream.seen), len(StallUpstream.script)) - 1]
+        try:
+            if step[0] == "slowbody":
+                self.send_response(step[1])
+                self.send_header("Content-Length", str(len(step[2])))
+                self.end_headers()
+                self.wfile.flush()
+                time.sleep(step[3])
+                self.wfile.write(step[2])
+                return
+            if step[0] == "hang":
+                time.sleep(step[1])
+                self.send_response(step[2] if len(step) > 2 else 502)
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"{}")
+                return
+            time.sleep(step[1])
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            for piece in step[2]:
+                self.wfile.write(piece)
+                self.wfile.flush()
+                time.sleep(step[3])
+        except OSError:
+            StallUpstream.cut.append(step[0])
+
+
+def answer_stream(text="Reviewed.", tokens=3):
+    return [stream(chunk(role="assistant", content=text), chunk(finish="stop"),
+                   chunk(usage={"prompt_tokens": 7, "completion_tokens": tokens}, choices=False))]
+
+
+class StallCase(unittest.TestCase):
+    def setUp(self):
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), StallUpstream)
+        self.server.daemon_threads = True
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.url = "http://127.0.0.1:%d/v1/chat/completions" % self.server.server_address[1]
+        StallUpstream.seen, StallUpstream.cut = [], []
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+class StallCapAdapterTests(StallCase):
+    """The adapter's header stall timer (issue #1857), against real sockets."""
+
+    def adapter(self, seconds=20):
+        return adapters.OpenAIAdapter(self.url, "hosted-model", seconds)
+
+    def test_an_upstream_that_hangs_before_its_headers_is_abandoned_at_the_cap(self):
+        StallUpstream.script = [("hang", 3)]
+        started = time.monotonic()
+        with self.assertRaises(RuntimeError) as failed:
+            self.adapter().complete(REQUEST, 20, stall=lambda now: 0.5)
+        elapsed = time.monotonic() - started
+        self.assertEqual(model_gateway.failure_class(failed.exception), "stall")
+        self.assertEqual(failed.exception.stall_seconds, 0.5)
+        self.assertIsNone(getattr(failed.exception, "upstream_status", None))
+        self.assertGreaterEqual(elapsed, 0.5)
+        self.assertLess(elapsed, 2.0)
+
+    def test_without_a_cap_the_same_upstream_is_waited_for_until_its_502(self):
+        StallUpstream.script = [("hang", 1)]
+        for stall in (None, lambda now: None):
+            started = time.monotonic()
+            with self.assertRaises(RuntimeError) as failed:
+                self.adapter().complete(REQUEST, 20, stall=stall)
+            self.assertGreaterEqual(time.monotonic() - started, 1.0)
+            self.assertEqual((model_gateway.failure_class(failed.exception), failed.exception.upstream_status), ("backend", 502))
+
+    def test_a_slow_streaming_answer_is_never_cut_once_its_headers_arrived(self):
+        """Headers at once, then a long answer dripped over about 1.6 s with
+        a 0.5 s cap: the cap only covers the time to the headers."""
+        pieces = [sse_event(chunk(role="assistant", content=""))] + [sse_event(chunk(content="word ")) for _ in range(8)]
+        pieces += [sse_event(chunk(finish="stop")), sse_event(chunk(usage={"prompt_tokens": 7, "completion_tokens": 1872},
+                                                                       choices=False)), sse_event(b"[DONE]")]
+        StallUpstream.script = [("stream", 0, pieces, 0.15)]
+        started = time.monotonic()
+        try:
+            result = self.adapter().complete(REQUEST, 20, stall=lambda now: 0.5)
+        except RuntimeError as error:
+            self.fail("a streaming answer was cut as %s" % model_gateway.failure_class(error))
+        self.assertGreater(time.monotonic() - started, 1.0)
+        self.assertEqual((result.message["content"].strip(), result.completion_tokens), (" ".join(["word"] * 8), 1872))
+        self.assertEqual(StallUpstream.cut, [])
+
+    def test_headers_just_inside_the_cap_pass_and_just_outside_stall(self):
+        StallUpstream.script = [("stream", 0.2, answer_stream(), 0)]
+        self.assertEqual(self.adapter().complete(REQUEST, 20, stall=lambda now: 1.0).message["content"], "Reviewed.")
+        StallUpstream.script = [("stream", 1.0, answer_stream(), 0)]
+        with self.assertRaises(RuntimeError) as failed:
+            self.adapter().complete(REQUEST, 20, stall=lambda now: 0.3)
+        self.assertEqual(model_gateway.failure_class(failed.exception), "stall")
+
+    def test_the_total_deadline_keeps_precedence_over_a_longer_cap(self):
+        StallUpstream.script = [("hang", 3)]
+        with self.assertRaises(RuntimeError) as failed:
+            self.adapter(1).complete(REQUEST, 1, stall=lambda now: 2)
+        self.assertEqual(model_gateway.failure_class(failed.exception), "deadline")
+
+    def test_the_admission_is_asked_once_per_post_with_the_post_start(self):
+        StallUpstream.script = [("stream", 0, answer_stream(), 0)]
+        asked = []
+        before = time.monotonic()
+        self.adapter().complete(REQUEST, 20, stall=lambda now: asked.append(now))
+        self.assertEqual(len(asked), 1)
+        self.assertTrue(before <= asked[0] <= time.monotonic())
+
+    def test_a_buffered_anthropic_answer_is_never_capped(self):
+        """Its headers come with the whole answer: the stall never applies."""
+        StallUpstream.script = [("hang", 1)]
+        adapter = adapters.AnthropicAdapter(self.url.replace("/chat/completions", "/messages"), "claude-test", 20, "k" * 40)
+        with self.assertRaises(RuntimeError) as failed:
+            adapter.complete(REQUEST, 20, stall=lambda now: 0.3)
+        self.assertEqual((model_gateway.failure_class(failed.exception), failed.exception.upstream_status), ("backend", 502))
+
+    def test_the_stream_evidence_needs_three_streams_and_no_buffered_answer(self):
+        adapter = self.adapter()
+        StallUpstream.script = [("stream", 0, answer_stream(), 0)]
+        for expected in (False, False, True, True):
+            adapter.complete(REQUEST, 20)
+            self.assertIs(adapter.streams_reliably, expected)
+        # One buffered answer turns it off for good.
+        upstream = HTTPServer(("127.0.0.1", 0), FakeUpstream)
+        threading.Thread(target=upstream.serve_forever, daemon=True).start()
+        self.addCleanup(upstream.server_close)
+        self.addCleanup(upstream.shutdown)
+        FakeUpstream.seen, FakeUpstream.reply = [], (200, openai_reply("done"), {})
+        adapter.url = "http://127.0.0.1:%d/v1/chat/completions" % upstream.server_address[1]
+        adapter.complete(REQUEST, 20)
+        adapter.url = self.url
+        for _ in range(4):
+            adapter.complete(REQUEST, 20)
+        self.assertFalse(adapter.streams_reliably)
+
+    def fire_stall_as_headers_arrive(self):
+        """A deterministic race (audit N18, LOW-1): the stall cap fires right
+        after the response headers were parsed and before the adapter
+        disarms it. The patches are undone at cleanup."""
+        made = []
+
+        class Recorded(adapters._Deadline):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                made.append(self)
+        begin = http.client.HTTPResponse.begin
+
+        def racing(response):
+            begin(response)
+            made[-1].fire_stall()
+        for patcher in (unittest.mock.patch.object(adapters, "_Deadline", Recorded),
+                        unittest.mock.patch.object(http.client.HTTPResponse, "begin", racing)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        return made
+
+    def test_an_http_status_that_arrives_as_the_cap_fires_is_reported_as_that_status(self):
+        made = self.fire_stall_as_headers_arrive()
+        StallUpstream.script = [("hang", 0, 502)]
+        with self.assertRaises(RuntimeError) as failed:
+            self.adapter().complete(REQUEST, 20, stall=lambda now: 5)
+        self.assertTrue(made[-1].stalled.is_set())  # the race really happened
+        self.assertEqual((model_gateway.failure_class(failed.exception), getattr(failed.exception, "upstream_status", None)),
+                         ("backend", 502))
+
+    def test_a_202_that_arrives_as_the_cap_fires_is_never_retried_as_a_stall(self):
+        """LOW-1: a 202 may be an asynchronous job (#1830): refused as an
+        incomplete 202, not transient; a 200 in the same race is a stall."""
+        made = self.fire_stall_as_headers_arrive()
+
+        class Accepted(StallUpstream):
+            def send_response(self, code, message=None):
+                super().send_response(202, message)
+        self.server.RequestHandlerClass = Accepted
+        StallUpstream.script = [("stream", 0, answer_stream(), 0)]
+        with self.assertRaises(RuntimeError) as failed:
+            self.adapter().complete(REQUEST, 20, stall=lambda now: 5)
+        self.assertTrue(made[-1].stalled.is_set())
+        self.assertEqual((model_gateway.failure_class(failed.exception), getattr(failed.exception, "answered_status", None)),
+                         ("upstream-status", 202))
+        self.assertFalse(upstream_policy.transient(failed.exception))
+        self.server.RequestHandlerClass = StallUpstream
+        with self.assertRaises(RuntimeError) as failed:
+            self.adapter().complete(REQUEST, 20, stall=lambda now: 5)
+        self.assertEqual(model_gateway.failure_class(failed.exception), "stall")
+
+    def test_an_unadmitted_2xx_that_arrives_as_the_cap_fires_is_refused_as_itself(self):
+        """CodeRabbit on #1859: a 204 (or 201, 206) is refused as an upstream
+        status and never retried, also when the cap fires as it arrives."""
+        made = self.fire_stall_as_headers_arrive()
+
+        class NoContent(StallUpstream):
+            def send_response(self, code, message=None):
+                super().send_response(204, message)
+        self.server.RequestHandlerClass = NoContent
+        self.addCleanup(setattr, self.server, "RequestHandlerClass", StallUpstream)
+        StallUpstream.script = [("stream", 0, [], 0)]
+        with self.assertRaises(RuntimeError) as failed:
+            self.adapter().complete(REQUEST, 20, stall=lambda now: 5)
+        self.assertTrue(made[-1].stalled.is_set())
+        self.assertEqual((model_gateway.failure_class(failed.exception), getattr(failed.exception, "upstream_status", None)),
+                         ("upstream-status", 204))
+        self.assertFalse(upstream_policy.transient(failed.exception))
+
+    def test_an_error_status_body_read_is_never_cut_by_the_cap(self):
+        """CodeRabbit on #1859: a 400 whose size-refusal body comes after the
+        cap still reads as a size refusal (the cap is disarmed at its
+        headers); only the deadline bounds the body."""
+        StallUpstream.script = [("slowbody", 400, b'{"error": {"message": "request too large"}}', 0.6)]
+        call = adapters._Call(time.monotonic() + 20)
+        call.stall = lambda now: 0.3
+        try:
+            adapters.post_completion(self.url, {"model": "m", "messages": []}, {}, 20, seen=call)
+        except adapters.UpstreamRequestTooLarge:
+            pass
+        except RuntimeError as error:
+            self.fail("the size refusal's body was cut: %s" % model_gateway.failure_class(error))
+        else:
+            self.fail("a 400 size refusal was accepted")
+
+    def test_a_tls_handshake_that_hangs_is_abandoned_at_the_cap(self):
+        """CodeRabbit on #1859: the cap also bounds connecting and the TLS
+        handshake, before any socket is tracked. A listener that accepts and
+        never answers the ClientHello."""
+        listener = socket.socket()
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(4)
+        self.addCleanup(listener.close)
+        adapter = adapters.OpenAIAdapter("https://127.0.0.1:%d/v1/chat/completions" % listener.getsockname()[1],
+                                         "hosted-model", 20)
+        started = time.monotonic()
+        with self.assertRaises(RuntimeError) as failed:
+            adapter.complete(REQUEST, 20, stall=lambda now: 0.5)
+        self.assertEqual(model_gateway.failure_class(failed.exception), "stall")
+        self.assertLess(time.monotonic() - started, 3)
+        # The connect timeout alone names it, also when the timer thread has
+        # not fired yet (here it never does).
+        class SilentTimer(adapters._Deadline):
+            def fire_stall(self):
+                pass
+        with unittest.mock.patch.object(adapters, "_Deadline", SilentTimer):
+            with self.assertRaises(RuntimeError) as failed:
+                adapter.complete(REQUEST, 20, stall=lambda now: 0.5)
+        self.assertEqual(model_gateway.failure_class(failed.exception), "stall")
+        # Without a cap the handshake keeps the call's own timeout.
+        started = time.monotonic()
+        with self.assertRaises(RuntimeError) as failed:
+            adapter.complete(REQUEST, 1.5, stall=None)
+        self.assertEqual(model_gateway.failure_class(failed.exception), "deadline")
+        self.assertGreaterEqual(time.monotonic() - started, 1.4)
+
+    def test_a_connect_timeout_under_the_cap_is_a_stall_only_before_headers_and_deadline(self):
+        """The connect and handshake timeout is the cap's rest; when it runs
+        out before the stall timer thread fires, the attempt is still a
+        stall, never after the headers or the deadline."""
+        now = [50.0]
+        with unittest.mock.patch.object(adapters.time, "monotonic", lambda: now[0]):
+            deadline = adapters._Deadline(10, 5)
+            self.addCleanup(deadline.cancel)
+            deadline.start()
+            now[0] += 2
+            self.assertEqual(deadline.connect_seconds(20), 3)
+            self.assertEqual(deadline.connect_seconds(1.5), 1.5)
+            now[0] += 10
+            self.assertEqual(deadline.connect_seconds(20), 0.001)
+        deadline.connect_timed_out()
+        self.assertTrue(deadline.stalled.is_set())
+        for spoil in ("headers", "fire"):
+            deadline = adapters._Deadline(10, 5)
+            self.addCleanup(deadline.cancel)
+            getattr(deadline, spoil)()
+            deadline.connect_timed_out()
+            self.assertFalse(deadline.stalled.is_set(), spoil)
+        uncapped = adapters._Deadline(10)
+        self.assertEqual(uncapped.connect_seconds(20), 20)
+        uncapped.connect_timed_out()
+        self.assertFalse(uncapped.stalled.is_set())
+
+    def test_a_socket_connected_after_the_cap_fired_is_closed(self):
+        """Audit N3: a connection that completes after the cap fired is shut
+        down as soon as it is tracked."""
+        deadline = adapters._Deadline(10, 5)
+        self.addCleanup(deadline.cancel)
+        deadline.fire_stall()
+        ours, peer = socket.socketpair()
+        self.addCleanup(ours.close)
+        self.addCleanup(peer.close)
+        peer.settimeout(1)
+        deadline.track(ours)
+        try:
+            data = peer.recv(1)
+        except TimeoutError:
+            self.fail("the socket tracked after the stall stayed open")
+        self.assertEqual(data, b"")
+
+    def test_a_buffered_answer_with_a_broken_body_still_turns_the_evidence_off(self):
+        """CodeRabbit on #1859: the shape is known from the headers, so a
+        malformed buffered body counts as a buffered answer."""
+        adapter = self.adapter()
+        StallUpstream.script = [("stream", 0, answer_stream(), 0)]
+        for _ in range(3):
+            adapter.complete(REQUEST, 20)
+        self.assertTrue(adapter.streams_reliably)
+        upstream = HTTPServer(("127.0.0.1", 0), FakeUpstream)
+        threading.Thread(target=upstream.serve_forever, daemon=True).start()
+        self.addCleanup(upstream.server_close)
+        self.addCleanup(upstream.shutdown)
+        FakeUpstream.seen, FakeUpstream.reply = [], (200, b"{broken", {})
+        adapter.url = "http://127.0.0.1:%d/v1/chat/completions" % upstream.server_address[1]
+        with self.assertRaises(ValueError):
+            adapter.complete(REQUEST, 20)
+        self.assertFalse(adapter.streams_reliably)
+
+    def test_the_deadline_beats_a_stall_when_both_fired_before_the_headers_were_read(self):
+        """CodeRabbit on #1859: both timers fired before the adapter read
+        the headers of a 200; the failure is the deadline."""
+        made = []
+
+        class Recorded(adapters._Deadline):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                made.append(self)
+        begin = http.client.HTTPResponse.begin
+
+        def racing(response):
+            begin(response)
+            made[-1].fire_stall()
+            made[-1].fire()
+        for patcher in (unittest.mock.patch.object(adapters, "_Deadline", Recorded),
+                        unittest.mock.patch.object(http.client.HTTPResponse, "begin", racing)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        StallUpstream.script = [("stream", 0, answer_stream(), 0)]
+        with self.assertRaises(RuntimeError) as failed:
+            self.adapter().complete(REQUEST, 20, stall=lambda now: 5)
+        self.assertTrue(made[-1].stalled.is_set() and made[-1].expired.is_set())
+        self.assertEqual(model_gateway.failure_class(failed.exception), "deadline")
+
+    def test_the_headers_and_the_stall_timer_decide_once(self):
+        deadline = adapters._Deadline(10, 5)
+        self.assertTrue(deadline.headers())
+        deadline.fire_stall()
+        self.assertFalse(deadline.stalled.is_set())
+        deadline.cancel()
+        deadline = adapters._Deadline(10, 5)
+        deadline.fire_stall()
+        self.assertTrue(deadline.stalled.is_set())
+        self.assertFalse(deadline.headers())
+        deadline.cancel()
+        # An expired deadline is never renamed a stall.
+        deadline = adapters._Deadline(10, 5)
+        deadline.fire()
+        deadline.fire_stall()
+        self.assertFalse(deadline.stalled.is_set())
+        deadline.cancel()
+
+
+class StallCapGatewayTests(StallCase):
+    """The review gateway against an upstream that hangs and then answers 502
+    (issue #1857): one call, one answer, one event that names the stall."""
+    PROFILE = {"timeoutSeconds": 120, "basis": "throughput", "latencySeconds": 0.001, "promptTokensPerSecond": 1e9,
+               "planning": {"promptTokens": 1, "completionTokens": 1024}}
+
+    def gateway(self, stall_cap=True, streams=3, seconds=120):
+        os.environ["CODEX_WRAPPER_TOKEN"] = TOKEN
+        self.addCleanup(os.environ.pop, "CODEX_WRAPPER_TOKEN", None)
+        adapter = adapters.OpenAIAdapter(self.url, "hosted-model", seconds)
+        adapter.streamed_answers = streams
+        server = model_gateway.GatewayServer(("127.0.0.1", 0), model_gateway.GatewayHandler, adapter, stall_cap=stall_cap)
+        server.profile = dict(self.PROFILE)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        server.retry_sleep = unittest.mock.Mock()
+        # A 1 s cap (the formula's smallest whole second) keeps the test short.
+        floor = unittest.mock.patch.object(upstream_policy, "STALL_FLOOR_SECONDS", 1)
+        floor.start()
+        self.addCleanup(floor.stop)
+        self.server_under_test = server
+        return "http://127.0.0.1:%d/v1/chat/completions" % server.server_address[1]
+
+    def post(self, url, seconds=None):
+        out = io.StringIO()
+        headers = {"Authorization": "Bearer " + TOKEN}
+        if seconds is not None:
+            headers[model_gateway.CALL_SECONDS_HEADER] = seconds
+        request = urllib.request.Request(url, data=json.dumps(REQUEST).encode(), headers=headers)
+        with contextlib.redirect_stdout(out):
+            try:
+                with urllib.request.urlopen(request, timeout=15) as response:
+                    status, answer = response.status, json.loads(response.read())
+            except urllib.error.HTTPError as error:
+                status, answer = error.code, json.loads(error.read())
+            # The handler releases the model slot only after its response;
+            # wait for it so a following post is never refused as busy.
+            self.assertTrue(self.server_under_test.model_slot.acquire(timeout=10), "model slot never released")
+            self.server_under_test.model_slot.release()
+        events = [json.loads(line) for line in out.getvalue().splitlines() if '"model-call"' in line]
+        return status, answer, events
+
+    def test_a_hang_then_502_is_abandoned_at_the_cap_and_retried_as_a_stall(self):
+        url = self.gateway()
+        StallUpstream.script = [("hang", 4), ("stream", 0, answer_stream(), 0)]
+        started = time.monotonic()
+        status, answer, events = self.post(url)
+        self.assertLess(time.monotonic() - started, 3.5)
+        self.assertEqual((status, answer["choices"][0]["message"]["content"]), (200, "Reviewed."))
+        self.assertEqual(len(StallUpstream.seen), 2)
+        self.assertEqual(StallUpstream.seen[0], StallUpstream.seen[1])  # the same request, unchanged
+        self.assertEqual(len(events), 1)
+        self.assertEqual({key: events[0].get(key) for key in ("outcome", "retried", "retriedReason", "retriedStatus",
+                                                               "stalled", "stallCapSeconds", "retryStop")},
+                         {"outcome": "ok", "retried": 1, "retriedReason": "stall", "retriedStatus": None,
+                          "stalled": 1, "stallCapSeconds": 1, "retryStop": None})
+
+    def test_without_the_review_setting_the_gateway_waits_for_the_502_as_before(self):
+        url = self.gateway(stall_cap=False)
+        StallUpstream.script = [("hang", 2), ("stream", 0, answer_stream(), 0)]
+        started = time.monotonic()
+        status, _, events = self.post(url)
+        self.assertGreaterEqual(time.monotonic() - started, 2.0)
+        self.assertEqual(status, 200)
+        self.assertEqual([(e["retried"], e["retriedReason"], e["retriedStatus"], "stalled" in e) for e in events],
+                         [(1, "backend", 502, False)])
+
+    def test_no_cap_until_the_upstream_has_streamed_reliably(self):
+        url = self.gateway(streams=2)
+        StallUpstream.script = [("hang", 2), ("stream", 0, answer_stream(), 0)]
+        status, _, events = self.post(url)
+        self.assertEqual((status, events[0].get("retriedReason"), events[0].get("retriedStatus")), (200, "backend", 502))
+
+    def test_no_cap_when_the_budget_cannot_hold_a_full_retry_after_it(self):
+        """1 s cap + 2.5 s longest wait + 30 s + 1 s = 34.5 s: a 35 s call is
+        capped, a 33 s one is not (it waits for the 502, then retries)."""
+        url = self.gateway()
+        StallUpstream.script = [("hang", 2), ("stream", 0, answer_stream(), 0)]
+        status, _, events = self.post(url, "33")
+        self.assertEqual((status, events[0].get("retriedReason"), events[0].get("retriedStatus")), (200, "backend", 502))
+        StallUpstream.seen = []
+        status, _, events = self.post(url, "35")
+        self.assertEqual((status, events[0]["retriedReason"], events[0].get("stalled")), (200, "stall", 1))
+
+    def test_a_second_stall_in_the_same_call_is_waited_for(self):
+        url = self.gateway()
+        StallUpstream.script = [("hang", 4), ("hang", 2), ("stream", 0, answer_stream(), 0)]
+        status, _, events = self.post(url)
+        self.assertEqual(status, 200)
+        self.assertEqual(len(StallUpstream.seen), 3)
+        self.assertEqual((events[0]["retried"], events[0]["retriedReason"], events[0]["stalled"]), (2, "stall", 1))
+
+    def test_a_caller_that_leaves_during_the_wait_after_a_stall_is_logged_with_it(self):
+        """The abandoned event counts the stalled attempt the call was about
+        to retry (``Attempts.snapshot``) and names the stall."""
+        url = self.gateway()
+        StallUpstream.script = [("hang", 4), ("stream", 0, answer_stream(), 0)]
+        self.server_under_test.retry_sleep = lambda seconds: threading.Event().wait(2.0)
+        out = io.StringIO()
+        request = urllib.request.Request(url, data=json.dumps(REQUEST).encode(), headers={"Authorization": "Bearer " + TOKEN})
+        with contextlib.redirect_stdout(out):
+            with self.assertRaises(OSError):
+                urllib.request.urlopen(request, timeout=1.6)
+            self.assertTrue(self.server_under_test.model_slot.acquire(timeout=10))
+            self.server_under_test.model_slot.release()
+        events = [json.loads(line) for line in out.getvalue().splitlines() if '"model-call"' in line]
+        self.assertEqual([(e["outcome"], e.get("retried"), e.get("retriedReason"), e.get("stalled"), e.get("stallCapSeconds"))
+                          for e in events], [("abandoned", 1, "stall", 1, 1)])
+        self.assertEqual(len(StallUpstream.seen), 1)
+
+    def test_a_stall_after_another_failure_is_still_named_on_the_event(self):
+        """Audit N14: the stall is not the first failure (a fast 502 came
+        first), and the event still names it with its cap."""
+        url = self.gateway()
+        StallUpstream.script = [("hang", 0, 502), ("hang", 4), ("stream", 0, answer_stream(), 0)]
+        status, _, events = self.post(url)
+        self.assertEqual(status, 200)
+        self.assertEqual({key: events[0].get(key) for key in ("retried", "retriedReason", "retriedStatus", "stalled",
+                                                               "stallCapSeconds")},
+                         {"retried": 2, "retriedReason": "backend", "retriedStatus": 502, "stalled": 1,
+                          "stallCapSeconds": 1})
+
+    def test_a_stall_whose_retry_is_refused_is_named_on_the_failed_event(self):
+        """LOW-2: the stall is the call's last error (its retry window is
+        spent before the wait), and the failed event still names it."""
+        url = self.gateway()
+        self.server_under_test.retry_window = 0.5
+        StallUpstream.script = [("hang", 4)]
+        with unittest.mock.patch.object(upstream_policy, "stall_admitted",
+                                        lambda cap, *args, **kwargs: cap):
+            status, _, events = self.post(url)
+        self.assertEqual(status, 502)
+        self.assertEqual({key: events[0].get(key) for key in ("outcome", "reason", "retried", "retryStop", "stalled",
+                                                               "stallCapSeconds")},
+                         {"outcome": "failed", "reason": "stall", "retried": None, "retryStop": "window-exhausted",
+                          "stalled": 1, "stallCapSeconds": 1})
+
+    def test_a_failed_call_after_a_stall_still_names_it(self):
+        url = self.gateway()
+        # The retry is refused by the upstream (400: never retried).
+        StallUpstream.script = [("hang", 4), ("hang", 0, 400)]
+        status, _, events = self.post(url)
+        self.assertEqual(status, 502)
+        self.assertEqual({key: events[0].get(key) for key in ("outcome", "reason", "upstreamStatus", "retried",
+                                                               "retriedReason", "stalled", "stallCapSeconds")},
+                         {"outcome": "failed", "reason": "backend", "upstreamStatus": 400, "retried": 1,
+                          "retriedReason": "stall", "stalled": 1, "stallCapSeconds": 1})
+
+
+class StallCapConfigurationTests(unittest.TestCase):
+    def test_only_derived_turns_the_cap_on_and_anything_else_is_refused(self):
+        self.assertFalse(model_gateway.stall_cap_enabled({}))
+        self.assertFalse(model_gateway.stall_cap_enabled({model_gateway.STALL_CAP_ENV: ""}))
+        self.assertTrue(model_gateway.stall_cap_enabled({model_gateway.STALL_CAP_ENV: "derived"}))
+        # Whitespace is no value: refused like any other text, never "off".
+        for bad in ("45", "true", "Derived", "derived ", "0", " ", "\t", "\n"):
+            with self.subTest(bad=bad), self.assertRaises(RuntimeError) as refused:
+                model_gateway.stall_cap_enabled({model_gateway.STALL_CAP_ENV: bad})
+            self.assertEqual(str(refused.exception), "model stall cap invalid")
+
+    def test_a_stall_raised_again_by_the_last_chance_rule_is_counted_once(self):
+        """Delta re-audit P2: a stall's retry becomes the #1650 last-chance
+        retry (the wake slipped 2 s) and runs into its deadline, so
+        ``call_with_retries`` raises the stall itself, which is also in the
+        failures. The event names it once, with its cap."""
+        now = [100.0]
+        for patcher in (unittest.mock.patch.object(upstream_policy.time, "monotonic", lambda: now[0]),
+                        unittest.mock.patch.object(upstream_policy.random, "uniform", return_value=1.0)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        stall = RuntimeError(upstream_policy.STALL_FAILURE)
+
+        def call(budget, admitted):
+            cap = admitted(now[0])
+            if cap is not None:
+                stall.stall_seconds = cap
+                now[0] += cap
+                raise stall
+            now[0] += budget
+            raise RuntimeError("completion deadline exceeded")
+
+        def sleep(seconds):
+            now[0] += seconds + 2.0
+        with self.assertRaises(RuntimeError) as failed:
+            upstream_policy.call_with_retries(call, 78.5, paced=True, window=60, sleep=sleep, stall_cap=45,
+                                              last_chance=upstream_policy.TRANSIENT_RETRY_LAST_CHANCE_SECONDS)
+        error = failed.exception
+        self.assertIs(error, stall)
+        self.assertTrue(error.attempts.last_chance)
+        fields = model_gateway.GatewayHandler._retried(error.attempts.failures, error.attempts.waited, error)
+        self.assertEqual((fields["retries"], fields["stalled"], fields["stall_cap_seconds"]), (1, 1, 45))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            model_gateway.log_call("failed", now[0], 78, reason="stall", **fields)
+        event = json.loads(out.getvalue())
+        self.assertEqual((event.get("stalled"), event.get("stallCapSeconds")), (1, 45))
+
+    def test_the_event_names_a_stall_only_with_its_bounded_cap(self):
+        stall = RuntimeError(upstream_policy.STALL_FAILURE)
+        stall.stall_seconds = 45
+        fields = model_gateway.GatewayHandler._retried([stall], 2.0)
+        self.assertEqual((fields["retried_reason"], fields["stalled"], fields["stall_cap_seconds"]), ("stall", 1, 45))
+        self.assertNotIn("stalled", model_gateway.GatewayHandler._retried([backend_failure(502)], 2.0))
+        # Not the first failure (audit N14), or the call's last error (LOW-2).
+        fields = model_gateway.GatewayHandler._retried([backend_failure(429), stall], 2.0)
+        self.assertEqual((fields["retried_reason"], fields["stalled"], fields["stall_cap_seconds"]), ("backend", 1, 45))
+        # The last error that is one of the failures (the #1650 rule) is
+        # counted once (delta re-audit P2).
+        fields = model_gateway.GatewayHandler._retried([stall], 2.0, stall)
+        self.assertEqual((fields["retries"], fields["stalled"], fields["stall_cap_seconds"]), (1, 1, 45))
+        fields = model_gateway.GatewayHandler._retried([], 0.0, stall)
+        self.assertEqual((fields.get("retries"), fields["stalled"], fields["stall_cap_seconds"]), (None, 1, 45))
+        for stalled, cap, shown in ((1, 45, True), (1, 1, True), (1, 3600, True), (0, 45, False), (2, 45, False), (1, None, False), (1, 0, False),
+                                    (1, 3601, False), (1, 45.5, False), (True, 45, False)):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                model_gateway.log_call("ok", time.monotonic(), 160, stalled=stalled, stall_cap_seconds=cap)
+            event = json.loads(out.getvalue())
+            self.assertEqual("stalled" in event and "stallCapSeconds" in event, shown, (stalled, cap))
+
 
 if __name__ == "__main__":
     unittest.main()

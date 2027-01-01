@@ -47,8 +47,17 @@ func BuildTreesWith(source workspacebundle.Bundle, d delta.Delta, v project.Veri
 	}
 	changes := make([]Change, 0, len(d.Changes))
 	// keyFiles counts, per class key, the candidate files that have it; it
-	// is built once, and only when a modified test file needs it.
+	// is built once, and only when a modified or added test file needs it.
 	var keyFiles map[string]int
+	var dirKeys map[string]bool
+	shared := func(path string) []string {
+		if keyFiles == nil {
+			// The base tree too: a conftest.py the candidate deleted is
+			// still in the cross run's tree.
+			keyFiles, dirKeys = classKeyFiles(result), directoryKeys(source, result)
+		}
+		return withPackageKeys(path, sharedClassKeys(path, keyFiles), dirKeys)
+	}
 	for _, c := range d.Changes {
 		change := Change{Path: c.Path, Deleted: c.After == nil, Added: c.Before == nil}
 		if base, ok := files[c.Path]; ok && c.Before != nil && c.After != nil && v.VersionUpdatable(c.Path) {
@@ -70,11 +79,14 @@ func BuildTreesWith(source workspacebundle.Bundle, d delta.Delta, v project.Veri
 			if base, ok := files[c.Path]; ok {
 				change.RemovesLines = removesLines(base.Data, c.After.Data)
 				change.AddsLines = removesLines(c.After.Data, base.Data)
-				if keyFiles == nil {
-					keyFiles = classKeyFiles(result)
-				}
-				change.SharedClassKeys = sharedClassKeys(c.Path, keyFiles)
+				change.SharedClassKeys = shared(c.Path)
 			}
+		}
+		// An added test file gets its shared keys too, for the
+		// collection-failure rule (issue #1870): a module key another file
+		// of the candidate tree also has cannot be attributed to it.
+		if c.Before == nil && c.After != nil && v.MatchesTest(c.Path) {
+			change.SharedClassKeys = shared(c.Path)
 		}
 		changes = append(changes, change)
 		// A version update is not a test file (Decide), so the cross tree
@@ -108,6 +120,59 @@ func classKeyFiles(tree workspacebundle.Bundle) map[string]int {
 		}
 	}
 	return counts
+}
+
+// directoryKeys returns the class keys of every directory of the trees
+// that directly holds a conftest.py: the key of every trailing part of the
+// directory path, so "svc/tests/sub/conftest.py" adds the keys of "sub",
+// "tests/sub" and "svc/tests/sub" (pytest names paths from its rootdir,
+// which may be below the repository root). pytest 9 names an import error
+// in a conftest.py after its directory's dotted path, "tests.sub", whose
+// key a module file "tests/sub.py" also has (issue #1870 audit). Any other
+// directory is no package name: an __init__.py that raises is reported
+// under each module it holds, and a data directory next to its module
+// (pytest-datadir's tests/test_foo/ beside tests/test_foo.py) is never
+// collected.
+func directoryKeys(trees ...workspacebundle.Bundle) map[string]bool {
+	out := map[string]bool{}
+	for _, tree := range trees {
+		for _, f := range tree.Files {
+			parts := strings.Split(f.Path, "/")
+			if len(parts) < 2 || parts[len(parts)-1] != "conftest.py" {
+				continue
+			}
+			dirs := parts[:len(parts)-1]
+			for start := range dirs {
+				out[classKey(strings.Join(dirs[start:], "/"))] = true
+			}
+		}
+	}
+	return out
+}
+
+// withPackageKeys adds to the shared keys of a Python source file (".py")
+// those of its keys that a conftest.py directory of the trees also has
+// (directoryKeys): a collection error named after that directory cannot be
+// told apart from one named after the module, so neither is attributed to
+// the file. Any other
+// file's shared keys are returned unchanged.
+func withPackageKeys(file string, shared []string, dirKeys map[string]bool) []string {
+	if !strings.HasSuffix(file, ".py") {
+		return shared
+	}
+	keys := map[string]bool{}
+	changedTestClassKeys(file, keys)
+	seen := map[string]bool{}
+	for _, key := range shared {
+		seen[key] = true
+	}
+	for key := range keys {
+		if dirKeys[key] && !seen[key] {
+			shared = append(shared, key)
+		}
+	}
+	sort.Strings(shared)
+	return shared
 }
 
 // sharedClassKeys returns, sorted, the class keys of file

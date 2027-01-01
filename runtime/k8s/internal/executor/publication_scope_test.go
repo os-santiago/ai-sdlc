@@ -136,7 +136,7 @@ func TestRepairAllowedGuardsPublicationScopeRepairs(t *testing.T) {
 	p.MaxRepairs = 1
 	p.VerificationRepair = true
 	for _, reason := range repair.PublicationScopeRefusals {
-		a := Assignment{Repair: missingTestsRepairAssignment(reason)}
+		a := Assignment{Attempt: 2, Repair: missingTestsRepairAssignment(reason)}
 		if RepairAllowed(a, p) {
 			t.Fatal("allowed without the scope", reason)
 		}

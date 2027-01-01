@@ -80,8 +80,10 @@ func (db *DB) RecordExecutionFailureDiagnosed(ctx context.Context, l Lifecycle, 
 // "deadline" a call whose deadline left no time to dispatch it; "gateway"
 // (migration 0096, issue #1747) a call the worker's model gateway refused
 // before forwarding it, or whose request never reached the gateway, which
-// the model provider never saw.
-var ModelStops = []string{"provider", "provider-request-too-large", "provider-rate-limited", "deadline", "gateway"}
+// the model provider never saw; "answer-truncated" (migration 0107, issue
+// #1846) a model answer cut at its token limit once the generation had
+// spent its truncated turns (modelbroker.MaxTruncatedTurns).
+var ModelStops = []string{"provider", "provider-request-too-large", "provider-rate-limited", "deadline", "gateway", "answer-truncated"}
 
 // RecordExecutionFailureModelStop is RecordExecutionFailure that also names
 // the model call stop (ModelStops) after which the controller stopped the
@@ -95,6 +97,43 @@ func (db *DB) RecordExecutionFailureModelStop(ctx context.Context, l Lifecycle, 
 		return ErrExecution
 	}
 	return db.recordExecutionFailure(ctx, l, podUID, containerID, code, `INSERT INTO execution_failures(request_id,pod_uid,container_id,exit_code,model_stop) VALUES($1,$2,$3,$4,$5) ON CONFLICT(request_id) DO NOTHING`, stop)
+}
+
+// SyntaxLocation is the operator-only diagnostic of a syntax-refused exit
+// (candidate.SyntaxRefusedExitCode: 29, issue #1831, or a launcher budget's
+// 30 or 31, issue #1865): the first unparseable
+// changed file's repository path (project.CleanPath, at most
+// MaxSyntaxPathBytes) and its 1-based line (0 when the parser named none).
+// It comes from the launcher's untrusted termination record: it grants and
+// decides nothing, and only names the file for the operator.
+type SyntaxLocation struct {
+	Path string
+	Line int
+}
+
+// MaxSyntaxPathBytes bounds SyntaxLocation.Path (migration 0106's check).
+const MaxSyntaxPathBytes = 512
+
+// MaxSyntaxLine bounds SyntaxLocation.Line (migration 0106's check).
+const MaxSyntaxLine = 10_000_000
+
+// Valid reports a location the store keeps.
+func (s SyntaxLocation) Valid() bool {
+	return len(s.Path) <= MaxSyntaxPathBytes && project.CleanPath(s.Path) == nil && s.Line >= 0 && s.Line <= MaxSyntaxLine
+}
+
+// RecordExecutionFailureSyntax is RecordExecutionFailure that also keeps the
+// location of the first unparseable changed file
+// (execution_failures.syntax_path and syntax_line, migration 0106), only for
+// the launcher's syntax-refused exits (29, and since migration 0110 the
+// budgets' 30 and 31). Like the no-change diagnostic it grants
+// and decides nothing; the observation is the same durable marker either
+// way. A repeated observation keeps the row first written.
+func (db *DB) RecordExecutionFailureSyntax(ctx context.Context, l Lifecycle, podUID, containerID string, code int32, location SyntaxLocation) error {
+	if !candidate.SyntaxRefusedExitCode(code) || !location.Valid() {
+		return ErrExecution
+	}
+	return db.recordExecutionFailure(ctx, l, podUID, containerID, code, `INSERT INTO execution_failures(request_id,pod_uid,container_id,exit_code,syntax_path,syntax_line) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(request_id) DO NOTHING`, location.Path, location.Line)
 }
 
 // recordExecutionFailure runs one observation insert (request, pod,

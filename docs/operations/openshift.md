@@ -200,6 +200,7 @@ each is omitted from the installer's argv when absent:
   "externalReviewRepair": {"actors": ["coderabbitai"]},
   "reviewVerdictReask": true,
   "verificationRepair": true,
+  "repairBudget": "per-kind",
   "verificationDependencyMaintenance": true
 }
 ```
@@ -279,6 +280,18 @@ each is omitted from the installer's argv when absent:
   `merge` and `independentReview`.
 - `verificationDependencyMaintenance` requires the verification profile and
   `independentReview`.
+- `repairBudget` (`per-kind` or `shared`) passes `--repair-budget` and
+  requires `verificationRepair`
+  ([repair budgets](verification-repair.md#repair-budgets)). `per-kind`
+  allows one verification repair and one review repair per issue (at most
+  three attempts), `shared` one repair of either kind. Absent, a first
+  installation gets `per-kind` and a later `up` keeps the recorded budget,
+  so an existing installation's generation profile and digest never change
+  silently. To switch an existing installation, add the field and run `up`
+  again: no `openshift down` or reinstallation is needed. The switch is not
+  retroactive: a repair that work already in flight still needs is not
+  derived after it (the work stops safely, `stale`), so switch when no work
+  is in flight.
 - Sizes, waits, quotas and pins keep the installer's defaults when absent.
   Each requires the feature it refines, and its range is checked before
   anything runs:

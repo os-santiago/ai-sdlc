@@ -396,7 +396,7 @@ SELECT
    AND NOT EXISTS(SELECT 1 FROM public.verification_repair_handoffs h WHERE h.verification_id=f.verification_id))
   + (SELECT count(*) FROM public.review_repair_handoffs h JOIN public.model_budgets b ON b.work_item_uuid=h.work_item_uuid
    JOIN public.review_runs rr ON rr.id=h.review_id JOIN gen g ON g.id=rr.candidate_id
-   LEFT JOIN public.execution_repairs r ON r.work_item_uuid=h.work_item_uuid
+   LEFT JOIN public.execution_repairs r ON r.work_item_uuid=h.work_item_uuid AND r.parent_review_id=h.review_id
    WHERE NOT EXISTS(SELECT 1 FROM public.review_repair_stops s WHERE s.review_id=h.review_id)
    AND (h.outcome<>'forwarded' OR NOT EXISTS(SELECT 1 FROM public.execution_requests e WHERE e.id=r.child_request_id)))
   + (SELECT count(*) FROM public.verification_repair_handoffs h JOIN public.model_budgets b ON b.work_item_uuid=h.work_item_uuid

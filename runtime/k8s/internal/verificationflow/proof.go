@@ -106,33 +106,69 @@ func currentProof(ctx context.Context, db *store.DB, load PolicyLoader, id strin
 	if errors.Is(err, store.ErrObservationUnavailable) {
 		return unavailable()
 	}
-	// Unchanged evidence behind a stale repository watermark (only
-	// CandidateSnapshot reports it, with the validated snapshot) still runs
-	// every check below,
-	// so a changed revision, recipe, policy or receipt refuses at once; it is
-	// reported as stale only when all of them pass.
-	stale := false
-	if errors.Is(err, execution.ErrSnapshotStale) {
-		stale, err = true, nil
+	return finishProof(ctx, c, candidate, snapshot, err, p, config, profile, load, func(latest authority.Policy) error {
+		_, err := verification.Verify(latest, receipt, r.Payload, time.Now())
+		return err
+	})
+}
+
+// finishProof is currentProof's last step: it checks the snapshot readSnapshot
+// returned (with its error snapErr) against the verified command, loads the
+// policy again and re-verifies the receipt under it (reverify), and only then
+// names a stale snapshot or accepts the proof.
+//
+// Unchanged evidence that comes back stale (execution.ErrSnapshotStale or
+// execution.ErrIssueObservationStale, both with the validated snapshot) still
+// runs every check, so a changed revision, recipe, policy or receipt refuses
+// at once; it is named stale only when all of them pass. A stale issue
+// observation is a refusal on every path of its branch, so no success is
+// reachable from it, and a failed reload there stays a refusal too (as before
+// issue #1861), never a retry.
+func finishProof(ctx context.Context, c verification.Command, candidate store.VerificationCandidate, snapshot intake.Snapshot, snapErr error, p authority.Policy, config intake.Config, profile string, load PolicyLoader, reverify func(authority.Policy) error) (verification.Command, store.VerificationCandidate, intake.Snapshot, error) {
+	refuse := func(err error) (verification.Command, store.VerificationCandidate, intake.Snapshot, error) {
+		return verification.Command{}, store.VerificationCandidate{}, intake.Snapshot{}, err
 	}
+	switch {
+	case errors.Is(snapErr, execution.ErrIssueObservationStale):
+		if recheckProof(ctx, c, snapshot, p, config, profile, load, reverify) != nil {
+			return refuse(verification.ErrVerification)
+		}
+		return refuse(issueObservationStale{})
+	case errors.Is(snapErr, execution.ErrSnapshotStale):
+		if err := recheckProof(ctx, c, snapshot, p, config, profile, load, reverify); err != nil {
+			return refuse(err)
+		}
+		return refuse(evidenceStale{wait: intake.EvidenceRefreshWait(config.PollSeconds)})
+	case snapErr != nil:
+		return refuse(verification.ErrVerification)
+	}
+	if err := recheckProof(ctx, c, snapshot, p, config, profile, load, reverify); err != nil {
+		return refuse(err)
+	}
+	return c, candidate, snapshot, nil
+}
+
+// recheckProof returns nil when the snapshot still matches the command and a
+// fresh policy load is the same policy, configuration and profile under which
+// the receipt still verifies; store.ErrObservationUnavailable when the reload
+// fails, the context ended or the manifest is not bound; and
+// verification.ErrVerification for any change.
+func recheckProof(ctx context.Context, c verification.Command, snapshot intake.Snapshot, p authority.Policy, config intake.Config, profile string, load PolicyLoader, reverify func(authority.Policy) error) error {
 	_, selected := verification.SelectRecipe(c.Repository, snapshot.Issue.Body)
-	if err != nil || snapshot.Revision != c.IssueRevision || !selected {
-		return reject()
+	if snapshot.Revision != c.IssueRevision || !selected {
+		return verification.ErrVerification
 	}
 	latest, latestConfig, latestProfile, err := load()
 	if err != nil || ctx.Err() != nil || !BoundManifest(latest) {
-		return unavailable()
+		return store.ErrObservationUnavailable
 	}
 	if latestProfile != profile || latest.Revision() != p.Revision() || latestConfig.Digest() != config.Digest() || ctx.Err() != nil {
-		return reject()
+		return verification.ErrVerification
 	}
-	if _, err = verification.Verify(latest, receipt, r.Payload, time.Now()); err != nil {
-		return reject()
+	if reverify(latest) != nil {
+		return verification.ErrVerification
 	}
-	if stale {
-		return verification.Command{}, store.VerificationCandidate{}, intake.Snapshot{}, evidenceStale{wait: intake.EvidenceRefreshWait(config.PollSeconds)}
-	}
-	return c, candidate, snapshot, nil
+	return nil
 }
 
 // evidenceStale refuses a proof whose only fault is issue evidence behind a
@@ -150,6 +186,16 @@ func (e evidenceStale) Error() string               { return "verification issue
 func (e evidenceStale) Unwrap() error               { return store.ErrObservationUnavailable }
 func (e evidenceStale) EvidenceWait() time.Duration { return e.wait }
 
+// issueObservationStale refuses a proof whose only fault is that the issue's
+// own observation is older than the evidence window while intake scans
+// complete (execution.ErrIssueObservationStale): no complete scan is known to
+// refresh it, so nothing waits for it. It unwraps to verification.ErrVerification,
+// a rejection exactly as before; it only names the cause (issue #1861).
+type issueObservationStale struct{}
+
+func (issueObservationStale) Error() string { return "verification issue observation is stale" }
+func (issueObservationStale) Unwrap() error { return verification.ErrVerification }
+
 // evidenceRetry is the pause between proof checks while the only refusal is
 // stale issue evidence.
 var evidenceRetry = 3 * time.Second
@@ -158,16 +204,34 @@ var evidenceRetry = 3 * time.Second
 // check that follows it and the caller's renewal.
 const evidenceClaimReserve = 15 * time.Second
 
+// evidenceWaitLimited is awaitFreshProof's stale refusal when claimUntil (less
+// evidenceClaimReserve), not the refusal's own bound or the context, ended
+// the wait: too little time was left before claimUntil for another pause and
+// check. It unwraps to the stale refusal, so every caller that refuses a
+// stale proof still refuses it; fenceWait reads it to tell which limit
+// refused the wait.
+type evidenceWaitLimited struct{ error }
+
+func (e evidenceWaitLimited) Unwrap() error { return e.error }
+
 // awaitFreshProof calls check until it returns anything other than a
 // stale-evidence refusal (evidenceStale), and returns that result. While the
 // refusal is stale it checks again every evidenceRetry, until the refusal's
 // own bound (at most intake.MaxEvidenceRefreshWait), evidenceClaimReserve
 // before claimUntil, or the end of ctx, whichever comes first; it then
-// returns the stale refusal. Every check is a complete proof, so a changed
+// returns the stale refusal, wrapped in evidenceWaitLimited when the bound
+// before claimUntil came first (a tie goes to the refusal's own bound). Every check is a complete proof, so a changed
 // snapshot, policy or receipt during the wait ends it at once by its own
 // refusal. It never renews the claim: claimUntil is read before each pause,
 // so only a renewal made elsewhere could move it.
 func awaitFreshProof(ctx context.Context, claimUntil func() time.Time, check func() (verification.Command, error)) (verification.Command, error) {
+	return awaitFreshProofPausing(ctx, claimUntil, check, func() {})
+}
+
+// awaitFreshProofPausing is awaitFreshProof that calls paused each time it
+// starts a pause between checks, so a caller can tell a wait that waited
+// (also one the context ended during its first pause) from one that did not.
+func awaitFreshProofPausing(ctx context.Context, claimUntil func() time.Time, check func() (verification.Command, error), paused func()) (verification.Command, error) {
 	var waitUntil time.Time
 	for {
 		c, err := check()
@@ -183,8 +247,12 @@ func awaitFreshProof(ctx context.Context, claimUntil func() time.Time, check fun
 			limit = end
 		}
 		if !time.Now().Add(evidenceRetry).Before(limit) {
+			if limit.Before(waitUntil) {
+				return c, evidenceWaitLimited{err}
+			}
 			return c, err
 		}
+		paused()
 		timer := time.NewTimer(evidenceRetry)
 		select {
 		case <-ctx.Done():

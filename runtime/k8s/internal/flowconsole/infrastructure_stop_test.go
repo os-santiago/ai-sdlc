@@ -13,12 +13,13 @@ import (
 // of the generic uncertain stop. It stays a safe stop that raises the andon:
 // an operator must complete the overlay before the work is retried. Issue
 // #1303 (schema 74) names a killed run's stop the same way:
-// verification-timeout or verification-out-of-memory.
+// verification-timeout or verification-out-of-memory, and issue #1852
+// (schema 108) the verification-window stop.
 func TestInfrastructureStopIsNamedByItsDecision(t *testing.T) {
 	for _, decision := range store.VerificationInfrastructureDecisions {
 		t.Run(decision, func(t *testing.T) { infrastructureStopIsNamed(t, decision) })
 	}
-	if len(store.VerificationInfrastructureDecisions) != 3 {
+	if len(store.VerificationInfrastructureDecisions) != 4 {
 		t.Fatal("infrastructure decisions", store.VerificationInfrastructureDecisions)
 	}
 }

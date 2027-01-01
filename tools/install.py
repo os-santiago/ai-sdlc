@@ -1173,7 +1173,8 @@ def _main(argv, stack):
     parser.add_argument('--ci-failure-repair', action='store_true', default=None, help='Decide a bounded CI-failure repair round when a required check fails on a published pull request, from the check run\'s structured evidence (annotations and output summary, never job logs; docs/operations/ci-failure-repair.md); off by default; requires publication, merge and independent review')
     parser.add_argument('--external-review-actor', action='append', help='Reviewer login whose review threads external review repair may address (for example coderabbitai); repeatable, 1-8; requires --external-review-repair')
     parser.add_argument('--external-review-resolve-not-applicable', action='store_true', default=None, help='Also resolve a listed reviewer\'s thread that external review repair answers as outdated (the forge reports the commented lines changed); every other thread, and every thread by a login not on --external-review-actor, is never resolved and stays for a person (default: resolve none)')
-    parser.add_argument('--verification-repair', action='store_true', default=None, help='Derive one bounded repair generation from a "candidate-failed" verification refusal, from the refused candidate\'s failing test names and compiler error locations, or from a "no-test-change" or "no-failing-test" refusal, with fixed feedback to add tests, or from an "out-of-publication-scope" or "delta-too-large" refusal, with fixed feedback naming the manifest\'s publication scope, or from a "module-mismatch" refusal, with fixed feedback naming the module the issue declares, in its own window of at most 55 minutes with only the original remaining calls and bytes (docs/operations/verification-repair.md); off by default; requires --review-repair and the verification profile, and enables verification failure summaries; needs a project manifest whose verification has a JUnit report')
+    parser.add_argument('--verification-repair', action='store_true', default=None, help='Derive one bounded repair generation from a "candidate-failed" verification refusal, from the refused candidate\'s failing test names and compiler error locations, or from a "no-test-change" or "no-failing-test" refusal, with fixed feedback to add tests, or from an "out-of-publication-scope" or "delta-too-large" refusal, with fixed feedback naming the manifest\'s publication scope, or from a "module-mismatch" refusal, with fixed feedback naming the module the issue declares, or from a "candidate-analysis" refusal, with the failed analysis commands and their locations in changed files, in its own window of at most 55 minutes with only the original remaining calls and bytes (docs/operations/verification-repair.md); off by default; requires --review-repair and the verification profile, and enables verification failure summaries; needs a project manifest whose verification has a JUnit report')
+    parser.add_argument('--repair-budget', help='Repair budget of verification repair (docs/operations/verification-repair.md#repair-budgets): "per-kind" allows one verification repair and one review repair per issue (at most three attempts; a repair never follows a repair of the same kind), "shared" one repair of either kind; requires --verification-repair; default per-kind for a first installation, and an existing installation keeps its recorded budget')
     parser.add_argument('--admission-feedback', action='store_true', default=None, help='Post one fixed-template comment on an issue that admission did not start (for example missing acceptance criteria), once per issue revision, with the publication credential (docs/operations/admission-feedback.md); off by default; requires publication')
     parser.add_argument('--github-auth', choices=['none', 'gh-cli'], default='none')
     parser.add_argument('--refresh-github-credential', action='store_true')
@@ -1462,6 +1463,17 @@ def _main(argv, stack):
         raise ValueError('--verification-repair requires plan or local without --configure-prepared')
     if getattr(args, 'verification_repair', None) and not (args.review_repair and args.profile == 'verification'):
         raise ValueError('Verification repair requires --review-repair and the verification profile')
+    if getattr(args, 'repair_budget', None) is not None:
+        if args.repair_budget not in install_options.REPAIR_BUDGETS:
+            raise ValueError('--repair-budget must be one of: ' + ', '.join(install_options.REPAIR_BUDGETS))
+        if not getattr(args, 'verification_repair', None):
+            raise ValueError('--repair-budget requires --verification-repair')
+    if args.command in ('plan', 'local') and project_manifest is not None:
+        # Named here, not only as the terminal no-test-report stop after a
+        # full generation (#1867).
+        repair_warning = project_install.repair_disabled(project_manifest)
+        if repair_warning:
+            print('Warning: ' + repair_warning + '.', file=sys.stderr)
     if getattr(args, 'verification_dependency_maintenance', None) is not None and (args.command not in ('plan', 'local') or args.configure_prepared):
         # The prepared transition renders from its durable intent, which does
         # not record the option; refuse rather than silently omit it.
@@ -1510,6 +1522,7 @@ def _main(argv, stack):
         candidate_install.answer_tokens(args.generation_answer_tokens, args.model_upstream is not None)
     generation_tools = None
     sandbox_tool_default = False
+    repair_budget_report = getattr(args, 'repair_budget', None)
     if args.generation_tool_calls is not None or args.generation_tool_seconds is not None:
         import candidate_install
         generation_tools = candidate_install.tool_options(args.generation_tool_calls, args.generation_tool_seconds)
@@ -1573,7 +1586,8 @@ def _main(argv, stack):
                                                           generation_seconds=args.generation_seconds, generation_steps=args.generation_steps,
                                                           model_upstream=args.model_upstream is not None, runtime_class=runtime_class,
                                                           generation_answer_tokens=args.generation_answer_tokens, verdict_reask=bool(args.review_verdict_reask),
-                                                          verification_repair=bool(getattr(args, 'verification_repair', None)))
+                                                          verification_repair=bool(getattr(args, 'verification_repair', None)),
+                                                          repair_budget=getattr(args, 'repair_budget', None))
         if args.model_upstream is not None:
             candidate_install.apply_model_upstream(
                 execution_values, args.model_upstream, credential=args.model_credential_file is not None,
@@ -1770,6 +1784,11 @@ def _main(argv, stack):
                              if getattr(args, 'ci_failure_repair', None) else {}),
                           **({'admissionFeedbackEnabled': True} if getattr(args, 'admission_feedback', None) else {}),
                           **({'verificationRepairEnabled': True} if getattr(args, 'verification_repair', None) else {}),
+                          # The plan cannot read the installation: an omitted
+                          # --repair-budget shows the first-installation
+                          # default; local keeps a recorded one.
+                          **({'repairBudget': getattr(args, 'repair_budget', None) or candidate_install.DEFAULT_REPAIR_BUDGET}
+                             if getattr(args, 'verification_repair', None) else {}),
                           **({'verificationDependencyMaintenanceEnabled': True}
                              if getattr(args, 'verification_dependency_maintenance', None) else {}),
                           **({'deliveryStation': dict(delivery, enabled=True)} if delivery else {}),
@@ -1928,9 +1947,10 @@ def _main(argv, stack):
     # the authority ConfigMap of an unbound installation refuses every
     # changing run but a connect's (rotation), even when the local served
     # record (local_gate) is lost. configure_identities checks it again.
+    reader = None
     if COMMAND_EFFECTS.get(args.command) == WRITES:
-        install_repository_rotate.refuse_unbound_cluster(read_resource(kubectl, 'configmap', 'ai-sdlc-authority'),
-                                                         rotation)
+        live_authority = read_resource(kubectl, 'configmap', 'ai-sdlc-authority')
+        install_repository_rotate.refuse_unbound_cluster(live_authority, rotation)
         reader = SimpleNamespace(
             state=state, run=run, kubectl=kubectl, provider=provider,
             helm=[binaries['helm'], '--kubeconfig', str(kubeconfig), '--kube-context', kube_context],
@@ -1943,7 +1963,8 @@ def _main(argv, stack):
         # non-home repository's delivery rests on its allowlist entry as the
         # database chain records it, and on no collision in the shared
         # namespace (its offline half ran in local_gate).
-        install_repository_rotate.delivery_gate(state, args, rotation, reader, cluster_uid, delivery_contents)
+        install_repository_rotate.delivery_gate(state, args, rotation, reader, cluster_uid, delivery_contents,
+                                                live_authority)
 
     # The derived production link, read on every install once the cluster is
     # known to be ours: the address changes when the cluster is recreated,
@@ -2029,6 +2050,11 @@ def _main(argv, stack):
         storage_options.require_classes(run, kubectl, [('--storage-class', args.storage_class)])
     if args.command == 'local' and execution_values is not None:
         candidate_install.require_runtime_class(kubectl, args.runtime_class)
+        if getattr(args, 'repair_budget', None) is None:
+            # The per-kind default (issue #1876) applies to a first
+            # installation; a reconciliation that omits --repair-budget keeps
+            # the recorded budget, so its profile digest never changes.
+            repair_budget_report = candidate_install.keep_recorded_repair_budget(kubectl, execution_values)
         if sandbox_tool_default:
             # The Kata default (#1194) applies to a first installation; a
             # reconciliation that omits --generation-tool-seconds keeps the
@@ -2372,13 +2398,19 @@ def _main(argv, stack):
     if args.vulnerability_intake:
         # After Tekton CI: its Tasks and Pipeline need the Tekton CRDs.
         import vulnerability_intake_install
+        # A home that is not the genesis home references repository-scoped
+        # Secret names; a repository set-home's run holds the CronJob
+        # suspended, labels and journals what it creates (#1757 S8b).
+        import install_repository_home
+        intake_scope = install_repository_home.intake_scope(rotation, reader, args.repository)
         vulnerability_intake = vulnerability_intake_install.install(run, kubectl, cluster_uid, args.repository,
                                                                     args.vulnerability_intake_login, args.platform,
                                                                     intake_endpoints,
                                                                     **({'storage_class': args.storage_class}
                                                                        if args.storage_class else {}),
                                                                     **({'policy_document': intake_policy}
-                                                                       if intake_policy is not None else {}))
+                                                                       if intake_policy is not None else {}),
+                                                                    **intake_scope)
     if repository_manager:
         # After the chart (the Service's cluster IP) and Tekton CI (the
         # consumer namespace).
@@ -2428,6 +2460,7 @@ def _main(argv, stack):
                              if getattr(args, 'ci_failure_repair', None) else {}),
                           **({'admissionFeedbackEnabled': True} if getattr(args, 'admission_feedback', None) else {}),
                           **({'verificationRepairEnabled': True} if getattr(args, 'verification_repair', None) else {}),
+                          **({'repairBudget': repair_budget_report} if repair_budget_report else {}),
                           **({'verificationDependencyMaintenanceEnabled': True}
                              if getattr(args, 'verification_dependency_maintenance', None) else {}),
                           **({'deliveryStation': dict(delivery, enabled=True)} if delivery else {}),

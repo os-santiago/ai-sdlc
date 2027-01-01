@@ -116,7 +116,7 @@ func (l *Lifecycle) ActivateModel(ctx context.Context, load ModelPolicyLoader) (
 	// repair reserve: a review or verification repair keeps at least that
 	// much of the budget (#955). Its signed assignment carries the same call
 	// allocation, which the mailbox enforces as its call limit (#957).
-	repair := p.MaxRepairs == 1
+	repair := p.RepairAllowed()
 	first := store.FirstAttemptLimits(policy.Limits, policy.ResponseLimit, repair)
 	allocation := store.ModelAllocation{ID: store.NewID(), WorkItem: a.WorkItemID, PodUID: pod, Attempt: a.Attempt, Limits: first, ResponseLimit: policy.ResponseLimit, ExpiresAt: l.durable.Claim.Until}
 	if a.Repair != nil {

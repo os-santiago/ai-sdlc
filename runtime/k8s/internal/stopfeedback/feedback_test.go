@@ -528,7 +528,7 @@ func TestSenderPostsARepairRefusedStopWithIdentityAndOutcome(t *testing.T) {
 		"Stop: `verification-refused`.",
 		"Flow: work item `" + work + "`, attempt 2, issue revision 7, stopped at 2026-12-20T20:23:37Z.",
 		"it replaces any earlier ai-sdlc stop comment here",
-		"Outcome: verification decision `candidate-failed`; repair `terminal-rejection` (the one repair attempt was also refused).",
+		"Outcome: verification decision `candidate-failed`; repair `terminal-rejection` (the repaired change was also refused, so the repair budget is spent).",
 		"It contains no generated content.",
 	} {
 		if !strings.Contains(writer.body, want) {
@@ -555,7 +555,7 @@ func TestSenderPostsATerminalRejectionOutcomeFromClosedSetsOnly(t *testing.T) {
 		err     error
 		want    string
 	}{
-		"terminal-rejection": {terminalRejection, nil, "repair `terminal-rejection` (the one repair attempt was also refused)"},
+		"terminal-rejection": {terminalRejection, nil, "repair `terminal-rejection` (the repaired change was also refused, so the repair budget is spent)"},
 		"not-authorized":     {store.StopFeedbackOutcome{Decision: "regression", Repair: "not-authorized"}, nil, "Outcome: verification decision `regression`; repair `not-authorized` (verification repair is not enabled for this installation)."},
 		"exhausted":          {store.StopFeedbackOutcome{Repair: "exhausted"}, nil, "Outcome: repair `exhausted` (the repair budget was used up)."},
 		"no-test-report":     {store.StopFeedbackOutcome{Decision: "candidate-failed", Repair: "no-test-report"}, nil, "repair `no-test-report`"},
@@ -674,11 +674,13 @@ func TestSenderNamesTheModelProviderAsAGenerationStopsCause(t *testing.T) {
 		"provider":     {outcome: store.StopFeedbackOutcome{ModelStop: "provider"}, want: "Cause: a model call to the model provider failed or did not answer in time (`model-provider`)."},
 		"too-large":    {outcome: store.StopFeedbackOutcome{ModelStop: "provider-request-too-large"}, want: "`model-provider-request-too-large`"},
 		// Issue #1747: a call the provider never saw is not blamed on it.
-		"gateway":      {outcome: store.StopFeedbackOutcome{ModelStop: "gateway"}, want: "Cause: a model call did not reach the model provider: the installation's model gateway refused it before forwarding it, or could not be reached (`model-gateway`)."},
-		"deadline":     {outcome: store.StopFeedbackOutcome{ModelStop: "deadline"}},
-		"unknown":      {outcome: store.StopFeedbackOutcome{ModelStop: "provider-exploded"}},
-		"none":         {},
-		"read-failure": {outcome: store.StopFeedbackOutcome{ModelStop: "provider-rate-limited"}, readErr: errors.New("denied")},
+		"gateway": {outcome: store.StopFeedbackOutcome{ModelStop: "gateway"}, want: "Cause: a model call did not reach the model provider: the installation's model gateway refused it before forwarding it, or could not be reached (`model-gateway`)."},
+		// Issue #1846: an answer cut at the token limit with no retry available.
+		"answer-truncated": {outcome: store.StopFeedbackOutcome{ModelStop: "answer-truncated"}, want: "no further retry was available: the attempt's bounded retries were spent or could not be confirmed (`model-answer-truncated`)."},
+		"deadline":         {outcome: store.StopFeedbackOutcome{ModelStop: "deadline"}},
+		"unknown":          {outcome: store.StopFeedbackOutcome{ModelStop: "provider-exploded"}},
+		"none":             {},
+		"read-failure":     {outcome: store.StopFeedbackOutcome{ModelStop: "provider-rate-limited"}, readErr: errors.New("denied")},
 	} {
 		t.Run(name, func(t *testing.T) {
 			journal := &fakeJournal{candidates: []store.StopCandidate{stopped}, live: true, outcomes: map[string]store.StopFeedbackOutcome{work: c.outcome}, outcomeErr: c.readErr}

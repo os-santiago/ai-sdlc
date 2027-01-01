@@ -106,10 +106,27 @@ func (s Step) Changed() bool { return s.Class == ClassEdit && s.OK }
 // set by Parse and carried only by the no-change form (EncodeNoChange); the
 // trace wire form (Encode) and every stored record leave it out, so it is
 // zero after Decode.
+//
+// RepeatReads counts the traced successful read_file steps whose call had
+// the same arguments as an earlier traced successful read_file call (issue
+// #1845): the same path and range read again. SCC's audit log names no path;
+// its tool_call carries a 12-hex SHA-256 prefix of the call's arguments
+// (args_digest.sha256), and only that digest is compared, never kept. A read
+// whose call has no valid digest is never a repeat. Like Refused, it is set
+// by Parse and carried only by its own form (EncodeExploration); every other
+// form leaves it out, so it is zero after Decode.
+//
+// GuardStop reports that the log holds SCC's content-free exploration guard
+// stop event ({"type":"guard","guard":"exploration","action":"stop"}, issue
+// #1845): SCC ended the run on its exploration budget, not on a tool
+// livelock, which share exit 23. Like RepeatReads it is carried only by the
+// exploration form.
 type Trace struct {
-	Total   int
-	Steps   []Step
-	Refused int
+	Total       int
+	Steps       []Step
+	Refused     int
+	RepeatReads int
+	GuardStop   bool
 }
 
 // Bucket maps a byte count to its size bucket: 0 for none, 1 below 1 KiB,
@@ -160,11 +177,28 @@ type auditEvent struct {
 	ResultSize *int            `json:"result_bytes"`
 	Args       *struct {
 		Bytes *int `json:"bytes"`
+		// SHA256 is decoded on its own (optionalString): a mistyped value
+		// only drops the digest, never the step.
+		SHA256 json.RawMessage `json:"sha256"`
 	} `json:"args_digest"`
 	// Phase and Error only decide whether a failed write was refused
 	// (refusedResult); neither is kept.
 	Phase string `json:"phase"`
 	Error string `json:"error"`
+	// Guard and Action are read only from a "guard" event (GuardStop), and
+	// decoded on their own so a mistyped value never drops another step.
+	Guard  json.RawMessage `json:"guard"`
+	Action json.RawMessage `json:"action"`
+}
+
+// optionalString decodes an optional metadata field; anything other than
+// a JSON string reads as empty.
+func optionalString(raw json.RawMessage) string {
+	var s string
+	if len(raw) == 0 || json.Unmarshal(raw, &s) != nil {
+		return ""
+	}
+	return s
 }
 
 // accessDenied is the fixed prefix of SCC's path policy refusals
@@ -188,7 +222,8 @@ func (e auditEvent) refusedResult() bool {
 // skipped. Parse fails only when the log cannot be read.
 func Parse(r io.Reader) (Trace, error) {
 	var t Trace
-	pending := map[string][]int{}
+	pending := map[string][]call{}
+	seen := map[string]bool{}
 	reader := bufio.NewReaderSize(io.LimitReader(r, MaxAuditBytes), 32<<10)
 	var line []byte
 	skipping := false
@@ -204,7 +239,7 @@ func Parse(r io.Reader) (Trace, error) {
 			continue
 		}
 		if !skipping && len(line) > 0 {
-			t.add(bytes.TrimSpace(line), pending)
+			t.add(bytes.TrimSpace(line), pending, seen)
 		}
 		line, skipping = line[:0], false
 		if err == io.EOF {
@@ -216,29 +251,56 @@ func Parse(r io.Reader) (Trace, error) {
 	}
 }
 
-func (t *Trace) add(line []byte, pending map[string][]int) {
+// call is a tool_call waiting for its result: its argument byte count and
+// its argument digest ("" when absent or not 12 lowercase hex characters).
+type call struct {
+	size   int
+	digest string
+}
+
+var digestPattern = regexp.MustCompile(`^[0-9a-f]{12}$`)
+
+// add records one audit event. seen holds the argument digests of the traced
+// successful read_file steps so far (at most MaxSteps).
+func (t *Trace) add(line []byte, pending map[string][]call, seen map[string]bool) {
 	var e auditEvent
-	if len(line) == 0 || json.Unmarshal(line, &e) != nil || e.Name == "" || len(e.Name) > 128 {
+	if len(line) == 0 || json.Unmarshal(line, &e) != nil {
+		return
+	}
+	// SCC's guard event names no tool (src/core/agent/audit.ts guard()).
+	if e.Type == "guard" {
+		if optionalString(e.Guard) == "exploration" && optionalString(e.Action) == "stop" {
+			t.GuardStop = true
+		}
+		return
+	}
+	if e.Name == "" || len(e.Name) > 128 {
 		return
 	}
 	key := string(e.Iteration) + "\x00" + e.Name
 	switch e.Type {
 	case "tool_call":
-		size := 0
+		var c call
 		if e.Args != nil && e.Args.Bytes != nil {
-			size = *e.Args.Bytes
+			c.size = *e.Args.Bytes
+		}
+		if e.Args != nil {
+			if digest := optionalString(e.Args.SHA256); digestPattern.MatchString(digest) {
+				c.digest = digest
+			}
 		}
 		// Bounded: a forged log cannot grow the queue without results.
 		if queue, ok := pending[key]; (ok || len(pending) < MaxSteps*4) && len(queue) < MaxSteps*4 {
-			pending[key] = append(queue, size)
+			pending[key] = append(queue, c)
 		}
 	case "tool_result":
 		if e.Success == nil {
 			return
 		}
 		step := Step{Class: Classify(e.Name), OK: *e.Success}
+		digest := ""
 		if queue := pending[key]; len(queue) > 0 {
-			step.In = Bucket(queue[0])
+			step.In, digest = Bucket(queue[0].size), queue[0].digest
 			if len(queue) == 1 {
 				delete(pending, key)
 			} else {
@@ -255,6 +317,12 @@ func (t *Trace) add(line []byte, pending map[string][]int) {
 			t.Steps = append(t.Steps, step)
 			if step.Class == ClassEdit && !step.OK && e.refusedResult() {
 				t.Refused++
+			}
+			if e.Name == "read_file" && step.OK && digest != "" {
+				if seen[digest] {
+					t.RepeatReads++
+				}
+				seen[digest] = true
 			}
 		}
 	}
@@ -369,6 +437,78 @@ func DecodeNoChange(raw string) (Trace, error) {
 		return Trace{}, ErrInvalid
 	}
 	return t, nil
+}
+
+// tracedReads is the number of traced successful read steps.
+func (t Trace) tracedReads() int {
+	n := 0
+	for _, s := range t.Steps {
+		if s.Class == ClassRead && s.OK {
+			n++
+		}
+	}
+	return n
+}
+
+// maxRepeatReads is the largest RepeatReads Parse can produce: the first read
+// of each digest is never a repeat, so one less than the traced successful
+// reads, and 0 when there is none.
+func (t Trace) maxRepeatReads() int {
+	return max(0, t.tracedReads()-1)
+}
+
+// EncodeExploration is the trace's exploration form (issue #1845),
+// "<trace>~<repeatReads>~<guardStop>": the wire form Encode writes, the
+// repeat read count and 1 when the guard stop event was logged, else 0. At
+// most 5+4*MaxSteps+5 bytes.
+func (t Trace) EncodeExploration() (string, error) {
+	encoded, err := t.Encode()
+	if err != nil || t.RepeatReads < 0 || t.RepeatReads > t.maxRepeatReads() {
+		return "", ErrInvalid
+	}
+	stop := "0"
+	if t.GuardStop {
+		stop = "1"
+	}
+	return encoded + "~" + strconv.Itoa(t.RepeatReads) + "~" + stop, nil
+}
+
+// DecodeExploration accepts exactly the form EncodeExploration writes: a
+// trace Decode accepts, a repeat read count no larger than one less than its
+// traced successful reads (0 when there is none), and a guard stop flag 0 or 1.
+func DecodeExploration(raw string) (Trace, error) {
+	encoded, rest, ok := strings.Cut(raw, "~")
+	if !ok {
+		return Trace{}, ErrInvalid
+	}
+	repeats, stop, ok := strings.Cut(rest, "~")
+	if !ok || !refusedPattern.MatchString(repeats) || (stop != "0" && stop != "1") {
+		return Trace{}, ErrInvalid
+	}
+	t, err := Decode(encoded)
+	if err != nil {
+		return Trace{}, ErrInvalid
+	}
+	t.RepeatReads, _ = strconv.Atoi(repeats)
+	t.GuardStop = stop == "1"
+	if t.RepeatReads > t.maxRepeatReads() {
+		return Trace{}, ErrInvalid
+	}
+	return t, nil
+}
+
+// MinExplorationReads is the least number of read-class steps (read, list,
+// search, query) of an exploration-only trace (Counts.Exploration).
+const MinExplorationReads = 12
+
+// Exploration reports an exploration-only trace (issue #1845): every step
+// traced (a step past MaxSteps could be an edit no count shows), no edit or
+// write step at all, at least MinExplorationReads read-class steps, and
+// read-class steps at least half of the steps. It is a deterministic reading
+// of the counts, for the operator's diagnostic only.
+func (c Counts) Exploration() bool {
+	reads := c.Class[ClassRead] + c.Class[ClassList] + c.Class[ClassSearch] + c.Class[ClassQuery]
+	return c.Traced() == c.Steps && c.Class[ClassEdit] == 0 && reads >= MinExplorationReads && 2*reads >= c.Traced()
 }
 
 // UnknownTestFiles marks a record whose candidate's test files could not be

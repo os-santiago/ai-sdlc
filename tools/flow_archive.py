@@ -88,7 +88,7 @@ _ATTRIBUTES_V2 = _ATTRIBUTES_V1 + ['round', 'childAttempt', 'reply', 'repair']
 _ATTRIBUTES_V3 = _ATTRIBUTES_V2 + ['module', 'revision', 'image', 'rollout', 'rollback', 'modules', 'moduleCount',
                                    'trace', 'generationEnded', 'run', 'noChange', 'noChangeCounts', 'criteria',
                                    'findings', 'engineExit', 'engineBudget', 'engineCounts', 'engineUsage',
-                                   'engineTime']
+                                   'engineTime', 'syntaxFile', 'syntaxLine', 'spent']
 ATTRIBUTES = {V1: frozenset(_ATTRIBUTES_V1), V2: frozenset(_ATTRIBUTES_V2), V3: frozenset(_ATTRIBUTES_V3)}
 GENERATIVE_STEPS = frozenset(['execution/model-call', 'review/model-call', 'execution/candidate'])
 FIELDS = ('version', 'id', 'time', 'component', 'repository', 'issue', 'workItem', 'attempt', 'stage', 'step',

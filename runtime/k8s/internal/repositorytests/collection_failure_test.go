@@ -12,7 +12,7 @@ import (
 
 func intPtr(n int) *int { return &n }
 
-func pythonVerification(repeat int) project.Verification {
+func pythonVerificationRepeat(repeat int) project.Verification {
 	return project.Verification{
 		Repeat:       repeat,
 		TestGlobs:    []string{"tests/**/test_*.py"},
@@ -27,7 +27,7 @@ func pythonVerification(repeat int) project.Verification {
 // ImportError in the candidate's own changed files, Decide returns the
 // repairable "candidate-failed" instead of stopping as infrastructure.
 func TestDeterministicCandidateCollectionFailurePrecedesKilledBaseline(t *testing.T) {
-	v := pythonVerification(2)
+	v := pythonVerificationRepeat(2)
 	pyChanges := []Change{
 		{Path: "src/peer.py"},
 		{Path: "tests/test_peer.py", Added: true},
@@ -83,7 +83,7 @@ func TestDeterministicCandidateCollectionFailurePrecedesKilledBaseline(t *testin
 // rule: every guard must keep the infrastructure stop (or earlier refusal) and
 // must never pass the candidate.
 func TestDeterministicCollectionFailureNamedMutants(t *testing.T) {
-	v := pythonVerification(2)
+	v := pythonVerificationRepeat(2)
 	pyChanges := []Change{
 		{Path: "src/peer.py"},
 		{Path: "src/removed.py", Deleted: true},

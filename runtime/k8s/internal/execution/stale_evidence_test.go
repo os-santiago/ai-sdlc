@@ -257,18 +257,20 @@ func TestOtherEvidenceReadersReturnNothingWhenStale(t *testing.T) {
 // (candidate-import-fence on the beta cluster during a GitHub 5xx blip).
 func TestCandidateSnapshotNamesStaleEvidenceAndRecovers(t *testing.T) {
 	cases := map[string]struct {
-		mutation string
-		stale    bool
+		mutation   string
+		stale      bool
+		issueStale bool // ErrIssueObservationStale (issue #1861)
 	}{
-		"stale-poller":                 {`UPDATE intake_cursors SET watermark=clock_timestamp()-interval '10 minutes'`, true},
-		"stale-observation":            {`UPDATE intake_observations SET observed_at=clock_timestamp()-interval '10 minutes'`, false},
-		"stale-poller-and-observation": {`UPDATE intake_cursors SET watermark=clock_timestamp()-interval '10 minutes'; UPDATE intake_observations SET observed_at=clock_timestamp()-interval '10 minutes'`, true},
-		"stale-and-newer-intake":       {`UPDATE intake_cursors SET watermark=clock_timestamp()-interval '10 minutes'; UPDATE intake_heads SET generation=2`, false},
-		"stale-and-withdrawn":          {`UPDATE intake_cursors SET watermark=clock_timestamp()-interval '10 minutes'; UPDATE admissions SET decision='rejected'`, false},
-		"stale-and-changed-criteria":   {`UPDATE intake_cursors SET watermark=clock_timestamp()-interval '10 minutes'; UPDATE work_items SET acceptance_criteria='["Different scope"]'`, false},
-		"stale-and-not-running":        {`UPDATE intake_cursors SET watermark=clock_timestamp()-interval '10 minutes'; UPDATE work_items SET status='blocked'`, false},
-		"missing-poll-proof":           {`UPDATE intake_cursors SET watermark=NULL`, false},
-		"future-poll-proof":            {`UPDATE intake_cursors SET watermark=clock_timestamp()+interval '1 hour'`, false},
+		"stale-poller":                  {`UPDATE intake_cursors SET watermark=clock_timestamp()-interval '10 minutes'`, true, false},
+		"stale-observation":             {`UPDATE intake_observations SET observed_at=clock_timestamp()-interval '10 minutes'`, false, true},
+		"stale-poller-and-observation":  {`UPDATE intake_cursors SET watermark=clock_timestamp()-interval '10 minutes'; UPDATE intake_observations SET observed_at=clock_timestamp()-interval '10 minutes'`, true, false},
+		"stale-and-newer-intake":        {`UPDATE intake_cursors SET watermark=clock_timestamp()-interval '10 minutes'; UPDATE intake_heads SET generation=2`, false, false},
+		"stale-and-withdrawn":           {`UPDATE intake_cursors SET watermark=clock_timestamp()-interval '10 minutes'; UPDATE admissions SET decision='rejected'`, false, false},
+		"stale-and-changed-criteria":    {`UPDATE intake_cursors SET watermark=clock_timestamp()-interval '10 minutes'; UPDATE work_items SET acceptance_criteria='["Different scope"]'`, false, false},
+		"stale-and-not-running":         {`UPDATE intake_cursors SET watermark=clock_timestamp()-interval '10 minutes'; UPDATE work_items SET status='blocked'`, false, false},
+		"observation-stale-and-changed": {`UPDATE intake_observations SET observed_at=clock_timestamp()-interval '10 minutes'; UPDATE work_items SET acceptance_criteria='["Different scope"]'`, false, false},
+		"missing-poll-proof":            {`UPDATE intake_cursors SET watermark=NULL`, false, false},
+		"future-poll-proof":             {`UPDATE intake_cursors SET watermark=clock_timestamp()+interval '1 hour'`, false, false},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -291,10 +293,13 @@ func TestCandidateSnapshotNamesStaleEvidenceAndRecovers(t *testing.T) {
 			if errors.Is(err, ErrSnapshotStale) != tc.stale {
 				t.Fatalf("stale=%v, want %v", errors.Is(err, ErrSnapshotStale), tc.stale)
 			}
-			if tc.stale && snapshot.Revision != fresh.Revision {
+			if errors.Is(err, ErrIssueObservationStale) != tc.issueStale {
+				t.Fatalf("issue observation stale=%v, want %v", errors.Is(err, ErrIssueObservationStale), tc.issueStale)
+			}
+			if (tc.stale || tc.issueStale) && snapshot.Revision != fresh.Revision {
 				t.Fatal("stale refusal did not carry the validated snapshot")
 			}
-			if !tc.stale && snapshot.Revision != "" {
+			if !tc.stale && !tc.issueStale && snapshot.Revision != "" {
 				t.Fatal("changed evidence returned a snapshot")
 			}
 			if !tc.stale {

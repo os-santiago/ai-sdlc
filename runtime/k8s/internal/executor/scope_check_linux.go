@@ -42,10 +42,52 @@ var errScopeCheck = errors.New("scope check unavailable")
 func workspaceScopeChanges(ctx context.Context, parent, baseline string) ([]project.ScopeChange, error) {
 	ctx, cancel := context.WithTimeout(ctx, scopeCheckBound)
 	defer cancel()
+	listed, err := workspaceChanges(ctx, parent, baseline, "ai-sdlc-scope-index", maxScopeCheckBytes, changeListing{})
+	if err != nil {
+		return nil, err
+	}
+	changes := make([]project.ScopeChange, len(listed))
+	for i, c := range listed {
+		changes[i] = c.ScopeChange
+	}
+	return changes, nil
+}
+
+// workspaceChange is one listed change and the baseline blob id of its
+// path ("" for a new file).
+type workspaceChange struct {
+	project.ScopeChange
+	BaseBlob string
+	// OverLimit marks a regular file left unread because it did not fit
+	// the read budget (changeListing.overLimit).
+	OverLimit bool
+}
+
+// changeListing selects what workspaceChanges reads.
+type changeListing struct {
+	// read, when set, names the changed paths whose content is read; any
+	// other path keeps its mode (0644 for a regular file, 0 otherwise) and
+	// no data. nil reads every changed path.
+	read func(path string) bool
+	// overLimit, when set, marks a file that does not fit the read budget
+	// (or the export's per-file bound) OverLimit, with no data, and goes
+	// on with the next one, instead of failing the whole listing. Changed
+	// tracked files are read before new ones, so a large new file cannot
+	// crowd out an edit to an existing one.
+	overLimit bool
+}
+
+// workspaceChanges is workspaceScopeChanges' listing with each change's
+// baseline blob id, through the private index file indexName under the
+// generation's tmp directory, reading at most limit bytes of new content.
+// A change's baseline blob id is kept only when the baseline holds a
+// regular file at its path (never a link's target or a submodule's commit).
+// Every failure is errScopeCheck: the caller cannot tell.
+func workspaceChanges(ctx context.Context, parent, baseline, indexName string, limit int, listing changeListing) ([]workspaceChange, error) {
 	if _, err := os.Lstat(filepath.Join(parent, "git", "info", "attributes")); !errors.Is(err, os.ErrNotExist) {
 		return nil, errScopeCheck
 	}
-	index := filepath.Join(parent, "tmp", "ai-sdlc-scope-index")
+	index := filepath.Join(parent, "tmp", indexName)
 	defer os.Remove(index)
 	if err := os.Remove(index); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, errScopeCheck
@@ -72,8 +114,7 @@ func workspaceScopeChanges(ctx context.Context, parent, baseline string) ([]proj
 	if len(fields)%2 != 0 {
 		return nil, errScopeCheck
 	}
-	var changes []project.ScopeChange
-	read := 0
+	var changes []workspaceChange
 	for i := 0; i < len(fields); i += 2 {
 		if ctx.Err() != nil {
 			return nil, errScopeCheck
@@ -84,25 +125,63 @@ func workspaceScopeChanges(ctx context.Context, parent, baseline string) ([]proj
 		if !strings.HasPrefix(fields[i], ":") || len(meta) != 5 || path == "" {
 			return nil, errScopeCheck
 		}
-		change := project.ScopeChange{Path: path}
+		change := workspaceChange{ScopeChange: project.ScopeChange{Path: path}}
 		if meta[0] != "000000" {
 			change.Before, change.BeforeMode = true, gitFileMode(meta[0])
+			if change.BeforeMode != 0 {
+				change.BaseBlob = meta[2]
+			}
 		}
 		if meta[4] == "D" {
 			change.Deleted = true
 			changes = append(changes, change)
 			continue
 		}
-		mode, data, err := scopeContent(root, path, maxScopeCheckBytes-read)
+		changes = append(changes, change)
+	}
+	// Read the content: changed tracked files first, then new ones, each in
+	// path order (Git's listing order), within limit.
+	order := make([]int, 0, len(changes))
+	for _, before := range []bool{true, false} {
+		for i, c := range changes {
+			if !c.Deleted && c.Before == before {
+				order = append(order, i)
+			}
+		}
+	}
+	read := 0
+	for _, i := range order {
+		if ctx.Err() != nil {
+			return nil, errScopeCheck
+		}
+		change := &changes[i]
+		if listing.read != nil && !listing.read(change.Path) {
+			info, err := root.Lstat(change.Path)
+			if err != nil {
+				return nil, errScopeCheck
+			}
+			if info.Mode().IsRegular() {
+				change.Mode = 0644
+			}
+			continue
+		}
+		mode, data, err := scopeContent(root, change.Path, limit-read)
+		if listing.overLimit && errors.Is(err, errOverLimit) {
+			change.Mode, change.OverLimit = 0644, true
+			continue
+		}
 		if err != nil {
 			return nil, errScopeCheck
 		}
 		read += len(data)
 		change.Mode, change.Data = mode, data
-		changes = append(changes, change)
 	}
 	return changes, nil
 }
+
+// errOverLimit is a regular file larger than the export accepts or than the
+// listing's remaining read budget.
+var errOverLimit = errors.New("changed file over the read limit")
 
 // gitFileMode is the export's mode of a Git tree mode: 0644 or 0755 for a
 // regular file, and 0 (never a publishable mode) for anything else.
@@ -120,7 +199,7 @@ func gitFileMode(mode string) uint32 {
 // them: a regular file is 0755 when its owner may execute it and 0644
 // otherwise. Anything else (a link, a nested repository) has mode 0, which no
 // publication accepts. A file larger than the export accepts, or than limit,
-// cannot be checked.
+// is errOverLimit: it cannot be checked.
 func scopeContent(root *os.Root, rel string, limit int) (uint32, []byte, error) {
 	info, err := root.Lstat(rel)
 	if err != nil {
@@ -130,7 +209,7 @@ func scopeContent(root *os.Root, rel string, limit int) (uint32, []byte, error) 
 		return 0, nil, nil
 	}
 	if info.Size() > workspacebundle.MaxFileBytes || info.Size() > int64(limit) {
-		return 0, nil, errScopeCheck
+		return 0, nil, errOverLimit
 	}
 	f, info, err := openRegular(root, rel)
 	if err != nil {
@@ -138,7 +217,7 @@ func scopeContent(root *os.Root, rel string, limit int) (uint32, []byte, error) 
 	}
 	defer f.Close()
 	if info.Size() > workspacebundle.MaxFileBytes || info.Size() > int64(limit) {
-		return 0, nil, errScopeCheck
+		return 0, nil, errOverLimit
 	}
 	data, err := io.ReadAll(io.LimitReader(f, info.Size()+1))
 	if err != nil || int64(len(data)) != info.Size() {

@@ -40,7 +40,7 @@ func TestReviewFormatRefusalIsNarrow(t *testing.T) {
 
 func TestReviewReaskPayloadAppendsOnlyTheFixedNote(t *testing.T) {
 	sent := []byte(`{"model":"m","max_tokens":64,"tool_choice":"none","tools":[{"type":"function","function":{"name":"read_file"}}],"messages":[{"role":"user","content":"a <b> & c"},{"role":"user","content":"` + ReviewFinalTurnNote + `"}]}`)
-	retry, err := reviewReaskPayload(sent)
+	retry, err := reviewReaskPayload(sent, ReviewReaskNote)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -57,7 +57,7 @@ func TestReviewReaskPayloadAppendsOnlyTheFixedNote(t *testing.T) {
 		t.Fatalf("re-ask note missing: %s", messages[2])
 	}
 	for _, bad := range []string{`{"model":"m","model":"n","messages":[{"role":"user"}]}`, `{"model":"m","messages":[]}`, `{"model":"m"}`, `[]`} {
-		if _, err = reviewReaskPayload([]byte(bad)); err == nil {
+		if _, err = reviewReaskPayload([]byte(bad), ReviewReaskNote); err == nil {
 			t.Fatal("accepted", bad)
 		}
 	}

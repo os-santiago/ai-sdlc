@@ -18,6 +18,7 @@ import (
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/enginetelemetry"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/generatortools"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/modelmailbox"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/syntaxgate"
 	"golang.org/x/sys/unix"
 )
 
@@ -335,6 +336,13 @@ func Run(ctx context.Context, assignmentDigest string) int {
 	if end.err == nil && !end.byCallBudget && p.Version == ProfileVersion && ToolsEnabled(p, a.Tools) {
 		end = buildChecked(ctx, runCtx, a, p, stop, env, prompt, started, tail, end, priorSteps, priorRuns, baseline)
 	}
+	// The syntax gate (issue #1831): a clean exit whose candidate holds a
+	// changed file that does not parse continues, at most MaxSyntaxNudges
+	// times, while the generation's budgets allow. It runs after the build
+	// check, on the generation's final edit; the final gate below decides.
+	if end.err == nil && !end.byCallBudget && !end.salvage && p.Version == ProfileVersion {
+		end = syntaxChecked(ctx, runCtx, a, p, stop, env, prompt, started, tail, end, baseline)
+	}
 	label, err := end.label, end.err
 	// SCC's original termination, for the operator log only (issue #1030):
 	// the exit codes below collapse most of it to 1 or 124. Written on every
@@ -355,11 +363,29 @@ func Run(ctx context.Context, assignmentDigest string) int {
 	}
 	monotonic, wall := time.Since(started), time.Now().Round(0).Sub(started.Round(0))
 	code := launcherExit(a, p, end, runCtx.Err() != nil, monotonic, wall)
-	// The export holds only what build_test and the build check see (issue
-	// #1099): ignored files the baseline lacks are removed before an
-	// exported exit. Generations without tools keep their workspace as is.
-	if p.Version == ProfileVersion && ToolsEnabled(p, a.Tools) {
+	// The export holds only what build_test, the build check and the
+	// syntax gate see (issues #1099 and #1831): ignored files the baseline
+	// lacks are removed before an exported exit, with or without generator
+	// tools, so the syntax gate's listing (which follows the ignore rules)
+	// is exactly the export.
+	if p.Version == ProfileVersion {
 		code = alignExport(ctx, WorkspaceDirectory, code, baseline)
+	}
+	// The final syntax gate (issue #1831), on the export as aligned: an
+	// exported exit whose candidate still holds an unparseable changed file
+	// exits SyntaxInvalidExitCode, or the budget's own syntax-refused code
+	// when a launcher budget ended the generation (issue #1865), which the
+	// controller never exports, so it never reaches verification. The
+	// termination message names the first such file and line for the
+	// operator.
+	if p.Version == ProfileVersion {
+		var finding *syntaxgate.Finding
+		if code, finding = syntaxGateExit(ctx, WorkspaceDirectory, code, baseline); finding != nil {
+			if ValidSyntaxLocation(finding.Path, finding.Line) {
+				termination.SyntaxPath, termination.SyntaxLine = finding.Path, finding.Line
+			}
+			writeSCCTermination(termination)
+		}
 	}
 	// Every run's engine self-report (issue #1670), for the controller to
 	// read after the worker terminated (workspace-transfer engine-telemetry).
@@ -935,7 +961,7 @@ func sccArguments(p Profile, prompt, stateDirectory string) []string {
 
 // launchProfile parses the projected profile for an assignment and refuses,
 // before any workspace effect, a repair the profile does not allow
-// (RepairAllowed: review repair's maxRepairs 1, and for a verification repair
+// (RepairAllowed: review repair's maxRepairs 1 or the per-kind 2, and for a verification repair
 // its own opt-in and a fenceable failure summary).
 func launchProfile(a Assignment, profileRaw []byte) (Profile, error) {
 	p, err := parseWorkloadProfile(profileRaw, a.ProfileSHA256)

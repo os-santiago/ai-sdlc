@@ -249,14 +249,16 @@ func TestHubRevisesOnlyAdmittedChangedEvents(t *testing.T) {
 	if n := hub.Publish([]flowevent.Event{later}); n != 0 || len(hub.Events()) != 2 {
 		t.Fatal("a revised event published again", n)
 	}
-	// Only refusals and stops of verification, and failed review verdicts
-	// (their findings, issue #1504), are revisable.
+	// Only refusals and stops of verification, failed review verdicts
+	// (their findings, issue #1504) and failed repair decisions (a spent
+	// repair budget, issue #1876) are revisable.
 	for _, c := range []struct {
 		stage, step, kind string
 		want              bool
 	}{{"verification", "verdict", flowevent.KindFailed, true}, {"verification", "verdict", flowevent.KindStoppedSafely, true},
 		{"verification", "verdict", flowevent.KindCompleted, false}, {"review", "verdict", flowevent.KindFailed, true}, {"review", "verdict", flowevent.KindStoppedSafely, false},
-		{"review", "verdict", flowevent.KindCompleted, false}, {"verification", "repair", flowevent.KindFailed, false}} {
+		{"review", "verdict", flowevent.KindCompleted, false}, {"verification", "repair", flowevent.KindFailed, true},
+		{"verification", "repair", flowevent.KindProgressed, false}, {"verification", "repair", flowevent.KindStoppedSafely, false}, {"generation", "repair", flowevent.KindFailed, false}} {
 		if stopVerdict(flowevent.Event{Stage: c.stage, Step: c.step, Kind: c.kind}) != c.want {
 			t.Fatal("revisable", c)
 		}

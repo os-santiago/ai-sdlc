@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"slices"
 	"time"
@@ -135,10 +136,30 @@ func (db *DB) CheckVerificationClaim(ctx context.Context, c VerificationClaim) e
 		return ErrExecution
 	}
 	var valid bool
-	if db.Pool.QueryRowContext(ctx, `SELECT state='claimed' AND claim_token=$2 AND claim_until=$3 AND claim_until>clock_timestamp() AND expires_at>clock_timestamp() FROM verification_requests WHERE id=$1`, c.ID, c.Token, c.Until).Scan(&valid) != nil || !valid {
-		return ErrExecution
+	if err := db.Pool.QueryRowContext(ctx, `SELECT state='claimed' AND claim_token=$2 AND claim_until=$3 AND claim_until>clock_timestamp() AND expires_at>clock_timestamp() FROM verification_requests WHERE id=$1`, c.ID, c.Token, c.Until).Scan(&valid); err != nil {
+		return claimReadError(err)
+	}
+	if !valid {
+		return ErrVerificationClaimLost
 	}
 	return nil
+}
+
+// ErrVerificationClaimLost reports that a verification claim is no longer
+// held: the request is not claimed under this token and lease any more, its
+// lease or its command expired, or the request is gone. Any other failure
+// (identity, connection, timeout) stays plain ErrExecution. It wraps
+// ErrExecution, so every caller that refused before still refuses; it only
+// lets the verifier name the cause of a failed renewal (issue #1861).
+var ErrVerificationClaimLost = fmt.Errorf("%w: verification claim not held", ErrExecution)
+
+// claimReadError is ErrVerificationClaimLost when a claim's row did not
+// match (no row), else ErrExecution.
+func claimReadError(err error) error {
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrVerificationClaimLost
+	}
+	return ErrExecution
 }
 
 // RenewVerificationClaim extends a still-valid claim by the original lease,
@@ -151,8 +172,8 @@ func (db *DB) RenewVerificationClaim(ctx context.Context, c VerificationClaim) (
 		return VerificationClaim{}, ErrExecution
 	}
 	renewed := c
-	if db.Pool.QueryRowContext(ctx, `UPDATE verification_requests SET claim_until=LEAST(expires_at,clock_timestamp()+interval '180 seconds') WHERE id=$1 AND claim_token=$2 AND claim_until=$3 AND state='claimed' AND claim_until>clock_timestamp() AND expires_at>clock_timestamp() RETURNING claim_until`, c.ID, c.Token, c.Until).Scan(&renewed.Until) != nil {
-		return VerificationClaim{}, ErrExecution
+	if err := db.Pool.QueryRowContext(ctx, `UPDATE verification_requests SET claim_until=LEAST(expires_at,clock_timestamp()+interval '180 seconds') WHERE id=$1 AND claim_token=$2 AND claim_until=$3 AND state='claimed' AND claim_until>clock_timestamp() AND expires_at>clock_timestamp() RETURNING claim_until`, c.ID, c.Token, c.Until).Scan(&renewed.Until); err != nil {
+		return VerificationClaim{}, claimReadError(err)
 	}
 	return renewed, nil
 }
@@ -174,14 +195,14 @@ var VerificationDecisions = []string{"incomplete-evidence", "invalid-delta", "ha
 	project.OutOfPublicationScope, project.DeltaTooLarge, project.AlreadySatisfied, project.ModuleMismatch}
 
 // VerificationInfrastructureDecisions is the closed set of decide reasons an
-// uncertain stop may record (verification_stops.decision, migrations 0069
-// and 0074, issues #1092 and #1303): the repository-tests infrastructure
-// outcomes, which stop the
+// uncertain stop may record (verification_stops.decision, migrations 0069,
+// 0074 and 0108, issues #1092, #1303 and #1852): the repository-tests
+// infrastructure outcomes and the verification window, which stop the
 // verification without refusing the candidate. verificationflow keeps the
 // same set (repositorytests.InfrastructureReason) and a test holds them
 // equal. None of them is ever recorded with a refusal, and no refusal
 // decision is ever recorded with an uncertain stop.
-var VerificationInfrastructureDecisions = []string{project.CandidateDependenciesUnavailable, project.VerificationTimeout, project.VerificationOutOfMemory}
+var VerificationInfrastructureDecisions = []string{project.CandidateDependenciesUnavailable, project.VerificationTimeout, project.VerificationOutOfMemory, project.VerificationWindow}
 
 // verificationStopDecision reports whether a stop with reason may record
 // decision: none, a refusal's decision on "comparison-failed", or an
@@ -349,10 +370,11 @@ func verificationStopReason(reason string) bool {
 	return false
 }
 
-// VerificationFailureReason is the only refusal whose failure summary
-// carries detail. A missing-tests or publication scope refusal
-// (repair.FixedFeedbackRefusal) records a failure record too, with an empty summary, but only on an
-// installation that enables verification repair
+// VerificationFailureReason is the refusal whose failure summary carries
+// test and compiler detail. A "candidate-analysis" refusal
+// (repair.AnalysisRefusal) records an analysis summary, and a missing-tests
+// or publication scope refusal (repair.FixedFeedbackRefusal) an empty one,
+// but only on an installation that enables verification repair
 // (StopVerificationWithRepairableFailure).
 const VerificationFailureReason = "candidate-failed"
 
@@ -360,7 +382,8 @@ const VerificationFailureReason = "candidate-failed"
 // "reason" member; verificationflow.FailureRecord owns the full shape and
 // its consumers parse it). The store stays agnostic of the rest: a record
 // that names no reason is a "candidate-failed" one, as before schema 55, and
-// only repairable admits the missing-tests reasons.
+// only repairable admits the fixed-feedback reasons and "candidate-analysis"
+// (schema 111, issue #1872).
 func failureRecordReason(record []byte, repairable bool) (string, bool) {
 	var r struct {
 		Reason *string `json:"reason"`
@@ -371,7 +394,7 @@ func failureRecordReason(record []byte, repairable bool) (string, bool) {
 	if r.Reason == nil {
 		return VerificationFailureReason, true
 	}
-	return *r.Reason, *r.Reason == VerificationFailureReason || (repairable && repair.FixedFeedbackRefusal(*r.Reason))
+	return *r.Reason, *r.Reason == VerificationFailureReason || (repairable && (repair.FixedFeedbackRefusal(*r.Reason) || *r.Reason == repair.AnalysisRefusal))
 }
 
 // StopVerificationWithFailure records a refusal ("comparison-failed") and its

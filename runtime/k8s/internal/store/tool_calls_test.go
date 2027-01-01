@@ -208,8 +208,16 @@ func TestExecutionRecoveryAbandonsStartedToolCalls(t *testing.T) {
 		if _, err := db.Pool.Exec(ending, request); err != nil {
 			t.Fatal(err)
 		}
-		if err := worker.ExpireExecutionClaims(ctx); err != nil {
-			t.Fatal(err)
+		// Recovery takes at most 32 requests per pass and the package's
+		// tests share one database, so other tests' stopped requests can
+		// fill a pass; the reconciler drains them over passes, as here.
+		for pass := 0; pass < 20; pass++ {
+			if err := worker.ExpireExecutionClaims(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if state, _ := toolCallState(t, db, a.ID, 2); state != "started" {
+				break
+			}
 		}
 		if state, finished := toolCallState(t, db, a.ID, 2); state != "abandoned" || !finished {
 			t.Fatal("started tool call not abandoned", ending, state)

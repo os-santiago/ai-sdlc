@@ -117,10 +117,26 @@ func candidateStopped(e error) string {
 	if trace := execution.GenerationTraceDiagnostic(e); trace != "" {
 		line += " trace=" + trace
 	}
+	// A step-budget or livelock run that left no change after reading only
+	// names that (#1845), with its repeated identical reads when known: a
+	// fixed name and an integer, from the trace's counts.
+	if rereads, ok := execution.GenerationExplorationDiagnostic(e); ok {
+		line += " noProgress=" + execution.ExplorationBudgetStop
+		if rereads >= 0 {
+			line += " rereads=" + strconv.Itoa(rereads)
+		}
+	}
 	// An initial generation that proposed no change names why, from a fixed
 	// cause set, with bounded counts and no model text (#1331).
 	if cause, counts, ok := execution.NoChangeDiagnostic(e); ok {
 		line += " noChange=" + cause + " noChangeCounts=" + counts
+	}
+	// A generation-syntax stop (or an engine-budget-seconds or
+	// engine-budget-steps stop, #1865) names the first unparseable changed
+	// file and its line, from the launcher's termination record (#1831): a clean
+	// repository path and an integer, never source text or a parser message.
+	if path, syntaxLine, ok := execution.GenerationSyntaxDiagnostic(e); ok {
+		line += " syntaxFile=" + path + " syntaxLine=" + strconv.Itoa(syntaxLine)
 	}
 	// A worker exit names SCC's original termination, which the launcher's
 	// code can collapse to 1 or 124 (#1030): a bounded label and a flag.

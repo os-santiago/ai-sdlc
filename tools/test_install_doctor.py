@@ -755,6 +755,31 @@ class DoctorTests(unittest.TestCase):
         _, checks = self.diagnose()
         self.assertEqual((checks['delivery']['status'], checks['delivery']['reason']), ('warn', 'production-not-deployed'))
 
+    def test_a_manifest_without_a_junit_report_warns_that_verification_repair_is_disabled(self):
+        _, checks = self.diagnose()
+        self.assertNotIn('verification-repair', checks)
+        manifest = {'verification': {'result': {'exitCode': True}}}
+        self.record['verificationRepairEnabled'] = True
+        report, checks = self.diagnose(manifest=manifest)
+        found = checks['verification-repair']
+        self.assertEqual((found['status'], found['reason']), ('warn', 'verification-repair-no-test-report'))
+        self.assertTrue(found['detail']['verificationRepairEnabled'])
+        self.assertIn('no-test-report', found['detail']['reason'])
+        self.assertIn('junitPath', found['remedy'])
+        self.assertTrue(report['healthy'])
+        manifest['verification']['result']['junitPath'] = 'ai-sdlc-junit.xml'
+        _, checks = self.diagnose(manifest=manifest)
+        self.assertEqual((checks['verification-repair']['status'], checks['verification-repair']['reason'],
+                          checks['verification-repair']['detail']['junitPath']),
+                         ('ok', 'verification-repair-test-report', 'ai-sdlc-junit.xml'))
+        self.assertReadOnly()
+
+    def test_the_manifest_check_runs_on_platforms_the_doctor_does_not_inspect(self):
+        self.record['platform'] = 'openshift'
+        _, checks = self.diagnose(manifest={'verification': {'result': {'exitCode': True}}})
+        self.assertEqual(checks['verification-repair']['reason'], 'verification-repair-no-test-report')
+        self.assertFalse(checks['verification-repair']['detail']['verificationRepairEnabled'])
+
     def test_production_url_unset_is_classified_with_the_installer_rule(self):
         console = next(d for d in self.cluster[install.NAMESPACE] if d['metadata']['name'] == install.CONSOLE_SERVICE)
         console['spec']['template']['spec']['containers'][0].pop('env')

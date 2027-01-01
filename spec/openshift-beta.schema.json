@@ -363,6 +363,12 @@
         "verificationRepair": {
           "type": "boolean"
         },
+        "repairBudget": {
+          "type": "string",
+          "pattern": "^(shared|per-kind)$",
+          "maxLength": 8,
+          "description": "--repair-budget: per-kind allows one verification repair and one review repair per issue, shared one repair of either kind (docs/operations/verification-repair.md#repair-budgets); requires verificationRepair; omitted: per-kind on a first installation, and an existing installation keeps its recorded budget"
+        },
         "admissionFeedback": {
           "type": "boolean",
           "description": "Post one fixed-template comment on an issue that admission did not start (for example a missing ## Acceptance criteria section), naming the fix (docs/operations/admission-feedback.md). Defaults to true when install.publication is true; set false to opt out. Requires publication: the comment is written with the publication credential, which must report the repo (or public_repo) scope."

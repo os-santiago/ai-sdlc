@@ -127,7 +127,9 @@ attempt stopped before its worker exited:
 - **Budget.**
   - `launcher_budget` is the launcher's authoritative inference from the
     worker exit code: exit 25 is `steps`, exit 26 is `seconds`, anything
-    else is `none`.
+    else is `none`. A budget run whose final candidate the syntax gate
+    refused keeps its budget: exit 31 is `steps` and exit 30 is `seconds`
+    (issue #1865; before, such a run exited 29 and read `none`).
   - `budget_agreement` is `agree`, `disagree` or `unknown`. It only records
     whether the engine's `budget_kind` agreed with the launcher's inference.
     An engine exit 22 whose reported budget kind is `none` is `unknown`.

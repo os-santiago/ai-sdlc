@@ -46,6 +46,37 @@ type Summary struct {
 	// cut: beyond a count, length or size bound, with a byte outside the
 	// allowed charset, or carrying a secret.
 	Truncated bool `json:"truncated"`
+	// AnalysisFailures is the detail of a "candidate-analysis" refusal
+	// (issue #1872): each analysis command that passed on the base and
+	// failed on the candidate, with its exit code and the locations its tool
+	// reported in files the candidate changed. A summary that has it has no
+	// other entry (Valid). Omitted from JSON when empty, so every other
+	// summary encodes, decodes and compares byte for byte as before.
+	AnalysisFailures []AnalysisFailure `json:"analysisFailures,omitempty"`
+}
+
+// AnalysisFailure is one failed analysis command of a "candidate-analysis"
+// refusal: Command is its index in the reviewed manifest's
+// verification.analysis.commands (never repository text), ExitCode its exit
+// code on the candidate, and Findings the locations its tool reported, in
+// output order, empty when the tool is not a known one or its output could
+// not be read.
+type AnalysisFailure struct {
+	Command  int               `json:"command"`
+	ExitCode int               `json:"exitCode"`
+	Findings []AnalysisFinding `json:"findings"`
+}
+
+// AnalysisFinding is one location an analysis tool reported: a clean
+// relative path, its line and column (0 when the tool gave none) and the
+// tool's rule code (empty when the tool prints none, for example go vet).
+// Line 0, with column 0 and no code, is a whole-file finding: a formatter
+// would reformat the file. It never holds the tool's message.
+type AnalysisFinding struct {
+	Path   string `json:"path"`
+	Line   int    `json:"line"`
+	Column int    `json:"column"`
+	Code   string `json:"code,omitempty"`
 }
 
 // Location is a compiler error's file and position, with its bounded
@@ -96,6 +127,14 @@ const (
 	// bytes, so Fit can always reach it by dropping messages (test failure
 	// messages first).
 	MaxEncodedBytes = 3072
+	// MaxAnalysisFailures bounds the failed analysis commands of a summary:
+	// every command of a manifest (project.MaxAnalysisCommands; a test holds
+	// them equal). MaxAnalysisFindings bounds the findings of a summary
+	// together, and those of one runner result line.
+	MaxAnalysisFailures = 4
+	MaxAnalysisFindings = 8
+	// MaxAnalysisExitCode is the largest exit code a process reports.
+	MaxAnalysisExitCode = 255
 )
 
 var (
@@ -112,7 +151,55 @@ var (
 	// ("List<String>"); every consumer JSON-quotes the message, which
 	// escapes them.
 	message = regexp.MustCompile(`^[A-Za-z0-9_.,:;$()\[\]{}'"#=+*/!?@%|^~<>-]+( [A-Za-z0-9_.,:;$()\[\]{}'"#=+*/!?@%|^~<>-]+)*$`)
+	// analysisCode is the union of the known tools' rule code patterns
+	// (repositorytests checks the tool's own): ruff's "F401" or "PLR0913",
+	// golangci-lint's linter name ("errcheck"). Letters and digits only.
+	analysisCode = regexp.MustCompile(`^(?:[A-Z]{1,5}[0-9]{1,4}|[a-z][a-z0-9]{1,31})$`)
 )
+
+// ValidAnalysisCode reports whether a rule code has a known tool's shape.
+func ValidAnalysisCode(s string) bool { return analysisCode.MatchString(s) }
+
+// ValidAnalysisFinding reports whether a finding is a valid location (a
+// clean relative path with bounded positions) with a code of a known shape
+// or none, or a whole-file finding (line, column and code all empty).
+func ValidAnalysisFinding(f AnalysisFinding) bool {
+	if f.Line == 0 {
+		return f.Column == 0 && f.Code == "" && ValidLocation(Location{Path: f.Path, Line: 1})
+	}
+	return ValidLocation(Location{Path: f.Path, Line: f.Line, Column: f.Column}) && (f.Code == "" || ValidAnalysisCode(f.Code))
+}
+
+// ValidAnalysisFailures checks failed analysis commands: at most
+// MaxAnalysisFailures, by strictly increasing command index below
+// MaxAnalysisFailures, each with a failing exit code (1-255) and valid,
+// unique, non-credential-shaped findings, at most MaxAnalysisFindings
+// together.
+func ValidAnalysisFailures(failures []AnalysisFailure) bool {
+	if len(failures) > MaxAnalysisFailures {
+		return false
+	}
+	findings := 0
+	for i, a := range failures {
+		if a.Command < 0 || a.Command >= MaxAnalysisFailures || (i > 0 && failures[i-1].Command >= a.Command) ||
+			a.ExitCode < 1 || a.ExitCode > MaxAnalysisExitCode || a.Findings == nil {
+			return false
+		}
+		seen := map[AnalysisFinding]bool{}
+		for _, f := range a.Findings {
+			if !ValidAnalysisFinding(f) || seen[f] || CredentialShaped(f.Path) {
+				return false
+			}
+			seen[f] = true
+		}
+		findings += len(a.Findings)
+	}
+	return findings <= MaxAnalysisFindings
+}
+
+// HasAnalysis reports whether s is the summary of a "candidate-analysis"
+// refusal: it lists failed analysis commands.
+func HasAnalysis(s Summary) bool { return len(s.AnalysisFailures) > 0 }
 
 // ValidMessage reports whether a non-empty compiler message has the allowed
 // charset and length.
@@ -283,6 +370,12 @@ func CredentialShaped(entry string) bool { return secretscan.Redact(entry) != en
 // distinct failing test in FailingTests order, the charsets, no
 // credential-shaped entry or message, and the encoded size bound.
 func Valid(s Summary) bool {
+	if s.AnalysisFailures != nil && (len(s.AnalysisFailures) == 0 || !ValidAnalysisFailures(s.AnalysisFailures) ||
+		len(s.FailingTests) != 0 || len(s.CompilerErrors) != 0 || len(s.FailureMessages) != 0 || s.MissingDependencies) {
+		// An analysis summary holds nothing else: a candidate-analysis
+		// refusal is decided only after every test rule passed.
+		return false
+	}
 	if s.FailingTests == nil || s.CompilerErrors == nil || len(s.FailingTests) > MaxFailingTests || len(s.CompilerErrors) > MaxCompilerErrors {
 		return false
 	}
@@ -327,5 +420,6 @@ func Empty() Summary { return Summary{FailingTests: []string{}, CompilerErrors: 
 
 // IsEmpty reports whether s is exactly Empty.
 func IsEmpty(s Summary) bool {
-	return s.FailingTests != nil && s.CompilerErrors != nil && len(s.FailingTests) == 0 && len(s.CompilerErrors) == 0 && len(s.FailureMessages) == 0 && !s.MissingDependencies && !s.Truncated
+	return s.FailingTests != nil && s.CompilerErrors != nil && len(s.FailingTests) == 0 && len(s.CompilerErrors) == 0 && len(s.FailureMessages) == 0 && !s.MissingDependencies && !s.Truncated &&
+		len(s.AnalysisFailures) == 0
 }

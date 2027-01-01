@@ -442,11 +442,13 @@ func stationOf(e flowevent.Event, repairChild bool) string {
 			return "repair"
 		}
 		return "generation"
-	case "verification":
+	case "verification", "review":
+		// A repair decision on a refusal (a review one names a spent repair
+		// budget, issue #1876) is the repair station's.
 		if e.Step == "repair" {
 			return "repair"
 		}
-		return "verification"
+		return e.Stage
 	}
 	return e.Stage
 }
@@ -801,7 +803,7 @@ func classify(lane string, events []flowevent.Event) FactoryFlow {
 				f.Interruptions++
 				break
 			}
-			if e.Stage == "verification" && e.Step == "repair" && stop != nil && stop.Stage == "verification" && stop.Step == "verdict" {
+			if (e.Stage == "verification" || e.Stage == "review") && e.Step == "repair" && stop != nil && stop.Stage == e.Stage && stop.Step == "verdict" {
 				trigger = stop
 			} else if stop != nil {
 				f.Interruptions++
@@ -1764,11 +1766,33 @@ func noChangeOf(f FactoryFlow, lane []flowevent.Event) *FactoryNoChange {
 // the criteria and findings attributes of the review verdict that decided
 // it, or nil when it carries none or they do not parse.
 func reviewFindingsOf(f FactoryFlow, lane []flowevent.Event) *FactoryReviewFindings {
-	if f.Outcome != OutcomeFailed || f.Station != "review" {
+	if f.Outcome != OutcomeFailed {
+		return nil
+	}
+	decided := f.Decided.ID
+	if f.Station == "repair" && f.Decided.Stage == "review" && f.Decided.Step == "repair" {
+		// A review refusal whose repair budget was spent (issue #1876)
+		// ends at its repair decision; the findings are the failed review
+		// verdict of the same work item and attempt it follows (another
+		// work item of the issue may share the attempt number).
+		decided = ""
+		item := ""
+		for _, e := range lane {
+			if e.ID == f.Decided.ID {
+				item = e.WorkItem
+			}
+		}
+		for _, e := range lane {
+			if item != "" && e.WorkItem == item && e.Stage == "review" && e.Step == "verdict" && e.Kind == flowevent.KindFailed &&
+				e.Attempt == f.Decided.Attempt && !e.Time.After(f.Decided.Time) {
+				decided = e.ID
+			}
+		}
+	} else if f.Station != "review" {
 		return nil
 	}
 	for _, e := range lane {
-		if e.ID != f.Decided.ID || e.Stage != "review" || e.Step != "verdict" || e.Kind != flowevent.KindFailed {
+		if decided == "" || e.ID != decided || e.Stage != "review" || e.Step != "verdict" || e.Kind != flowevent.KindFailed {
 			continue
 		}
 		return parseReviewFindings(e.Attributes["criteria"], e.Attributes["findings"])

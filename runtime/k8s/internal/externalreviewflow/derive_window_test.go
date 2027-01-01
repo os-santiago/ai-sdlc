@@ -21,7 +21,7 @@ func TestChildExpiry(t *testing.T) {
 	plain := tools
 	plain.Tools = nil
 	spec := &generatortools.Spec{Tools: []generatortools.Tool{{Name: "build_test", Kind: "maven-build-test", Targets: []string{"m"}}}}
-	full := execution.RepairExpiry(now, 900, 0)
+	full := execution.RepairExpiry(now, 900, 0, 0)
 	at := func(d time.Duration) int64 { return now.Add(d).UnixMilli() }
 	// The claim's 260 s overhead (readiness, launcher start and the capture
 	// margin) plus 420 s for one 240 s run and the 180 s reserve.
@@ -44,7 +44,7 @@ func TestChildExpiry(t *testing.T) {
 		{"no repository tools short", tools, nil, at(time.Second), at(time.Second), true},
 		{"no repository tools ended", tools, nil, at(0), 0, false},
 	} {
-		got, ok := childExpiry(now, c.deadline, c.profile, c.tools, 0)
+		got, ok := childExpiry(now, c.deadline, c.profile, c.tools, 0, 0)
 		if got != c.want || ok != c.ok {
 			t.Fatal(c.name, got, ok, c.want, c.ok)
 		}
@@ -75,5 +75,25 @@ func TestDeriveExpiryReadsTheBoundManifestTools(t *testing.T) {
 	project.SetInstalled(&plain)
 	if got, ok := deriveExpiry(now, short, profile, plain.Repository, plain.Digest()); !ok || got != short {
 		t.Fatal("short window refused for a repository without CI tools", got, ok)
+	}
+}
+
+// Issue #1852: a child's window carries the bound manifest's verification
+// budget (its longest run's deadline), so its verification runs get the same
+// room as an original attempt's.
+func TestDeriveExpiryCarriesTheVerificationBudget(t *testing.T) {
+	t.Cleanup(func() { project.SetInstalled(nil) })
+	now := time.UnixMilli(1_800_000_000_000)
+	profile := executor.Profile{Version: executor.ProfileVersion, MaxSeconds: 600, CallSeconds: 300}
+	m := project.Manifest{Version: project.ManifestVersion, Repository: "fixture/product", BaseBranch: "main",
+		Verification: &project.Verification{Image: "registry.example/go@sha256:" + strings.Repeat("a", 64), Command: []string{"go", "test", "./..."},
+			TimeoutSeconds: 600, CPU: "2", Memory: "1Gi", EphemeralStorage: "1Gi", Network: "none", Result: project.Result{ExitCode: true},
+			Repeat: 2, TestGlobs: []string{"**/*_test.go"}}}
+	project.SetInstalled(&m)
+	far := now.Add(2 * time.Hour).UnixMilli()
+	got, ok := deriveExpiry(now, far, profile, m.Repository, m.Digest())
+	want := now.Add(execution.CommandWindow(600, 0, m.Verification.LongestRunSeconds())).UnixMilli()
+	if !ok || got != want || m.Verification.LongestRunSeconds() != 1800 || time.UnixMilli(got).Sub(now) != 52*time.Minute+20*time.Second {
+		t.Fatal("child window without the verification budget", time.UnixMilli(got).Sub(now), ok)
 	}
 }

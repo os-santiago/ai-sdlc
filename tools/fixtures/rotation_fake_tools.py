@@ -9,6 +9,7 @@ stdin, which may carry a connection) is appended to the document's log, so a
 test can check that no Secret value ever reaches an argument.
 """
 import base64
+import copy
 import fcntl
 import hashlib
 import json
@@ -38,10 +39,59 @@ def strip(args, flags):
     return result
 
 
+# The namespaced stores of other namespaces are keyed by the singular kind
+# (state['namespaces'][ns][kind][name]); a request may name the plural and
+# its API group (cronjobs.batch, #1757 S8b).
+SINGULAR = {'cronjobs': 'cronjob', 'configmaps': 'configmap', 'tasks': 'task', 'pipelines': 'pipeline',
+            'networkpolicies': 'networkpolicy', 'serviceaccounts': 'serviceaccount', 'roles': 'role',
+            'rolebindings': 'rolebinding'}
+
+
+def store_kind(word):
+    word = word.split('.')[0]
+    return SINGULAR.get(word, word)
+
+
 def kubectl(state, args):
     args = strip(args, {'--kubeconfig', '--context', '--request-timeout'})
-    if args[:2] == ['get', 'namespace']:
+    if args[:2] == ['get', 'namespace'] and 'kube-system' in args:
         return state['uid']
+    if args[:2] == ['get', 'namespace']:
+        resource = state.get('namespaceObjects', {}).get(args[2])
+        return json.dumps(resource) if resource is not None else ''
+    if args[:2] == ['delete', '--raw']:
+        # A UID-preconditioned delete (#1757 S8b): /api(s)/.../namespaces/NS/PLURAL/NAME or /api/v1/namespaces/NAME.
+        path = args[2]
+        body = json.loads(sys.stdin.read())
+        wanted = (body.get('preconditions') or {}).get('uid')  # the real API deletes without one
+        parts = path.strip('/').split('/')
+        if parts[-2] == 'namespaces':
+            found = state.get('namespaceObjects', {}).get(parts[-1])
+            container, key = state.get('namespaceObjects', {}), parts[-1]
+        else:
+            namespace, plural, name = parts[-3], parts[-2], parts[-1]
+            container = state.get('namespaces', {}).get(namespace, {}).get(store_kind(plural), {})
+            found, key = container.get(name), name
+        state.setdefault('deletes', []).append(path)
+        if found is None:
+            sys.stderr.write('Error from server (NotFound): not found\n')
+            raise SystemExit(1)
+        if wanted is not None and found['metadata'].get('uid') != wanted:
+            sys.stderr.write('Error from server (Conflict): Precondition failed: UID in precondition\n')
+            raise SystemExit(1)
+        del container[key]
+        if parts[-2] == 'namespaces':
+            # Kubernetes cascades a Namespace's deletion to everything in it,
+            # labelled, journaled or not.
+            state.get('namespaces', {}).pop(key, None)
+        return ''
+    if args[0] == 'get' and '-l' in args:
+        namespace = args[args.index('-n') + 1]
+        key, value = args[args.index('-l') + 1].split('=', 1)
+        words = [a for a in strip(args, {'-n', '-o', '-l'}) if a != '--ignore-not-found']
+        items = [item for item in state.get('namespaces', {}).get(namespace, {}).get(store_kind(words[1]), {}).values()
+                 if (item['metadata'].get('labels') or {}).get(key) == value]
+        return json.dumps({'items': items})
     if args[0] == 'get':
         namespace = args[args.index('-n') + 1] if '-n' in args else NAMESPACE
         words = [a for a in strip(args, {'-n', '-o'}) if a != '--ignore-not-found']
@@ -51,7 +101,7 @@ def kubectl(state, args):
             return json.dumps({'items': list(state[store].values())})
         kind, name = words[1], words[2]
         if namespace != NAMESPACE:
-            resource = state.get('namespaces', {}).get(namespace, {}).get(kind, {}).get(name)
+            resource = state.get('namespaces', {}).get(namespace, {}).get(store_kind(kind), {}).get(name)
             return json.dumps(resource) if resource is not None else ''
         store = {'configmap': 'configmaps', 'secret': 'secrets', 'deployment': 'deployments', 'pod': 'pods'}[kind]
         resource = state[store].get(name)
@@ -282,7 +332,9 @@ def podman(state, args):
             sys.stderr.write('Error: repository disconnect denied: served\n')
             raise SystemExit(1)
         busy = database.get('busy', {}).get(repository, {})
-        if any(count for name, count in busy.items() if name != 'awaitingMerge'):
+        # The queued generations (outbox) are stopped before the check, as
+        # the store does; only the rest is work in flight.
+        if any(count for name, count in busy.items() if name not in ('awaitingMerge', 'outbox')):
             sys.stderr.write('Error: repository disconnect denied: busy\n')
             raise SystemExit(1)
         ended = database.setdefault('work', {}).pop(repository, {'workItems': 0, 'executions': 0, 'strandings': 0,
@@ -350,6 +402,12 @@ def podman(state, args):
                            'connections': list(reversed(database.get('connections', [])))[:20]})
     if operation in ('inspect-repository-allowlist', 'record-repository-allowlist'):
         return allowlist(database, operation, request)
+    if operation in HOME_FIELDS:
+        if set(request) != HOME_FIELDS[operation]:
+            raise SystemExit('unexpected ' + operation + ' request')
+        if 'homeCalls' in state:  # recorded only when a test asks
+            state['homeCalls'].append(operation)
+        return json.dumps(home_store(database, operation, request))
     raise SystemExit('unexpected podman call')
 
 
@@ -480,11 +538,11 @@ def served_connection(database):
 
 
 def plan_record(database, digest):
-    return next((plan for plan in database.setdefault('connectPlans', []) if plan['planDigest'] == digest), None)
+    return next((plan for plan in database.get('connectPlans', []) if plan['planDigest'] == digest), None)
 
 
 def active_plan(database):
-    return next((plan for plan in database.setdefault('connectPlans', []) if plan['state'] == 'active'), None)
+    return next((plan for plan in database.get('connectPlans', []) if plan['state'] == 'active'), None)
 
 
 def served_view(row):
@@ -516,6 +574,9 @@ def connect_store(state, database, operation, request):
                 'unboundCurrent': bool(plan is not None and served is not None
                                        and served['id'] == plan['unboundConnectionID'])}
     if operation == 'register-connect-plan':
+        if any(plan['state'] == 'active' for plan in database.get('home', {}).get('plans', [])):
+            # store.RegisterConnectPlan (#1757 S8a C6): not while a set-home plan is active.
+            refuse('repository connect denied', 'home-plan-active')
         plan = plan_record(database, request['planDigest'])
         if plan is not None:
             if (plan['source'], plan['target']) != (request['source'], request['target']):
@@ -535,7 +596,7 @@ def connect_store(state, database, operation, request):
                 'state': 'active', 'connectionID': '', 'actor': CONNECT_ACTOR,
                 'reason': 'repository connect ' + request['target'] + ' plan ' + request['planDigest'][:16],
                 'createdAt': '2026-12-26T10:00:00Z', 'updatedAt': '2026-12-26T10:00:00Z'}
-        database['connectPlans'].append(plan)
+        database.setdefault('connectPlans', []).append(plan)
         return {'version': 'ai-sdlc.repository-connect-plan/v1', 'plan': plan}
     if operation == 'abort-connect-plan':
         plan = plan_record(database, request['planDigest'])
@@ -602,6 +663,170 @@ def connect_report(row, frozen, request, recovered):
             'repository': row['repository'], 'authorityRevision': row['authorityRevision'],
             'frozenRevision': revision(request['frozenPolicyJSON']), 'projectSHA256': row['projectSHA256'],
             'intakeDigest': row['intakeDigest'], 'recovered': recovered}
+
+
+# --- the repository home (#1757 S8a, migrator repository_home.go) ---------------
+
+HOME_FIELDS = {'inspect-repository-home': {'databaseURL', 'planDigest'},
+               'record-home-genesis': {'databaseURL', 'repository', 'optionsDigest', 'connectionID', 'actor', 'reason'},
+               'register-home-plan': {'databaseURL', 'planDigest', 'target', 'actor'},
+               'abort-home-plan': {'databaseURL', 'planDigest'},
+               'set-repository-home': {'databaseURL', 'planDigest', 'manifestSHA256', 'optionsDigest'}}
+HOME_PREFIX = {'inspect-repository-home': 'repository home inspection denied',
+               'record-home-genesis': 'repository home genesis denied',
+               'register-home-plan': 'repository home plan registration denied',
+               'abort-home-plan': 'repository home plan abort denied', 'set-repository-home': 'repository set-home denied'}
+
+
+def home_digest(revision):
+    return hashlib.sha256('\n'.join(['ai-sdlc.repository-home/v1', str(revision['epoch']), revision['repository'],
+                                     revision['kind'], revision.get('planDigest', ''), revision['optionsDigest'],
+                                     revision.get('connectionID', ''), revision['previousDigest'], revision['actor'],
+                                     revision['reason']]).encode()).hexdigest()
+
+
+def home_store(database, operation, request):
+    """home_store_effects, leaving no empty database['home'] behind a read
+    (a refusal test compares the whole document)."""
+    if operation == 'inspect-repository-home':
+        # Read-only: no row id, list or chain is written by an inspection.
+        return home_store_effects(copy.deepcopy(database), operation, request)
+    present = 'home' in database
+    try:
+        return home_store_effects(database, operation, request)
+    finally:
+        if not present and database.get('home') == {'revisions': [], 'plans': []}:
+            database.pop('home')
+
+
+def home_store_effects(database, operation, request):
+    """The home chain and set-home plans (store S8a) over database['home']
+    ({'revisions': [...], 'plans': [...]}): the refusals and admission
+    rules the store applies (its tests keep them). database['homeFail'] =
+    {operation: suffix} injects one: 'unknown' is a migrator that predates
+    0105, '' a refusal without a suffix."""
+    injected = database.get('homeFail', {}).get(operation)
+    if injected == 'unknown':
+        sys.stderr.write('2026/12/27 10:00:00 unknown migrator operation\n')
+        raise SystemExit(1)
+    if injected is not None:
+        refuse(HOME_PREFIX[operation], injected)
+    home = database.setdefault('home', {'revisions': [], 'plans': []})
+    revisions, plans = home.setdefault('revisions', []), home.setdefault('plans', [])
+    head = revisions[-1] if revisions else None
+    served = served_connection(database)
+    connect_active = active_plan(database) is not None
+    active = next((plan for plan in plans if plan['state'] == 'active'), None)
+
+    def plan_of(digest):
+        return next((plan for plan in plans if plan['planDigest'] == digest), None)
+    if operation == 'inspect-repository-home':
+        return {'version': 'ai-sdlc.repository-home-inspection/v1', 'chain': 'present' if head else 'none', 'head': head,
+                'plan': plan_of(request['planDigest']) if request['planDigest'] else None, 'active': active,
+                'connectPlanActive': connect_active, 'served': served_view(served)}
+    if operation == 'record-home-genesis':
+        prefix = HOME_PREFIX[operation]
+        if head is not None:
+            if (head['epoch'] == 1 and head['repository'] == request['repository']
+                    and head.get('connectionID', '') == request['connectionID']
+                    and head['optionsDigest'] == request['optionsDigest']):
+                return {'version': 'ai-sdlc.repository-home-revision/v1', 'revision': head}
+            refuse(prefix, 'chain-exists')
+        if EVALUATION.match(request['repository']):
+            refuse(prefix, 'evaluation-home')
+        if connect_active:
+            refuse(prefix, 'connect-plan-active')
+        if request['connectionID'] == '':
+            if database.get('connections'):
+                refuse(prefix, 'home-unverified')
+        elif (served is None or served['id'] != request['connectionID'] or served.get('state', 'connected') != 'connected'
+              or served['repository'].lower() != request['repository'].lower()):
+            refuse(prefix, 'home-unverified')
+        revision = {'epoch': 1, 'repository': request['repository'], 'kind': 'genesis', 'optionsDigest': request['optionsDigest'],
+                    'connectionID': request['connectionID'], 'previousDigest': '0' * 64, 'actor': request['actor'],
+                    'reason': request['reason'], 'at': '2026-12-27T10:00:00Z'}
+        if not request['connectionID']:
+            revision.pop('connectionID')
+        revision['digest'] = home_digest(revision)
+        revisions.append(revision)
+        return {'version': 'ai-sdlc.repository-home-revision/v1', 'revision': revision}
+    if operation == 'register-home-plan':
+        prefix = HOME_PREFIX[operation]
+        if head is None:
+            refuse(prefix, 'no-chain')
+        existing = plan_of(request['planDigest'])
+        if existing is not None:
+            if existing['target'] != request['target']:
+                refuse(prefix, 'plan-mismatch')
+            if existing['state'] != 'active':
+                refuse(prefix, 'plan-' + existing['state'])
+            return {'version': 'ai-sdlc.repository-home-plan/v1', 'plan': existing}
+        if request['target'].lower() == head['repository'].lower():
+            refuse(prefix, 'already-home')
+        if EVALUATION.match(request['target']):
+            refuse(prefix, 'evaluation-home')
+        if connect_active:
+            refuse(prefix, 'connect-plan-active')
+        if active is not None:
+            refuse(prefix, 'other-active')
+        if (served is None or served.get('state', 'connected') != 'connected'
+                or served['repository'].lower() != request['target'].lower()):
+            refuse(prefix, 'not-served')
+        plan = {'planDigest': request['planDigest'], 'sourceHome': head['repository'], 'target': request['target'],
+                'headDigest': head['digest'], 'connectionID': served['id'], 'state': 'active', 'actor': request['actor'],
+                'reason': 'repository set-home ' + request['target'] + ' plan ' + request['planDigest'][:16],
+                'createdAt': '2026-12-27T10:00:00Z', 'updatedAt': '2026-12-27T10:00:00Z'}
+        plans.append(plan)
+        return {'version': 'ai-sdlc.repository-home-plan/v1', 'plan': plan}
+    if operation == 'abort-home-plan':
+        prefix = HOME_PREFIX[operation]
+        plan = plan_of(request['planDigest'])
+        if plan is None:
+            refuse(prefix, 'plan-unknown')
+        if plan['state'] == 'done':
+            refuse(prefix, 'plan-done')
+        plan.update(state='aborted', updatedAt='2026-12-27T10:05:00Z')
+        return {'version': 'ai-sdlc.repository-home-plan/v1', 'plan': plan}
+    # set-repository-home
+    prefix = HOME_PREFIX[operation]
+    plan = plan_of(request['planDigest'])
+    if plan is None:
+        refuse(prefix, 'plan-unknown')
+    if plan['state'] == 'aborted':
+        refuse(prefix, 'plan-aborted')
+    if plan['state'] == 'done':
+        revision = next(item for item in revisions if item.get('planDigest') == plan['planDigest'])
+        if revision['optionsDigest'] != request['optionsDigest']:
+            refuse(prefix, 'plan-done')
+        return {'version': 'ai-sdlc.repository-home-revision/v1', 'revision': revision}
+    if head['digest'] != plan['headDigest']:
+        refuse(prefix, 'home-changed')
+    if served is None or served['id'] != plan['connectionID'] or served.get('state', 'connected') != 'connected':
+        refuse(prefix, 'not-served')
+    allowlist_ = database.get('allowlist', [])
+    entries = json.loads(allowlist_[-1]['document'])['entries'] if allowlist_ else []
+    entry = next((item for item in entries if item['repository'].lower() == plan['target'].lower()), None)
+    if entry is None:
+        refuse(prefix, 'revoked' if ever_listed(database, plan['target']) else 'not-allowed')
+    if entry['manifestSHA256'] != request['manifestSHA256']:
+        refuse(prefix, 'not-allowed')
+    busy = database.get('busy', {}).get(plan['sourceHome'], {})
+    if any(count for name, count in busy.items() if name != 'awaitingMerge'):
+        refuse(prefix, 'home-work')
+    revision = {'epoch': head['epoch'] + 1, 'repository': plan['target'], 'kind': 'set-home',
+                'planDigest': plan['planDigest'], 'optionsDigest': request['optionsDigest'],
+                'connectionID': plan['connectionID'], 'previousDigest': head['digest'], 'actor': plan['actor'],
+                'reason': plan['reason'], 'at': '2026-12-27T10:06:00Z'}
+    revision['digest'] = home_digest(revision)
+    if database.get('homeLostAnswer'):
+        database['homeLostAnswer'] = False
+        revisions.append(revision)
+        plan.update(state='done', homeEpoch=revision['epoch'])
+        persist()
+        refuse(prefix)
+    revisions.append(revision)
+    plan.update(state='done', homeEpoch=revision['epoch'], updatedAt='2026-12-27T10:06:00Z')
+    return {'version': 'ai-sdlc.repository-home-revision/v1', 'revision': revision}
 
 
 # The release migrator's migration catalog (describe-migrations) and the

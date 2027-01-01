@@ -18,8 +18,9 @@ the repository (a local checkout, or a temporary shallow clone without
 
 It detects the build tool (Maven, Gradle, npm/pnpm/yarn, Python, Go), the
 modules with tests (`--module` to choose), an offline test command with a
-merged JUnit report where the build writes one (Maven and Gradle reports, and
-Vitest's built-in junit reporter for an npm `test` script that is Vitest),
+merged JUnit report where the build writes one (Maven and Gradle reports,
+Vitest's built-in junit reporter for an npm `test` script that is Vitest, and
+pytest's `--junitxml=ai-sdlc-junit.xml` for a repository that uses pytest),
 conservative test and harness globs, PostgreSQL sidecars for Quarkus
 datasources and for Spring datasources set in the default profile (throwaway
 credentials), and the CI job to require (`--check` to choose). The required
@@ -45,7 +46,12 @@ its toolchain version, to compare with `verification.command` and the image,
 and warn when the checkout's branch is not `main`. Maven tests that need
 Docker, which the verifier lacks, are excluded by name, skipped with
 `-DskipITs` or replaced by a failing placeholder, each with a `WARNING`; a
-static test count near or over the 512-case report bound is noted too. The
+static test count near or over the 8192-case report bound is noted too (for
+a pytest proposal, a static count of `def test` functions is noted whenever it
+finds any, with its limits: parametrized tests report more cases, and large or
+deeply nested files are not fully counted). A proposal without a JUnit report
+says so by name: verification repair is disabled and a candidate whose test
+fails ends the flow as `no-test-report`. The
 [bring your own repository](../bring-your-own-repository.md) guide walks
 through the review and making verification match CI. The proposal
 keeps every default (no network, required exit code, strict checks, resolved
@@ -63,7 +69,7 @@ Start from [`examples/ai-sdlc-sample.project.json`](../../examples/ai-sdlc-sampl
 |---|---|
 | `verification.image` | The toolchain image pinned by digest. Tests run offline, so dependencies must be vendored, in the image, or in a sealed dependency cache (`verification.dependencies`). Browsers for UI tests must be in the image; see [browser UI tests](#optional-browser-ui-tests-playwright) |
 | `verification.command` | The test command as an argument list, run from the repository root. Tests it effectively excludes (a Maven `-Dtest=!PATTERN` entry in a run that does not reach Failsafe, pytest `--ignore=` or `--ignore-glob=`, also inside a `sh -c` script; `PYTEST_ADDOPTS`, `MAVEN_ARGS` or `MAVEN_OPTS` in `verification.env` drop them) are stated to the generator and the independent review, which count only executed tests as acceptance coverage; see [only executed tests count as coverage](verification-repair.md#only-executed-tests-count-as-coverage) |
-| `verification.result` | `exitCode: true`, plus an optional JUnit `junitPath` for per-test evidence. Without a report the decision is *weak* and the reviewer must judge it |
+| `verification.result` | `exitCode: true`, plus an optional JUnit `junitPath` for per-test evidence. Without a report the decision is *weak* and the reviewer must judge it, and [verification repair](verification-repair.md) does not run at all: a candidate whose test fails ends the flow as `no-test-report`. `install.sh plan`/`local` and `install.sh doctor --project-manifest` (check `verification-repair`) name a manifest without `junitPath`. For pytest, add `--junitxml=ai-sdlc-junit.xml` to the command and set `"junitPath": "ai-sdlc-junit.xml"` (see [`examples/context-peer.project.json`](../../examples/context-peer.project.json)) |
 | `verification.testGlobs` | The files that count as tests |
 | `verification.harnessGlobs` | Files a candidate may not change (build, dependency and test configuration, and the configuration of any `verification.analysis` tool, such as `.golangci.yml`, so a candidate cannot switch off its own analysis) |
 | `verification.env` | Optional reviewed toolchain variables, for example `GOTOOLCHAIN=local` |
@@ -492,7 +498,7 @@ mvn -B -o -C -Dmaven.repo.local=/tmp/m2 -Dmaven.repo.local.tail=/deps -f rest-he
   Surefire. A case's identity includes its suite and class, so
   `UIResourceIT.tableFilters` and the `UIResourceTests.tableFilters` it
   inherits are separate tests. The merged report holds 319 cases on
-  `main`, within the 512-case bound (`MaxTests`).
+  `main`, within the 8192-case bound (`MaxTests`).
 - **Deterministic.** Plain Maven lifecycle phases, no generative step.
 
 How the decision rules read integration tests (no rule changed; pinned by
@@ -551,6 +557,56 @@ start and completion times) before relying on the margin. A run the
 runner's timeout kills stops the verification as `verification-timeout`, an
 infrastructure stop that spends no repair
 ([verification repair](verification-repair.md#a-killed-run-is-an-infrastructure-stop)).
+The whole budget has to fit the verification's window. Since issue #1852,
+the execution command's window adds the candidate run pod's deadline to the
+generation lifetime: 600 s of pulls, import wait and margin, plus `repeat` x
+`timeoutSeconds`, the longest service readiness and the analysis. The window
+is capped at 55 minutes (3,300 s). The verification command inherits what
+is left of that window at the hand-off, at most 30 minutes (1,800 s). The
+runs start only after the source fetch, the dependency cache and overlay,
+and the pod creates (*prep*), and they stop 60 seconds before the
+verification command expires. The time the runs get is therefore:
+
+```text
+remaining = min(1800, commandExpiry - handoff)
+runs      = remaining - 60 - prep
+```
+
+The candidate run fits when its deadline (600 s plus `repeat` x
+`timeoutSeconds` plus services and analysis) is at most `runs`.
+
+When the hand-off still leaves the whole 1,800 s, the guaranteed bound is
+`repeat` x `timeoutSeconds` <= 1,140 s minus prep, without services or
+analysis. For example, 570 x 2 or 380 x 3 is guaranteed. `timeoutSeconds`
+600 with `repeat` 2 is accepted but not guaranteed: 1,200 s of tests fit
+only when the pulls and the import wait together take less than about
+480 s minus prep, instead of their 540 s allowance. That usually holds with
+cached images, but it is not a guarantee.
+
+The hand-off leaves the whole 1,800 s only when the 55-minute cap does not
+cut the window first. The generation lifetime is the generation budget plus
+260 s of claim overhead, the toolchain start (180 s when the manifest
+declares a generation toolchain) and 480 s for queueing, preparation and the
+hand-off. With the largest verification budget (1,800 s), at the default
+600 s generation budget without a toolchain, the window is 3,140 s, and even
+a hand-off at the end of the generation lifetime (1,340 s) leaves 1,800 s.
+With a toolchain the cap cuts 20 s: a hand-off at the end of the generation
+lifetime leaves 1,780 s. A smaller verification budget shortens the window
+by the same amount, so a hand-off at the end of the generation lifetime
+leaves exactly the candidate run's deadline, which the stop margin and prep
+then cut: such a run fits only when the hand-off came at least 60 s plus
+prep before the end of the generation lifetime. The worst case is the
+1,800 s generation budget with a toolchain. A generation that uses its whole
+budget hands off at the earliest at 2,240 s, which leaves 1,060 s (1,000 s
+after the stop margin, so at most 400 s of tests minus prep). A hand-off
+that also uses the 480 s allowance comes at 2,720 s and leaves only 580 s,
+less than the 600 s of pulls, import wait and margin, so no verification
+can finish. With large generation budgets, keep the suite small, or lower
+the generation budget.
+
+Runs that do not finish in time stop as `verification-window`, a named
+infrastructure stop that spends no repair. Lower `timeoutSeconds` or
+`repeat` when your suite really needs the whole budget.
 Under Kata the packaged application of an `@QuarkusIntegrationTest` can
 take longer to report its start than Quarkus waits by default
 (`quarkus.test.wait-time`, 60 seconds). The test then errors with
@@ -729,7 +785,15 @@ expected value, most of them on one issue
 ([evidence](../evidence/2026-11-26-claude-cli-agent-experiment.md)). A generation toolchain (#831) or a verification repair (#837)
 would catch these mechanically.
 
-The Python example runs the suite as `python3 -I -B -m unittest discover -s . -t .`.
+The Python example runs the suite as `python3 -I -B -m unittest discover -s . -t .`,
+which writes no JUnit report, so verification repair does not run for it.
+`init-manifest` proposes this command only for a repository that does not use
+pytest; for one that does (pytest in `pyproject.toml`, `setup.cfg`,
+`requirements.txt` or `tox.ini`, or a root `conftest.py` or `pytest.ini`) it
+proposes `python3 -I -B -m pytest -p no:cacheprovider --junitxml=ai-sdlc-junit.xml`
+with `junitPath`, and a `WARNING` to replace the image with one that has pytest.
+With `-I` the repository root is not on `sys.path`; a root `conftest.py` or
+pytest's `pythonpath` setting puts it back.
 Isolated mode (`-I`) keeps the candidate's working tree off `sys.path` until
 discovery starts, so a candidate's `unittest.py` or `sitecustomize.py` cannot
 replace the test runner, and it ignores `PYTHON*` variables; `-B` keeps the
@@ -999,7 +1063,11 @@ attempt (issue #1512):
    `ai-sdlc-verifiers` (`format-<id>`): the runner imports the tree, runs the
    formatter once and, when it changed tracked files, once more on a fresh
    copy of its output, and writes one bounded result line with the changed
-   files. Build output the formatter writes is never read.
+   files. A second run that times out, or that a signal killed or that never
+   started, reports its own timeout or cause, decided as a first run's would
+   be; a second run that exits nonzero by itself judged only the formatter's
+   own output, so it is `refused/not-idempotent` and the candidate is
+   captured unformatted. Build output the formatter writes is never read.
 3. Capture keeps the formatted tree only when all of these hold: the
    formatter exited 0 within its timeout; the second run changed nothing
    (idempotent); no tracked file was removed; every changed file is one the
@@ -1021,10 +1089,48 @@ The worker's capture line names the outcome, for example
 `untouched-path`, `outside-paths`, `harness`, `publication-scope`,
 `publication-limits`, `reverts-candidate`) and `skipped` (`installation`,
 `time`, `dependencies-unavailable`, `external-review`, `infrastructure`,
-`candidate-invalid`). A repair whose only difference from the refused
+`candidate-invalid`, `formatter-unavailable`). A repair whose only difference from the refused
 candidate was formatting is refused as `repair-no-change`.
 
-The step never stops a run and calls no model. It needs both formatter
+The step calls no model. It stops a run in one case only: a formatter that
+ran and exited with its own nonzero verdict refused the candidate's tree,
+and the capture is refused as `capture-format-failed` (issue #1831). It is
+not captured unformatted and handed to verification unnoticed. An exit that
+is no verdict on the candidate skips the step, and the candidate is captured
+unformatted as before. The runner's own observation decides first, not the
+exit code alone:
+
+- `skipped/formatter-unavailable`: the runner found no such program on the
+  reviewed `PATH` (exit 127) or could not start it, or a shell wrapper
+  exited 127 ("not found") or 126 ("cannot execute");
+- `skipped/infrastructure`: the runner saw a signal kill the formatter (an
+  out-of-memory kill, say), or a shell wrapper exited 129 to 192 (128 plus
+  a signal number).
+
+Any other exit is the formatter's verdict, including 125, 128 or 200
+exited by the command itself.
+
+Exit 124 is a timeout only when the step's own `timeoutSeconds` expired. A
+`timeout` wrapper inside the format command exits 124 on its own expiry,
+which is the command's verdict and refuses the capture: bound the formatter
+with `timeoutSeconds` instead. Each outcome is counted in
+[`ai_sdlc_candidate_format_total`](metrics.md#candidate-format), so a
+formatter that cannot run on any candidate shows there (and in the worker's
+capture line) rather than passing silently. A changed file that does not parse is
+normally caught earlier, by the launcher's
+[syntax gate](executor-failure-diagnostics.md#syntax-invalid-exit-29), which
+feeds it back to the generation. A formatter that fails on files the
+candidate did not touch (for example an intentionally invalid fixture) stops
+every candidate in the same way. **Upgrade note:** before this change such a
+formatter was recorded as `failed/formatter-exit` and the candidate went on
+unformatted; now every candidate of that repository stops as
+`capture-format-failed`. Before upgrading, run the manifest's format command
+on the base branch: it must exit 0. `format.paths` does not help here: it
+only limits which of the formatter's changes capture accepts, and the
+formatter's exit is decided before those paths are checked. Exclude the
+offending files in `verification.format.command` itself (for example
+`ruff format --exclude tests/fixtures`) or in the formatter's own
+configuration (`extend-exclude` in `ruff.toml`), or fix them. It needs both formatter
 timeouts, two minutes and its 25-second cleanup bound of the attempt's
 claim before capture; a generation that used its whole budget is captured
 unformatted (`skipped/time`). The pod and its ConfigMap are deleted before

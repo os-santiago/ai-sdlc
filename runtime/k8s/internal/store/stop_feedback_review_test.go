@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"fmt"
+	"slices"
 	"testing"
 )
 
@@ -210,10 +211,12 @@ func TestStopFeedbackReportsReviewsStoppedWithoutAVerdict(t *testing.T) {
 		return item
 	}
 	stopped := map[string]string{}
-	for i, reason := range ReviewStoppedReasons {
+	for i, reason := range ReviewStoppedReasons[:7] {
 		stopped[reason] = reviewed(60+i, reason, "complete", 10)
 	}
-	if len(ReviewStoppedReasons) != 7 {
+	// The response-policy stops (issue #1856) follow the first seven;
+	// TestStopFeedbackReportsResponsePolicyReviewStops covers them.
+	if len(ReviewStoppedReasons) != 27 || !slices.Equal(ReviewStoppedReasons[7:], ReviewResponsePolicyReasons) {
 		t.Fatal("review stopped reasons", ReviewStoppedReasons)
 	}
 	unsettled := reviewed(67, "model-provider-rate-limited", "complete", 1)
@@ -262,5 +265,125 @@ func TestStopFeedbackReportsReviewsStoppedWithoutAVerdict(t *testing.T) {
 		if (err == nil) != ok {
 			t.Error("reason", reason, err)
 		}
+	}
+}
+
+// Issue #1856: a review stopped at a model answer the response policy
+// refused (response-policy-<rule>, migration 0109) is reported as
+// review-stopped once it settled, with no model call stop to name, like
+// uncertain. One stopped review takes each reason in turn, so the fixture
+// stays two work items (the shared test database's recovery reads are
+// bounded batches).
+func TestStopFeedbackReportsResponsePolicyReviewStops(t *testing.T) {
+	f := newStopFixture(t)
+	ctx := context.Background()
+	for issue := 60; issue <= 61; issue++ {
+		f.issue(issue, 1, true)
+	}
+	reviewed := func(issue int, reason string, minutes float64) string {
+		item := f.workItem(issue, "running")
+		candidate := f.execution(item, 1, "candidate-captured", 0, minutes+20)
+		f.review(item, candidate, reason, "complete", minutes)
+		return item
+	}
+	item := reviewed(60, ReviewResponsePolicyReasons[0], 10)
+	unsettled := reviewed(61, ReviewResponsePolicyReasons[0], 1)
+	for _, reason := range ReviewResponsePolicyReasons {
+		for _, stopped := range []string{item, unsettled} {
+			if _, err := f.admin.Pool.Exec(`UPDATE review_runs SET reason=$1 WHERE work_item_uuid=$2`, reason, stopped); err != nil {
+				t.Fatal(reason, err)
+			}
+		}
+		cs := f.candidates()
+		got, ok := candidateFor(cs, item)
+		if !ok || got.Stage != StopStageReview || got.ReviewReason != reason {
+			t.Fatalf("%s: %+v %v", reason, got, ok)
+		}
+		fb := StopFeedback{Repository: got.Repository, IssueNumber: got.IssueNumber, WorkItem: got.WorkItem, Attempt: got.Attempt,
+			IntakeGeneration: got.IntakeGeneration, Stage: StopStageReview, Stop: ReviewStoppedStop, StoppedAt: got.StoppedAt}
+		if out, err := f.sender.ReadStopFeedbackOutcome(ctx, fb); err != nil || out != (StopFeedbackOutcome{}) {
+			t.Fatal(reason, "outcome", out, err)
+		}
+		if _, ok := candidateFor(cs, unsettled); ok {
+			t.Error(reason, "unsettled stop reported")
+		}
+	}
+}
+
+// Issue #1876: under the per-kind budget a verification repair's candidate
+// can still get the review repair, so its request for changes is terminal
+// only once the verifier decided that hand-off with a terminal outcome (or
+// the candidate expired). A terminal hand-off is reported after the short
+// settle without waiting for the expiry; a forwarded or undecided one is
+// not reported.
+func TestStopFeedbackReportsATerminalReviewHandoffOfAPerKindRepair(t *testing.T) {
+	f := newStopFixture(t)
+	perKindChild := func(issue int, outcome string) string {
+		f.issue(issue, 1, true)
+		item := f.workItem(issue, "running")
+		first := f.execution(item, 1, "candidate-captured", 0, 90)
+		second := f.execution(item, 2, "candidate-captured", 0, 40)
+		f.repairOf(item, f.verification(first, "comparison-failed", 80), first, second)
+		f.seed(fmt.Sprintf(`UPDATE execution_repairs SET repair_budget=2 WHERE child_request_id='%s'`, second))
+		review := f.review(item, second, "request-changes", "complete", 10)
+		if outcome != "" {
+			payload, digest := "NULL", "NULL"
+			if outcome == "forwarded" {
+				payload, digest = `'\x01'`, "'"+stopDigest("rforwarded", review)+"'"
+			}
+			f.seed(fmt.Sprintf(`INSERT INTO review_feedback(review_id,decision,digest) VALUES('%s','\x01','%s')`, review, stopDigest("rf", review)),
+				fmt.Sprintf(`INSERT INTO review_repair_handoffs(review_id,work_item_uuid,outcome,payload,payload_digest) VALUES('%s','%s','%s',%s,%s)`,
+					review, item, outcome, payload, digest))
+		}
+		return item
+	}
+	exhausted := perKindChild(60, "exhausted")
+	stale := perKindChild(61, "stale")
+	forwarded := perKindChild(62, "forwarded")
+	undecided := perKindChild(63, "")
+	cs := f.candidates()
+	for name, item := range map[string]string{"exhausted": exhausted, "stale": stale} {
+		if c, ok := candidateFor(cs, item); !ok || c.Stage != StopStageReview || c.Attempt != 2 || c.ReviewReason != "request-changes" {
+			t.Fatalf("%s: %+v %v", name, c, ok)
+		}
+	}
+	for name, item := range map[string]string{"forwarded": forwarded, "undecided": undecided} {
+		if _, ok := candidateFor(cs, item); ok {
+			t.Fatal(name, "reported while the review repair can still follow")
+		}
+	}
+	// The sender reads only the hand-off's review and outcome.
+	for _, q := range []string{`SELECT payload FROM review_repair_handoffs LIMIT 1`, `SELECT payload_digest FROM review_repair_handoffs LIMIT 1`} {
+		if _, err := f.sender.Pool.Exec(q); err == nil {
+			t.Fatal("release manager read", q)
+		}
+	}
+	if _, err := f.sender.Pool.Exec(`SELECT review_id,outcome FROM review_repair_handoffs LIMIT 1`); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A second repair's candidate (attempt 3 under the per-kind budget) has
+// spent both kinds: a refusal by the kind other than its own lineage's is
+// terminal at once, without a hand-off decision or expiry (issue #1876).
+func TestStopFeedbackReportsASecondRepairRefusedByTheOtherKind(t *testing.T) {
+	f := newStopFixture(t)
+	secondRepair := func(issue int) (string, string) {
+		f.issue(issue, 1, true)
+		item := f.workItem(issue, "running")
+		first := f.execution(item, 1, "candidate-captured", 0, 120)
+		child := f.execution(item, 2, "candidate-captured", 0, 90)
+		second := f.execution(item, 3, "candidate-captured", 0, 40)
+		f.repairOf(item, f.verification(first, "comparison-failed", 110), first, child)
+		review := f.review(item, child, "request-changes", "complete", 60)
+		f.seed(fmt.Sprintf(`UPDATE execution_repairs SET repair_budget=2 WHERE work_item_uuid='%s'`, item),
+			fmt.Sprintf(`INSERT INTO execution_repairs(work_item_uuid,parent_review_id,parent_candidate_id,parent_allocation_id,child_request_id,child_allocation_id,handoff_digest,child_payload,expires_at,attempt,repair_budget,parent_repair_child)
+ VALUES('%s','%s','%s','%s','%s','%s','%s','\x01',clock_timestamp()+interval '1 hour',3,2,'%s')`, item, review, child, NewID(), second, NewID(), stopDigest("rh", item), child))
+		return item, second
+	}
+	item, second := secondRepair(70)
+	f.verification(second, "comparison-failed", 10)
+	if c, ok := candidateFor(f.candidates(), item); !ok || c.Stage != StopStageVerification || c.Attempt != 3 {
+		t.Fatalf("second repair's verification refusal %+v %v", c, ok)
 	}
 }

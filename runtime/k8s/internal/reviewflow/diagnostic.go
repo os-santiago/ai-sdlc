@@ -3,6 +3,7 @@ package reviewflow
 import (
 	"errors"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/modelbroker"
@@ -54,6 +55,37 @@ func DiagnosticStage(err error) string {
 		return "rejected"
 	}
 	return "unknown"
+}
+
+// StopDetail is the bounded detail of a model-response-policy stop for the
+// stop line, after its stage: "refusal=<rule>", and " first=<rule>" when a
+// re-ask was sent, with each rule from modelbroker.ResponseRefusals (issue
+// #1856); a tool-arguments rule adds " argument=<tool>:<check>" (or
+// " first-argument=") from modelbroker.ReviewArgumentChecks (issue #1860).
+// A model-request-too-large stop carries the same detail when a
+// tool-arguments re-ask was too large to send. It is "" for every other
+// stop and for a value outside that closed set, so it never carries model or
+// repository text.
+func StopDetail(err error) string {
+	var stopped ControllerError
+	if stage := DiagnosticStage(err); !errors.As(err, &stopped) || (stage != "model-response-policy" && stage != "model-request-too-large") || !slices.Contains(modelbroker.ResponseRefusals, stopped.Refusal) {
+		return ""
+	}
+	detail := "refusal=" + stopped.Refusal + argumentDetail(" argument=", stopped.Refusal, stopped.ArgumentCheck)
+	if slices.Contains(modelbroker.ResponseRefusals, stopped.FirstRefusal) {
+		detail += " first=" + stopped.FirstRefusal + argumentDetail(" first-argument=", stopped.FirstRefusal, stopped.FirstArgumentCheck)
+	}
+	return detail
+}
+
+// argumentDetail is label and the argument check of a tool-arguments rule
+// (issue #1860), or "" for another rule or a check outside
+// modelbroker.ReviewArgumentChecks.
+func argumentDetail(label, rule, check string) string {
+	if rule != modelbroker.RefusalToolArguments || !slices.Contains(modelbroker.ReviewArgumentChecks, check) {
+		return ""
+	}
+	return label + check
 }
 
 // The review controller's own model stages, beyond the shared dispatch ones.

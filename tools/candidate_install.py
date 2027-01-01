@@ -474,10 +474,63 @@ def validate_runtime_class(name):
 READINESS_TIMEOUT_SECONDS = 5
 
 
+# Repair budgets (issue #1876, docs/operations/verification-repair.md):
+# --repair-budget's values and the generation profile's maxRepairs each
+# selects. "shared" is today's one repair of either kind; "per-kind" is one
+# verification repair and one review repair.
+REPAIR_BUDGETS = {'shared': 1, 'per-kind': 2}
+DEFAULT_REPAIR_BUDGET = 'per-kind'
+
+
+def repair_budget_repairs(name):
+    """The generation profile's maxRepairs for a repair budget name."""
+    return REPAIR_BUDGETS[name]
+
+
+def recorded_repair_budget(kubectl):
+    """The installed generation profile's repair budget ('shared' or
+    'per-kind'), or None when none is recorded: no installed configuration,
+    or an installed profile without verification repair (the budget exists
+    only with it, so turning verification repair on takes the default). A
+    verification repair profile with a maxRepairs other than 2 reads as
+    'shared': only an installed per-kind budget is kept as such."""
+    config = installed_execution_config(kubectl)
+    if config is None:
+        return None
+    try:
+        profile = config['profile']
+        if not profile.get('verificationRepair'):
+            return None
+        repairs = profile.get('maxRepairs')
+    except (AttributeError, KeyError, TypeError):
+        raise ValueError('Installed execution configuration is malformed; preserve it for review')
+    return 'per-kind' if repairs == 2 else 'shared'
+
+
+def keep_recorded_repair_budget(kubectl, values):
+    """Reconciliation without --repair-budget (issue #1876): an existing
+    installation keeps its recorded repair budget, so re-running the
+    installer (or openshift up) with an unchanged configuration renders the
+    same generation profile and digest; a first installation keeps the
+    per-kind default. Applies only when values enable verification repair.
+    Returns the budget used, or None without verification repair."""
+    config = json.loads(values['candidate']['configJSON'])
+    if not config['profile'].get('verificationRepair'):
+        return None
+    recorded = recorded_repair_budget(kubectl)
+    budget = recorded or DEFAULT_REPAIR_BUDGET
+    if config['profile'].get('maxRepairs') != repair_budget_repairs(budget):
+        config['profile']['maxRepairs'] = repair_budget_repairs(budget)
+        values['candidate']['configJSON'] = json.dumps(config, sort_keys=True)
+    return budget
+
+
 def desired_values(root, image_lock_path, lock, verification=False, review=False, publication=False, merge=False, repair=False,
                    generation_seconds=None, generation_steps=None, model_upstream=False, runtime_class=DEFAULT_RUNTIME_CLASS,
-                   generation_answer_tokens=None, verdict_reask=False, verification_repair=False):
+                   generation_answer_tokens=None, verdict_reask=False, verification_repair=False, repair_budget=None):
     budget = budget_config(generation_seconds, generation_steps, model_upstream, generation_answer_tokens)
+    if repair_budget is not None and (repair_budget not in REPAIR_BUDGETS or not verification_repair):
+        raise ValueError('A repair budget (shared or per-kind) requires verification repair')
     if type(repair) is not bool or (repair and not review):
         raise ValueError("Review repair requires explicit independent review")
     if type(verdict_reask) is not bool or (verdict_reask and not review):
@@ -569,6 +622,13 @@ def desired_values(root, image_lock_path, lock, verification=False, review=False
             config['profile']['verificationRepair'] = True
             result['verificationFailureSummary'] = {'enabled': True}
             result['verificationRepair'] = {'enabled': True}
+            # The per-kind repair budget (issue #1876): one verification
+            # repair and one review repair per issue. It is the default of a
+            # first installation with verification repair; reconciling an
+            # existing installation without --repair-budget keeps the
+            # recorded budget (keep_recorded_repair_budget), so its profile
+            # and digest never change silently.
+            config['profile']['maxRepairs'] = repair_budget_repairs(repair_budget or DEFAULT_REPAIR_BUDGET)
         result['candidate']['configJSON'] = json.dumps(config, sort_keys=True)
     if publication:
         result['publication'] = {'enabled': True}

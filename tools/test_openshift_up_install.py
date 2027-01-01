@@ -3280,7 +3280,8 @@ class OptionRegistryGapTests(Base):
                     'dependencyCacheAutoWait': ('dependencyCacheAuto', 1200),
                     'tektonCICandidatePods': ('tektonCI', 1), 'tektonCIFetchPods': ('tektonCI', 1),
                     'tektonCIRepositories': ('tektonCI', ['owner/repo']),
-                    'tektonCIPipelinesOperatorUser': ('tektonCI', self.GENERIC['tektonCIPipelinesOperatorUser'][1])}
+                    'tektonCIPipelinesOperatorUser': ('tektonCI', self.GENERIC['tektonCIPipelinesOperatorUser'][1]),
+                    'repairBudget': ('verificationRepair', 'per-kind')}
         self.assertEqual(set(requires), set(up.REFINES))
         for key, (feature, value) in requires.items():
             with self.subTest(key), self.assertRaisesRegex(ValueError, 'install.' + key + ' requires install.' + feature):
@@ -3288,7 +3289,7 @@ class OptionRegistryGapTests(Base):
         invalid = {'deliveryApprovalTimeoutHours': 169, 'tektonCICandidatePods': 33, 'tektonCIFetchPods': 0,
                    'dependencyOverlayWait': 59, 'dependencyCacheAutoWait': 3601, 'dependencyOverlaySize': '2G',
                    'dependencyCacheAutoSize': '1000Gi', 'tektonCIPipelinesOperatorUser': 'pipelines-operator',
-                   'tektonCIRepositories': ['not a repository']}
+                   'tektonCIRepositories': ['not a repository'], 'repairBudget': 'per-kinds'}
         for key, value in invalid.items():
             with self.subTest(key=key, value=value), self.assertRaisesRegex(ValueError, 'install.' + key):
                 self.config(**DEMO, deliveryApproval=True, **{key: value})

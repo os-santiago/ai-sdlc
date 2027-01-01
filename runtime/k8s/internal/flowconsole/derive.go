@@ -8,6 +8,7 @@
 package flowconsole
 
 import (
+	pathpkg "path"
 	"slices"
 	"sort"
 	"strconv"
@@ -97,6 +98,7 @@ func Derive(j store.FlowJournal, options DeriveOptions) []flowevent.Event {
 	d.verdicts("verification", j.Verifications, group(j.VerificationEffects), nil, successors(j.Reviews))
 	d.repairDecisions(j.RepairDecisions)
 	d.verdicts("review", j.Reviews, group(j.ReviewEffects), groupCalls(j.ReviewModelCalls), successors(j.Publications))
+	d.reviewRepairDecisions(j.ReviewRepairDecisions)
 	d.verdicts("publication", j.Publications, group(j.PublicationEffects), nil, nil)
 	d.externalReview(j.ReviewRounds, j.ReviewReplies)
 	d.verdicts("merge", j.Merges, group(j.MergeEffects), nil, nil)
@@ -608,6 +610,56 @@ func repairKinds(rows []store.FlowRepair) map[string]string {
 	return out
 }
 
+// spentRepairs names the repairs that spent the repair budget of a refused
+// candidate (issue #1876) from the candidate's own repair kind (repaired,
+// "" for an original) and attempt, in attempt order and joined by ":": a
+// first repair (attempt 2) spent its own kind; a second repair (attempt 3)
+// always follows a repair of the other kind (the database admits no other
+// chain, 0112), so it spent both, the other kind first. It is "" for an
+// original, whose refusal spent nothing.
+func spentRepairs(repaired string, attempt int) string {
+	switch {
+	case repaired != "verification" && repaired != "review":
+		return ""
+	case attempt == 3 && repaired == "review":
+		return "verification:review"
+	case attempt == 3:
+		return "review:verification"
+	case attempt == 2:
+		return repaired
+	}
+	return ""
+}
+
+// repairDecision renders one terminal or forwarded repair decision on the
+// refused attempt's stage (verification or review): progressed when
+// forwarded (the child generation follows as the next attempt), failed for a
+// refusal of a repaired candidate, and stopped-safely for any other terminal
+// outcome (not authorized, no test report, expired, exhausted, stale). A
+// refusal of a repaired candidate is named repair-budget-spent, with the
+// repairs that spent the budget (attribute spent), when the refused attempt
+// is a repair child (issue #1876); the status attribute keeps the outcome.
+func (d *deriver) repairDecision(l link, stage, outcome, repaired string, at time.Time, key string) {
+	kind, diagnostic := flowevent.KindStoppedSafely, outcome
+	var extra []string
+	switch outcome {
+	case "forwarded":
+		kind, diagnostic = flowevent.KindProgressed, ""
+	case "terminal-rejection":
+		kind = flowevent.KindFailed
+		if spent := spentRepairs(repaired, l.attempt); spent != "" {
+			diagnostic = RepairBudgetSpent
+			extra = []string{"spent", spent}
+		}
+	}
+	d.emit(l, stage, "repair", kind, diagnostic, at, 0, 0, attrs(append([]string{"repair", stage, "status", outcome}, extra...)...), key)
+}
+
+// RepairBudgetSpent is the diagnostic of a refusal that ended the work
+// because the repair budget was already spent on the refused candidate's own
+// repairs (issue #1876).
+const RepairBudgetSpent = "repair-budget-spent"
+
 func (d *deriver) executions(rows []store.FlowExecution, effects map[string][]store.FlowEffect, calls map[string][]store.FlowModelCall, tools map[string][]store.FlowToolCall, repairs map[string]string) {
 	for _, r := range rows {
 		l := d.link(r.FlowLink)
@@ -650,7 +702,7 @@ func (d *deriver) executions(rows []store.FlowExecution, effects map[string][]st
 				attrs("changes", changes, "modelCalls", modelCalls, "exitCode", exitCode, "trace", traceAttribute(r.Trace), "generationEnded", generationEnded(r.ExitCode)), key)
 		case r.State == "stopped":
 			diagnostic, kind := r.StopReason, flowevent.KindStoppedSafely
-			noChange, noChangeCounts := "", ""
+			noChange, noChangeCounts, syntaxFile, syntaxLine := "", "", "", ""
 			if refusal, ok := candidate.CaptureRefusalOf(r.StopReason); ok {
 				// A refused capture names its reason, even after a
 				// step-budget exit (whose code is also observed). A repair
@@ -688,10 +740,25 @@ func (d *deriver) executions(rows []store.FlowExecution, effects map[string][]st
 				if *r.ExitCode == candidate.ModelFailureExitCode && slices.Contains(store.ModelStops, r.ModelStop) {
 					diagnostic = "model-" + r.ModelStop
 				}
+				// The launcher's syntax gate refused the candidate (issue
+				// #1831): it never reached verification. The stop names the
+				// first unparseable file and its line when the row has them.
+				// A generation a launcher budget ended before its candidate
+				// parsed (exit 30 or 31, issue #1865) is named by that
+				// budget, a safe stop like the budget itself, with the same
+				// file and line: the budget is the cause, the unparseable
+				// file its symptom.
+				if code := int32(*r.ExitCode); candidate.SyntaxRefusedExitCode(code) {
+					diagnostic, kind = candidate.SyntaxRefusedStage(code), flowevent.KindFailed
+					if code != candidate.SyntaxInvalidExitCode {
+						kind = flowevent.KindStoppedSafely
+					}
+					syntaxFile, syntaxLine = syntaxAttributes(r.SyntaxPath, r.SyntaxLine)
+				}
 			}
 			d.emit(l, "execution", "stop", kind, diagnostic, r.UpdatedAt, ms(r.UpdatedAt.Sub(start)), 0,
 				attrs("reason", r.StopReason, "phase", r.Phase, "exitCode", exitCode, "modelCalls", strconv.Itoa(len(calls[r.ID])),
-					"noChange", noChange, "noChangeCounts", noChangeCounts), key)
+					"noChange", noChange, "noChangeCounts", noChangeCounts, "syntaxFile", syntaxFile, "syntaxLine", syntaxLine), key)
 		case r.State == "claimed" && r.ClaimUntil != nil && r.ClaimUntil.Before(d.now):
 			d.emit(l, "execution", "lease", flowevent.KindBlocked, "lease-lapsed", *r.ClaimUntil, 0, 0, attrs("phase", r.Phase), key)
 		}
@@ -711,6 +778,32 @@ func generationEnded(code *int) string {
 		return ""
 	}
 	return candidate.GenerationEnded(int32(*code))
+}
+
+// syntaxAttributes are a stored syntax gate location's event attributes
+// (issue #1831): the file's base name, only when it is a flow-event value
+// (the value pattern admits no "/", so the directory is left to the worker
+// log line and the database row), prefixed "file:" when only its first
+// character is refused (a name starting with "_" or "."), and the line,
+// only when it is positive.
+// Both are omitted for a row without a location or with an invalid one.
+func syntaxAttributes(path string, line int) (file, lineAttribute string) {
+	location := store.SyntaxLocation{Path: path, Line: line}
+	if path == "" || !location.Valid() {
+		return "", ""
+	}
+	// A base name the value pattern refuses only for its first character
+	// (__init__.py, .eslintrc.json) is shown as "file:<name>".
+	switch base := pathpkg.Base(path); {
+	case flowevent.IsValue(base):
+		file = base
+	case flowevent.IsValue("file:" + base):
+		file = "file:" + base
+	}
+	if line > 0 {
+		lineAttribute = strconv.Itoa(line)
+	}
+	return file, lineAttribute
 }
 
 // noChangeAttributes are a stored no-change diagnostic's event attributes
@@ -742,15 +835,23 @@ func traceAttribute(stored string) string {
 // stale).
 func (d *deriver) repairDecisions(rows []store.FlowRepairDecision) {
 	for _, r := range rows {
+		d.repairDecision(d.link(r.FlowLink), "verification", r.Outcome, r.RepairedKind, r.CreatedAt, r.VerificationID)
+	}
+}
+
+// reviewRepairDecisions names a review refusal that ended the work because
+// the repair budget was spent (0112, issue #1876): a terminal-rejection of a
+// repaired candidate, on the refused attempt's review stage, as
+// repairDecisions does for verification. Every other review repair decision
+// stays unshown, as before: a forwarded one shows as the child attempt that
+// follows, and the review verdict already ends the flow for the rest.
+func (d *deriver) reviewRepairDecisions(rows []store.FlowReviewRepairDecision) {
+	for _, r := range rows {
 		l := d.link(r.FlowLink)
-		kind, diagnostic := flowevent.KindStoppedSafely, r.Outcome
-		switch r.Outcome {
-		case "forwarded":
-			kind, diagnostic = flowevent.KindProgressed, ""
-		case "terminal-rejection":
-			kind = flowevent.KindFailed
+		if r.Outcome != "terminal-rejection" || spentRepairs(r.RepairedKind, l.attempt) == "" {
+			continue
 		}
-		d.emit(l, "verification", "repair", kind, diagnostic, r.CreatedAt, 0, 0, attrs("repair", "verification", "status", r.Outcome), r.VerificationID)
+		d.repairDecision(l, "review", r.Outcome, r.RepairedKind, r.CreatedAt, r.ReviewID)
 	}
 }
 

@@ -180,6 +180,15 @@ var attributeKeys = map[string]bool{
 	// self-reports, never a decision input; status, reason and revision
 	// carry the attempt's validation status and the engine commit.
 	"engineExit": true, "engineBudget": true, "engineCounts": true, "engineUsage": true, "engineTime": true,
+	// v3: the first unparseable changed file of a generation-syntax stop
+	// (issue #1831), or of an engine-budget-seconds or engine-budget-steps
+	// stop (issue #1865): its base name (a value, so never a directory) and its
+	// line. Neither carries source text or a parser message.
+	"syntaxFile": true, "syntaxLine": true,
+	// v3: the repairs a refusal's repair budget was spent on (issue #1876):
+	// the repair kinds of the refused attempt's chain, in attempt order and
+	// joined by ":" (verification, review or verification:review).
+	"spent": true,
 }
 
 // previousAttributeKeys are the attribute keys of PreviousVersion.

@@ -34,6 +34,8 @@ class Stub(BaseHTTPRequestHandler):
     # Set when a dripping test ends, so its handler thread stops instead of
     # sleeping on for 40 s into the tests that run after it (#1708).
     drip_done, drip_finished = threading.Event(), threading.Event()
+    # Releases the held-back body of /stream-slow-body-206 (#1830).
+    slow_release = threading.Event()
 
     def log_message(self, *args):
         pass
@@ -44,6 +46,96 @@ class Stub(BaseHTTPRequestHandler):
         Stub.counts[self.path] = count = Stub.counts.get(self.path, 0) + 1
         if self.path == '/slow/v1/chat/completions':
             time.sleep(3)
+        json_202 = re.fullmatch(r'/json-(unfinished|finished|user|length)-202/v1/chat/completions', self.path)
+        if json_202 and body.get('stream'):
+            # The streamed request answered by a buffered 202 JSON proposing
+            # read_file: finish_reason null (a running job), final, final but
+            # from the user role, or a truncation.
+            kind = json_202.group(1)
+            return self.reply(202, json.dumps({'choices': [{'message': {
+                'role': 'user' if kind == 'user' else 'assistant', 'content': '',
+                'tool_calls': [{'id': 'call_1', 'type': 'function',
+                                'function': {'name': 'read_file', 'arguments': '{}'}}]},
+                'finish_reason': {'unfinished': None, 'length': 'length'}.get(kind, 'tool_calls')}]}).encode())
+        stream_202 = re.fullmatch(r'/stream-(unfinished|length)-(200|202)/v1/chat/completions', self.path)
+        if stream_202 and body.get('stream'):
+            # A 202 (or 200) stream proposing read_file that ends without a
+            # final reason, or with a truncation (#1830).
+            event = {'choices': [{'index': 0, 'delta': {'tool_calls': [{'index': 0, 'id': 'call_1',
+                     'type': 'function', 'function': {'name': 'read_file', 'arguments': '{}'}}]},
+                     'finish_reason': None if stream_202.group(1) == 'unfinished' else 'length'}]}
+            data = b'data: ' + json.dumps(event).encode() + b'\n\ndata: [DONE]\n\n'
+            try:
+                self.send_response(int(stream_202.group(2)))
+                self.send_header('Content-Type', 'text/event-stream')
+                self.send_header('Content-Length', str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+            except OSError:
+                pass
+            return
+        shape = re.fullmatch(r'/stream-(user|index|two)-(200|202)/v1/chat/completions', self.path)
+        if shape and body.get('stream'):
+            # A stream proposing read_file with a final reason, but whose
+            # chunk the gateway refuses: a user delta, a choice of index 1,
+            # or two choices in one event, both index 0 (review of #1830).
+            def choice(index=0, role='assistant'):
+                return {'index': index, 'delta': {'role': role, 'tool_calls': [{'index': 0, 'id': 'call_1',
+                        'type': 'function', 'function': {'name': 'read_file', 'arguments': '{}'}}]},
+                        'finish_reason': 'tool_calls'}
+            choices = {'user': [choice(role='user')], 'index': [choice(index=1)],
+                       'two': [choice(), choice()]}[shape.group(1)]
+            events = [{'choices': choices}, {'choices': [], 'usage': {'prompt_tokens': 1, 'completion_tokens': 1}}]
+            data = b''.join(b'data: ' + json.dumps(e).encode() + b'\n\n' for e in events) + b'data: [DONE]\n\n'
+            try:
+                self.send_response(int(shape.group(2)))
+                self.send_header('Content-Type', 'text/event-stream')
+                self.send_header('Content-Length', str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+            except OSError:
+                pass
+            return
+        if self.path == '/no-role-202/v1/chat/completions':
+            # Both answers buffered 202 JSON whose message names no role,
+            # which the gateway reads as an assistant message (#1830).
+            message = {'content': ''}
+            if body.get('stream'):
+                message['tool_calls'] = [{'id': 'call_1', 'type': 'function',
+                                          'function': {'name': 'read_file', 'arguments': '{}'}}]
+            return self.reply(202, json.dumps({'choices': [{
+                'message': message, 'finish_reason': 'tool_calls' if body.get('stream') else 'length'}]}).encode())
+        if self.path == '/role-202/v1/chat/completions':
+            return self.reply(202, json.dumps({'choices': [{'message': {'role': 'user', 'content': 'O'},
+                                                            'finish_reason': 'stop'}]}).encode())
+        reason_202 = re.fullmatch(r'/reason-202-(content_filter|list|dict)/v1/chat/completions', self.path)
+        if reason_202:
+            reason = {'content_filter': 'content_filter', 'list': ['stop'], 'dict': {'a': 1}}[reason_202.group(1)]
+            return self.reply(202, json.dumps({'choices': [{'message': {'role': 'assistant', 'content': 'O'},
+                                                            'finish_reason': reason}]}).encode())
+        if self.path == '/stream-slow-body-206/v1/chat/completions' and body.get('stream'):
+            # The streamed request: a 206 status line at once, its body only
+            # when the test ends (or after 2 s).
+            try:
+                self.send_response(206)
+                self.send_header('Content-Length', '19')
+                self.end_headers()
+                self.wfile.flush()
+                Stub.slow_release.wait(2)
+                self.wfile.write(b'Service Unavailable')
+            except OSError:
+                pass
+            return
+        if self.path == '/unfinished-202/v1/chat/completions':
+            return self.reply(202, json.dumps({'id': 'job', 'status': 'in_progress', 'choices': [
+                {'message': {'role': 'assistant', 'content': 'O'}, 'finish_reason': None}]}).encode())
+        bad_202 = re.fullmatch(r'/(empty|partial|ticket)-202/v1/chat/completions', self.path)
+        if bad_202:
+            # A 202 whose body is not a complete completion (#1829).
+            whole = json.dumps({'choices': [{'message': {'role': 'assistant', 'content': 'OK'},
+                                             'finish_reason': 'length'}]}).encode()
+            return self.reply(202, {'empty': b'', 'partial': whole[:30],
+                                    'ticket': b'{"id": "job-1", "status": "queued"}'}[bad_202.group(1)])
         # /hang-once-S: the first request answers after S seconds, later ones at
         # once. /delay-S: every latency (non-streamed) request answers after S
         # seconds. /reset and /reset-once: the connection is closed without an
@@ -206,7 +298,7 @@ class Stub(BaseHTTPRequestHandler):
         data = b''.join(b'data: ' + (event if isinstance(event, bytes) else json.dumps(event).encode()) + b'\n\n'
                         for event in events) + b'data: [DONE]\n\n'
         try:
-            self.send_response(200)
+            self.send_response(self.success_status(streamed=True))
             self.send_header('Content-Type', 'text/event-stream')
             self.send_header('Content-Length', str(len(data)))
             self.end_headers()
@@ -214,7 +306,18 @@ class Stub(BaseHTTPRequestHandler):
         except OSError:
             pass  # the client gave up (timeout case)
 
+    def success_status(self, streamed=False):
+        """The status of a successful answer: 200, or the NNN of an
+        /as-NNN path (every answer) or a /stream-as-NNN path (only the
+        streamed second request), #1829."""
+        match = re.fullmatch(r'/(stream-)?as-(\d{3})/v1/chat/completions', self.path)
+        if match is None or (match.group(1) and not streamed):
+            return 200
+        return int(match.group(2))
+
     def reply(self, status, data):
+        if status == 200:
+            status = self.success_status()
         try:
             self.send_response(status)
             self.send_header('Content-Type', 'application/json')
@@ -264,6 +367,131 @@ class ProbeTests(unittest.TestCase):
         self.assertEqual((tool['type'], tool['function']['name']), ('function', 'read_file'))
         self.assertIn('read_file', second['body']['messages'][1]['content'])
         self.assertNotIn('chat_template_kwargs', second['body'])
+
+    def test_a_202_answer_is_reachable_like_200_and_reports_202(self):
+        # #1829: a provider that answers a complete completion with 202.
+        result = probe.probe(self.upstream('/as-202'))
+        self.assertEqual((result['status'], result.get('errorClass'), result['httpStatus']), ('reachable', None, 202))
+        self.assertEqual(len(Stub.seen), 2)
+
+    def test_any_other_2xx_is_http_status_on_either_request(self):
+        for status in (201, 203, 204, 205, 206, 207):
+            with self.subTest(status=status, request='first'):
+                Stub.seen = []
+                result = probe.probe(self.upstream('/as-%d' % status))
+                self.assertEqual((result['status'], result['errorClass'], result['httpStatus']),
+                                 ('unavailable', 'http-status', status))
+                self.assertEqual(len(Stub.seen), 1)
+            with self.subTest(status=status, request='second'):
+                Stub.seen = []
+                result = probe.probe(self.upstream('/stream-as-%d' % status))
+                self.assertEqual((result['status'], result['errorClass'], result['httpStatus']),
+                                 ('unavailable', 'http-status', status))
+                self.assertEqual(len(Stub.seen), 2)
+
+    def test_a_202_without_a_complete_answer_is_invalid_response(self):
+        for name in ('empty', 'partial', 'ticket'):
+            with self.subTest(body=name):
+                result = probe.probe(self.upstream('/%s-202' % name))
+                self.assertEqual((result['status'], result['errorClass'], result['httpStatus']),
+                                 ('unavailable', 'invalid-response', 202))
+
+    def test_a_buffered_202_needs_a_final_finish_reason_on_either_request(self):
+        # Audit P1 of #1830: a running job's 202 is not an answer.
+        result = probe.probe(self.upstream('/unfinished-202'))
+        self.assertEqual((result['status'], result['errorClass'], result['httpStatus']),
+                         ('unavailable', 'invalid-response', 202))
+        self.assertIn('finish_reason', result['message'])
+        self.assertEqual(len(Stub.seen), 1)
+        Stub.seen = []
+        result = probe.probe(self.upstream('/json-unfinished-202'))
+        self.assertEqual((result['status'], result['errorClass'], result['httpStatus']),
+                         ('unavailable', 'invalid-response', 202))
+        self.assertIn('finish_reason', result['message'])
+        result = probe.probe(self.upstream('/json-finished-202'))
+        self.assertEqual((result['status'], result['httpStatus']), ('reachable', 202))
+
+    def test_a_202_reason_outside_the_final_set_is_invalid_response_never_a_timeout(self):
+        for name in ('content_filter', 'list', 'dict'):
+            with self.subTest(reason=name):
+                Stub.seen = []
+                result = probe.probe(self.upstream('/reason-202-%s' % name))
+                self.assertEqual((result['status'], result['errorClass'], result['httpStatus']),
+                                 ('unavailable', 'invalid-response', 202))
+                self.assertNotIn('attempts', result)
+                self.assertEqual(len(Stub.seen), 1)
+
+    def test_the_second_request_is_refused_from_its_status_line(self):
+        Stub.slow_release.clear()
+        self.addCleanup(Stub.slow_release.set)
+        started = time.monotonic()
+        result = probe.probe(self.upstream('/stream-slow-body-206'))
+        self.assertEqual((result['status'], result['errorClass'], result['httpStatus']),
+                         ('unavailable', 'http-status', 206))
+        self.assertLess(time.monotonic() - started, 1.5)
+
+    def test_a_202_must_be_a_finished_assistant_answer_as_the_gateway_reads_it(self):
+        # CodeRabbit threads on #1830: role, per-request truncation, streams.
+        for path, requests in (('/role-202', 1), ('/json-user-202', 2), ('/json-length-202', 2),
+                               ('/stream-unfinished-202', 2), ('/stream-length-202', 2)):
+            with self.subTest(path=path):
+                Stub.seen = []
+                result = probe.probe(self.upstream(path))
+                self.assertEqual((result['status'], result['errorClass'], result['httpStatus']),
+                                 ('unavailable', 'invalid-response', 202))
+                self.assertIn('finish_reason', result['message'])
+                self.assertEqual(len(Stub.seen), requests)
+
+    def test_a_202_whose_message_names_no_role_is_an_assistant_answer(self):
+        # Mutation round 3 of #1830: the role defaults to assistant, as the
+        # gateway's adapter reads it (model_adapters.OpenAIAdapter.parse).
+        result = probe.probe(self.upstream('/no-role-202'))
+        self.assertEqual((result['status'], result.get('errorClass'), result['httpStatus']),
+                         ('reachable', None, 202))
+        self.assertEqual(len(Stub.seen), 2)
+
+    def test_a_200_stream_keeps_its_rule_without_a_final_reason(self):
+        # Mutation round 3 of #1830 (the 200 exemption): the final-reason
+        # check binds only a 202 stream; a 200 stream whose second answer
+        # names no finish_reason is accepted by the probe as before this PR.
+        # Residual, out of scope here: the gateway refuses that stream
+        # (_Stream.answer), so the probe stays more lenient than it on 200.
+        result = probe.probe(self.upstream('/stream-unfinished-200'))
+        self.assertEqual((result['status'], result.get('errorClass'), result['httpStatus']),
+                         ('reachable', None, 200))
+        self.assertEqual(len(Stub.seen), 2)
+
+    def test_a_202_stream_must_be_one_assistant_choice_as_the_gateway_reads_it(self):
+        # Review of #1830: the gateway refuses these chunks (_Stream.chunk);
+        # the probe refuses them on 202. A usage-only event (no choices)
+        # passes, as in every other stream here.
+        for kind in ('user', 'index', 'two'):
+            with self.subTest(kind=kind, status=202):
+                Stub.seen = []
+                result = probe.probe(self.upstream('/stream-%s-202' % kind))
+                self.assertEqual((result['status'], result['errorClass'], result['httpStatus']),
+                                 ('unavailable', 'invalid-response', 202))
+                self.assertEqual(result['message'], probe.SHAPE_202_STREAM)
+                self.assertEqual(len(Stub.seen), 2)
+            with self.subTest(kind=kind, status=200):
+                # Residual: a 200 stream keeps the earlier, lenient reading
+                # (two choices whose calls share index 0 assemble one name
+                # that is not read_file, as before).
+                result = probe.probe(self.upstream('/stream-%s-200' % kind))
+                expected = ('unavailable', 'tool-calls-unsupported') if kind == 'two' else ('reachable', None)
+                self.assertEqual((result['status'], result.get('errorClass'), result['httpStatus']), expected + (200,))
+
+    def test_a_refused_status_is_decided_before_its_body_is_read(self):
+        # LOW-3 of the #1830 audit: the slow body arrives 2 s after the
+        # status line; a refusal from the status line never waits for it.
+        started = time.monotonic()
+        result = probe.probe(self.upstream('/slow-body-206'))
+        self.assertEqual((result['status'], result['errorClass'], result['httpStatus']),
+                         ('unavailable', 'http-status', 206))
+        self.assertLess(time.monotonic() - started, 1.5)
+
+    def test_the_probe_accepts_exactly_the_gateways_statuses(self):
+        self.assertEqual(probe.upstream_policy.COMPLETION_STATUSES, frozenset((200, 202)))
 
     def test_direct_answers_sends_the_chat_template_kwargs(self):
         result = probe.probe(dict(self.upstream(), directAnswers=True))

@@ -464,7 +464,8 @@ deadline, or a backend failure after the gateway's own
 3. **The observation is retained** in `execution_failures` (code 27), with
    the model call stop it followed (`model_stop`, migration 0091, issue
    #1634): `provider-rate-limited`, `provider`, `provider-request-too-large`,
-   `gateway` (migration 0096, issue #1747) or `deadline`. It decides nothing; the flow console and `/api/factory`
+   `gateway` (migration 0096, issue #1747), `answer-truncated` (migration
+   0107, issue #1846) or `deadline`. It decides nothing; the flow console and `/api/factory`
    show the stop as `model-<stop>` (for example
    `model-provider-rate-limited`) instead of `worker-exit-27`, and a
    `generation-stopped` [stop comment](admission-feedback.md#stop-feedback)
@@ -527,6 +528,43 @@ the gateway logs as `"outcome": "abandoned"`
 #1747 both read `model-provider` although the provider never saw the call:
 a stop at 22:00:48Z had no `model-call` event of any outcome and no request
 at the model endpoint.
+
+### Truncated model answers
+
+A model answer the upstream cut at its token limit (`finish_reason:
+"length"`, or Anthropic's `max_tokens`; issue #1846) is never retried by the
+gateway, because the same request would be cut again. The gateway answers it
+with HTTP 502 and `X-AI-SDLC-Model-Failure: answer-truncated`, and its
+`model-call` event stays `"outcome": "failed", "reason": "truncated"`.
+
+- **Within the budget.** While the generation's allocation has handed fewer
+  than two truncated turns (`modelbroker.MaxTruncatedTurns`), the broker does
+  not stop the generation. It completes the call with a fixed, content-free
+  *truncated turn*: an empty assistant message with `"finish_reason":
+  "length"` and no tool call, so no partial answer ever reaches the engine.
+  The broker hands it to SCC as an ordinary answer, and SCC answers again,
+  ideally in smaller steps. The turn spends one of the allocation's model
+  calls like any other, and the next request is the next sequence. The
+  worker's mailbox logs it:
+
+  ```text
+  model response truncated turn sequence=28
+  ```
+
+- **Past the budget.** The next truncation stops the generation as
+  `model-answer-truncated` instead of `model-provider`. That stop is followed
+  exactly like `model-provider`: the worker is stopped and its workspace is
+  exported and captured.
+
+The budget is counted in the ledger by the turn's fixed digest, so a
+controller restart does not reset it. A count the broker cannot read stops
+the generation as `model-answer-truncated`.
+
+The generator's answer token limit stays the profile's `maxTokens`: 4096 by
+default, and up to 8192 with `generationAnswerTokens` and the
+`--model-upstream` option. A model that keeps writing whole files past it
+will not converge. Prefer smaller issues or a model that makes incremental
+edits.
 
 Every other outcome stops as the model call did before #1054, with its
 `model-provider` or `model-deadline` stop and its request diagnostics: the
@@ -618,6 +656,134 @@ operator that the generator's last edit was not built by its CI tool.
 The code needs the worker image and the controller of this change together.
 This changes no configuration: the execution configuration, its digest and
 every compiled workload are unchanged.
+
+#### Syntax-invalid exit 29
+
+Issue #1831. After the generator's last edit, the launcher runs a
+deterministic syntax gate over every changed file (`internal/syntaxgate`,
+`internal/executor/syntax_check.go`). Python files are compiled with the
+worker image's own `python3 -I -B -S` (`compile()` builds the code object in
+memory: no bytecode is written and no repository code runs). Go files go
+through `go/parser`, JSON through `encoding/json` and YAML through `yaml.v3`
+(every document of a stream; aliases are not expanded). No model is called
+and nothing is fetched. Every other file is skipped with a recorded reason:
+`unsupported-language`, `base-unparseable` (the file's base version already
+failed to parse; a base that is not a regular file, such as a link, counts
+as no base), `jsonc` (TypeScript configuration such as `tsconfig.json`,
+`tsconfig.app.json` or `jsconfig.json`, a file in a `.vscode` directory,
+`devcontainer.json`, `.eslintrc.json`), `templated-yaml` (a YAML file
+containing `{{` not preceded by `$`: a GitHub Actions `${{ ... }}`
+expression, an OpenShift Template or any other YAML without a directive is
+parsed as plain YAML), `fixture-path` (a
+JSON or YAML file in a `testdata/`, `fixtures/` or `__fixtures__/`
+directory, or a Go file under `testdata/`; a Python file is never skipped
+as a fixture), `not-regular-file`, `parser-limit`, `over-limit` and
+`interpreter-unavailable`. The Python checker runs in a fresh private
+directory with an empty environment (apart from `LC_ALL`); isolated mode
+keeps a module planted in the repository or on `PYTHONPATH` out of it.
+
+The gate lists the files the export holds. It lists the candidate with the
+repository's ignore rules, and the launcher removes every ignored new file
+(a virtualenv, a type checker's cache) before every exported exit, with or
+without generator tools ([ignored files are not exported](verification-repair.md#ignored-files-are-not-exported)),
+so the gate never parses or nudges on a vendored file and the export holds
+no file the gate did not see. Only files in a language the gate parses are
+read, changed tracked files first, within 64 MiB. A file that does not fit
+is skipped as `over-limit` and the gate goes on with the rest, so a large
+new file never hides an edit to an existing one.
+
+The gate runs twice:
+
+- **After a clean SCC exit**, once the scope and build checks are done. If a
+  changed file does not parse and the generation's step and time budgets
+  allow, SCC runs again on the same workspace. This holds with or without
+  generator tools: the continuation needs three steps after one model call
+  per earlier run, and time for one model call window (plus one tool window
+  when the profile offers tools) before SCC's time budget ends. Its prompt is the original
+  prompt plus a fixed note (`## Syntax check (ai-sdlc)`). The note names each
+  file, its line, its language and the parser's message, sanitized to
+  printable ASCII and at most 200 bytes. A path that is not a clean
+  repository path (for example one with a space) is listed Go-quoted with
+  non-ASCII and control bytes escaped. The note asks for a `build_test` run
+  only when the generation offers tools. The launcher does this at most twice
+  (`MaxSyntaxNudges`). The continuation works like a build-check
+  continuation: the finished candidate is snapshotted first, and a
+  continuation that fails or is cut is restored and salvaged.
+- **After the export is aligned**, on every exit the controller would export
+  (0, 23, 25, 26, 27 and 28). A candidate that still holds an unparseable
+  changed file exits 29 instead, or 30 or 31 when a launcher budget ended
+  the generation ([exits 30 and 31](#engine-budget-exits-30-and-31)).
+
+Exit 29 is never exported, captured or verified. The controller retains the
+observation and stops the attempt as `generation-syntax`. The candidate
+spends no verification attempt and no verification repair. The worker logs
+`candidate reconciliation stopped safely: generation-syntax ... workerExitCode=29 ... syntaxFile=<path> syntaxLine=<line>`.
+The location comes from the termination record's `syntax=<path>:<line>`
+field. It is accepted only as a clean repository path with a bounded line,
+and it is kept with the observation (`execution_failures.syntax_path` and
+`syntax_line`, migration 0106). The flow console's `execution/stop` event is
+`failed` with diagnostic `generation-syntax` and the attributes `syntaxFile`
+(the base name, since a flow-event value cannot hold `/`; a name starting
+with `_` or `.`, such as `__init__.py`, is shown as `file:__init__.py`) and
+`syntaxLine`.
+Each gate run also writes one line to the launcher's stderr, which is the
+executor container's log:
+`ai-sdlc syntax gate: stage=<continue|final> outcome=<passed|refused|unavailable> checked=N findings=N skipped=N first=<path>:<line> skipReasons=... skippedFiles=...`.
+
+When the gate cannot tell, it leaves the exit code as it was, and
+verification decides as before. This covers an unreadable workspace, a Git
+directory with `info/attributes`, more changed content than the gate reads,
+and a missing interpreter (the Python files are then skipped as
+`interpreter-unavailable`). Python syntax is CPython's syntax as of the
+worker image's interpreter. Syntax that only a newer CPython accepts would
+be refused unless the file's base version also fails to parse.
+
+The code needs the worker image and the controller of this change together.
+This changes no configuration: the execution configuration, its digest and
+every compiled workload are unchanged.
+
+#### Engine budget exits 30 and 31
+
+Issue #1865. SCC checks its time and step budgets only between steps,
+before each model call. A tool edit takes effect when its call runs, so a
+budget can end a generation in the middle of a multi-step edit and leave a
+changed file that does not parse. The syntax-check continuations run only
+after a clean exit, and a budget exit has no budget left for one. The final
+syntax gate still refuses such a candidate, but the cause is the budget
+and the unparseable file is its symptom. The launcher therefore keeps the
+budget in the exit code instead of replacing it with 29:
+
+| Launcher exit before the gate | Gate refuses | Exit | Stop |
+|---|---|---|---|
+| 26 (time budget) | yes | 30 | `engine-budget-seconds` |
+| 25 (step budget) | yes | 31 | `engine-budget-steps` |
+| 0, 23, 27 or 28 | yes | 29 | `generation-syntax` |
+| any | no, or cannot tell | unchanged | as before |
+
+Exits 30 and 31 are, like 29, never exported, captured or verified, and
+spend no verification attempt or repair. The controller keeps the first
+unparseable file's location with the observation (migration 0110 admits
+it for 30 and 31; without it the observation is kept without the
+location). The worker logs
+`candidate reconciliation stopped safely: engine-budget-seconds ... workerExitCode=30 ... syntaxFile=<path> syntaxLine=<line>`.
+The flow console's `execution/stop` event is `stopped-safely` (a budget,
+not a model fault) with diagnostic `engine-budget-seconds` or
+`engine-budget-steps` and the same `syntaxFile` and `syntaxLine`
+attributes, so the factory counts it as `generation-stopped`. The engine
+self-report row keeps the launcher's budget (`launcher_budget` `seconds`
+for 30, `steps` for 31): before these codes such a run exited 29 and read
+`engineBudget=seconds.none.disagree`, although SCC and the launcher agreed.
+The time-budget code is decided on the launcher's clocks exactly like
+exit 26 ([telling them apart](#telling-a-time-out-from-a-step-budget-stop)).
+
+What to do: the generation ran out of budget, so raise `generationSeconds`
+(or `generationSteps`), or split the issue. A review repair has the same
+budget as a fresh generation
+([repair time budget](review-repair.md#repair-time-budget)).
+
+The worker image and the controller of this change go together. A
+controller from before it stops an exit 30 or 31 as a generic
+`worker-exit-30` or `worker-exit-31`, never exported.
 
 #### Telling a time-out from a step-budget stop
 
@@ -916,7 +1082,15 @@ reservation or provider call, and names the reason:
 The broker sends the last permitted turn (`sequence == maxSteps`, from turn 2)
 with [`tool_choice: "none"`](review-model-guard.md#final-turn-no-tool-calls)
 and refuses a tool call there as `model-review-budget-exhausted`, and an
-answer without a valid verdict line as `model-response-policy`. Unlike the
+answer without a valid verdict line as `model-response-policy`. A
+`model-response-policy` stop line also names the rule that refused the
+answer (`refusal=<rule>`, and `first=<rule>` after a re-ask; a
+`tool-arguments` rule adds `argument=<tool>:<check>`, see
+[read tool arguments](review-model-guard.md#read-tool-arguments), issue
+#1860), and the review
+stops with the reason `response-policy-<rule>`
+([response-policy stops](review-model-guard.md#response-policy-stops), issue
+#1856). Unlike the
 stops in the table above, these come after the provider answered.
 `independent review stopped safely: model-review-budget-exhausted` means the
 reviewer reached its step budget without a verdict: a read request beyond
@@ -958,7 +1132,7 @@ read names one bounded step:
 | `helper-transport-upgrade` | The exec upgrade was refused without a Kubernetes `Status` body on both protocols: WebSocket first, then the single SPDY attempt (see [helper exec protocols](#helper-exec-protocols)). Not repeated |
 | `helper-transport` | Any other exchange failure: a permission refusal; another refused upgrade answered with a `Status` body, for example a vanished pod; a certificate or TLS verification failure; a protocol violation (unknown channel, text frame, oversized output, missing, malformed or other failure status, unexpected stderr); or a cancelled controller |
 | `helper-exit-N` | The helper exited with code N (1 to 255) |
-| `envelope` | The request envelope was invalid or bound to another attempt |
+| `envelope-<rule>` | The helper printed an envelope that the controller refused. `<rule>` names the first rule broken (see [envelope refusal rules](#envelope-refusal-rules)). Controllers older than issue #1842 report every rule as plain `envelope` |
 
 Batteries 36, 37 and 39 lost whole attempts at
 `model-mailbox-read-helper-transport` and `execution-read-helper-transport`
@@ -979,6 +1153,51 @@ repeated. Other connection errors before the upgrade (for example a refused
 connection while the API server restarts) count as `exec` and are retried
 within the same bounds. Controllers older than this change report all these
 causes as `helper-transport`.
+
+### Envelope refusal rules
+
+Issue #1842: a generator stopped after 17 successful calls with `step=envelope`, and the stop did not say which rule refused the request. The controller's read (and the tool read) now names the rule as `envelope-<rule>`. `modelmailbox.Decode` and `Envelope.Validate` check the rules in this order, and the first broken rule is named. There are two exceptions. For a tool request, the tool call cap (16) is checked after `expired` and the digest format, so an expired tool request past the cap names `expired`. For both request kinds, `status` is checked before the digest binds the payload:
+
+| Rule | Meaning |
+|---|---|
+| `size` | The envelope is larger than its decode bound. A controller read cannot reach this rule because each read's output bound already refuses a larger answer (`helper-transport`). It is named so that every refusal names a rule |
+| `fields` | Not one JSON object with exactly the nine envelope members, each present once and not null |
+| `encoding` | A member has the wrong JSON type, or the payload is not valid base64 |
+| `version` | Another protocol version or envelope kind |
+| `identity` | Another attempt or pod UID |
+| `sequence` | Sequence 0, or past the call cap (64) or the tool call cap (16) |
+| `expired` | The window (`expiresAt`, minted by the pod as publication time plus the call window) passed on the controller's clock |
+| `digest` | `requestSHA256` is malformed or does not bind the payload |
+| `status` | A request carries a status |
+| `request-size` | The payload is empty or over 128 KiB (800 KiB for a tool request) |
+| `request-shape` | The payload is not exactly one JSON object with unique members |
+| `field` | A request member outside the allowlist |
+| `model` | The model is missing, not a string or over 128 bytes |
+| `messages` | `messages` is missing, not an array, or has fewer than 1 or more than 256 items |
+| `stream` | The request asks for streaming |
+| `tool` | A tool request's `tool` or `target` is missing or too long |
+
+The read helper runs the same `Decode` and `Validate` inside the pod, on the pod's clock, and exits 1 on any refusal (`helper-exit-1`). So an `envelope-<rule>` stop at the controller can come only from:
+
+- **`envelope-expired`**: the only rule that depends on the clock. The request's window passed between the helper's check and the controller's, or the pod clock runs behind the controller's. The stop line records controller timestamps only. It proves a pod clock behind when the window ended before the read started, and otherwise leaves the cause open (see below):
+
+  ```text
+  generator model read stopping: step=envelope-expired transient=false consecutive=1 windowPassedMs=95000 readMs=300 podClock=behind
+  ```
+
+  `windowPassedMs` is how long before the refusal the window ended, and `readMs` is how long the read took. The verdict compares the window's end with the start of the read on the controller's wall clock. When the window ended before the read started (`podClock=behind`), the helper accepted an envelope that had already expired by the controller's clock. That proves the pod clock was behind, for example a drifting guest clock under a VM-based sandbox runtime. Otherwise the window ended while the read was in flight (`podClock=window-ended-during-read`). That value does not prove the cause. The request may have aged in the mailbox until the end of its window: a drive that waits on stale issue evidence, or a long streak of tolerated transient reads, does not read requests while it waits. Or the pod clock may be behind by less than the read took.
+- **Any other rule**: the read helper image and the controller were built from different rules (a version skew between the mailbox image and the worker).
+
+Neither case raises a limit. The mailbox already keeps the generator and the controller within the same request bounds before publication. A request over 126 KiB is compacted by replacing earlier tool results (`CompactRequest`). One that cannot be compacted, or that is over 1 MiB, is refused with `413 request_too_large`. Any other invalid request is refused with `400 invalid_chat_request`, or with `400 reviewed_profile_rejected` on a mailbox restricted to the reviewed profile, whatever the rule. These refusals are logged in the mailbox container with their rule and counts only:
+
+```text
+model request refused reason=messages bytes=131000 messages=257
+reviewed model request rejected reason=profile bytes=2048 messages=3
+```
+
+An expired model request cannot be delivered. Before the keepalive commit (240 seconds), the mailbox answers the generator `504 mailbox_deadline` when the window ends. In a window longer than that, the mailbox has already sent `200` and cuts the body instead, so the generator sees a transport failure. In both cases the mailbox has numbered the call, while the call ledger requires consecutive sequences. So the stop is final, and it names the call window as the limit that ended the run.
+
+An expired tool request is different. The mailbox answers it `504 tool_deadline`, with no keepalive, and the tool dispatch admits skipped sequences. A controller read that refuses it still stops the run, as `execution-tool-read-envelope-expired`, because an integrity or window refusal of a read is never tolerated.
 
 ### Transient read failures across polls (generator)
 
@@ -1023,7 +1242,7 @@ that stays safe, because an expired request fails envelope validation and a
 live one's run ends at its own deadline.
 
 Every other failure still stops at once: an invalid or misbound envelope
-(`envelope`), any other helper exit, a permission refusal, a refused upgrade
+(`envelope-<rule>`), any other helper exit, a permission refusal, a refused upgrade
 or protocol violation (plain `helper-transport`), an expired assignment
 (`helper-transport-expired`), a cancelled controller, and a pod observation
 that was read but did not match the binding (identity, specification,
@@ -1246,12 +1465,13 @@ changed nothing net, which stops as `repair-no-change`.
 | `prepared-input` | `capture-prepared-input` | A prepared input did not decode: the original source, the assignment, the repair's starting tree or its review items. An assignment refused only because its expiry or its external review round's deadline passed is `claim-lapsed` (or `timeout`/`canceled` when the capture's context ended first), never `prepared-input`. | `stopped-safely` |
 | `lifecycle` | `capture-lifecycle` | The lifecycle could not capture at all: a concurrent capture held it, or it had already stopped or captured. The claim is not stopped again. | `stopped-safely` |
 | `internal` | `capture-internal` | The capture panicked. | `stopped-safely` |
+| `format-failed` | `capture-format-failed` | The manifest's formatter (the [format step](project-manifest-installation.md)) exited nonzero on the exported candidate, typically because it cannot parse a changed file (issue #1831, migration 0106). A formatter timeout, an invalid runner result, or a result that is no verdict (a formatter the runner could not find or start, or a shell's 126/127: `skipped/formatter-unavailable`; a formatter a signal killed, or a shell's 129 to 192: `skipped/infrastructure`) is not this refusal: the candidate is captured unformatted, as before. | `failed` |
 
 Like `uncertain` before it, every reason is terminal for the attempt. It
 grants no candidate, retry, claim renewal or release, and only the claim
 holder can write it. The reasons that refuse the exported work itself
 (`export-size`, `external-review-declaration`, `external-review-scope`,
-`delta-build`) show in the flow console as a `failed` execution, and in
+`delta-build`, `format-failed`) show in the flow console as a `failed` execution, and in
 `/api/factory` as category `generation-refused` (a safe stop is
 `generation-stopped`). A retry of the same work would be
 refused again. Every other reason is a safe stop. Of the safe stops, the
@@ -1305,6 +1525,33 @@ step, for example `candidate-import-transfer-timeout`:
 | `import-receipt` | The import receipt did not match the source |
 | `import-repeat` | A second import was refused |
 | `observe-uid` | The recorded pod UID is invalid |
+
+Since issue #1861, `runs-renew`, `import-renew` and `import-fence` also name
+why the renewal or fence failed, from a closed set: for example
+`runs-renew-evidence-stale` or, after a failed cleanup,
+`cleanup-after-runs-renew-evidence-stale`. The metric uses the same stage.
+The stop itself is unchanged. A failure that carries no cause keeps the bare
+stage.
+
+| Cause | Meaning |
+|---|---|
+| `claim-bound-stale` | The issue evidence stayed stale (intake scans failing) until the fence's wait reached the claim's 15-second reserve. The wait never renews the claim. With a fresh 180-second claim the reserve ends 165 s in, after the default wait bound (150 s at `pollSeconds` 30), so this needs `pollSeconds` 38 or more, or a claim capped by the command's expiry |
+| `evidence-stale` | The evidence stayed stale until the wait's own bound (`2 × pollSeconds + 90 s`, at most 5 minutes) or the verification's deadline ended it. With the defaults a stale wait after every run is imported stops here |
+| `no-wait-stale` | Stale evidence where no wait is allowed: before every run is imported |
+| `issue-observation-stale` | Intake scans complete, but none observed this issue within the evidence window (held behind a lane, deferred, deleted or transferred). It refuses at once and never waits |
+| `evidence-unavailable` | The current proof could not be read (an observation, the policy or the manifest), rather than refused |
+| `proof-refused` | The current proof was refused: a changed snapshot, policy, receipt or candidate |
+| `proof-changed` | The current proof passed but names another command |
+| `claim-lost` | The verification claim is no longer held: replaced, its lease or command expired, or the request is gone |
+| `claim-unavailable` | Renewing or checking the claim failed for another reason (identity, connection, timeout) |
+
+A fence that paused to wait for fresh evidence also logs one line when it
+ends, also when the verification's deadline ended it during its first
+pause: `verification evidence wait: checks=<n> waitedSeconds=<s>
+outcome=<fresh, verification-window or a cause above>`. Its timestamp less
+the waited seconds is when that fence began, to the second. The evidence was
+already stale then, possibly for longer: the line does not say when it went
+stale. The line carries counts and causes only.
 
 The stop and cleanup are unchanged. A failed cleanup after such a stop keeps
 the step, for example `cleanup-after-runs-renew`.
@@ -1429,6 +1676,30 @@ limit, check the change before raising it
 ([killed runs](verification-repair.md#a-killed-run-is-an-infrastructure-stop)).
 A container the runtime itself OOM-killed (the runner too) is the
 different `tests-observe-container tests:oom-killed` stop above.
+`verification-window` (issue #1852) means the runs were still going when
+the signed verification command's window was about to end: the verifier
+stops them 60 seconds before the command's expiry, so the stop record
+names the cause while the request is still live. It is not the manifest's
+run budget, which is `runs-deadline`. Since #1852 the orchestrator adds the
+verification budget, the candidate run pod's deadline (600 s of pulls,
+import wait and margin, plus the longest service readiness, `repeat` x
+`timeoutSeconds` and the analysis, at most 1,800 s), to the execution
+command's window, which is capped at 55 minutes. The verification command
+gets what is left of that window at the hand-off, at most 30 minutes. The
+runs start after the source fetch, the dependency cache and overlay, and the
+pod creates, so only `repeat` x `timeoutSeconds` <= 1,140 s minus that
+preparation is guaranteed. 600 x 2 fits only when the image pulls and the
+import wait are fast
+([budget](project-manifest-installation.md)). The stop therefore means the
+runs, with their pulls, needed more than the remaining window: a large
+budget (600 x 2 with slow pulls, or 600 x 3), a slow preparation, or a
+generation and hand-off that used more of the execution window than the
+budget assumes. The window is checked between the runs' steps and bounds
+every evidence wait in them. A status read or an import that is already in
+flight when the window ends can still outlive the margin; it then stops
+under its own stage, as a plain uncertain stop. Lower `timeoutSeconds` or `repeat`, or retry. The stop is not
+a refusal and is not repaired. Before #1852 the same stop read
+`runs-context`, which still names a verifier shutdown during the runs.
 `already-satisfied` (issue #1100) means the candidate changed only test
 files and its new tests already pass on the base code: the requested
 behaviour appears to exist already. No diagnostic lines follow (every run
@@ -1481,7 +1752,7 @@ verification reconciliation stopped safely: tests-observe-container tests:exit-n
 | `tests` | `report-not-regular` | The report is not a regular file (a directory, FIFO or device) |
 | `tests` | `report-too-large` | The report is larger than 64 MiB |
 | `tests` | `report-parse` | The report is not well-formed JUnit XML (strict parsing, no custom entities, a `testsuites` or `testsuite` root) |
-| `tests` | `report-too-many-tests` | The report has more than 512 test cases, duplicates counted |
+| `tests` | `report-too-many-tests` | The report has more than 8192 test cases (`MaxTests`), duplicates counted |
 | `tests` | `report-name-too-long` | A suite, class or case name is longer than 1024 bytes |
 | `tests` | `report-name-illegal` | A suite, class or case name contains a character XML 1.0 does not allow (see below) |
 | `tests` | `report-too-deep` | Suites are nested more than 16 levels deep, or elements more than 256 |

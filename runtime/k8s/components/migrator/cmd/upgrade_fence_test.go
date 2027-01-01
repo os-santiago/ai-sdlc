@@ -62,13 +62,108 @@ func upgradeProtocolFixture(t *testing.T, schema ...int) (*store.DB, string, str
 	if len(schema) > 0 {
 		count = schema[0]
 	}
-	if count < 34 || count > 105 {
+	if count < 34 || count > 112 {
 		t.Fatal("unsupported fixture schema")
 	}
 	// Owned disposable fixtures may select the historical schema prefix.
 	// Remove the later schema here, never from an operational database.
-	if len(source) != 105 || source[104].Filename != "0105_repository_home.sql" || source[103].Filename != "0104_disposition_unauthorized.sql" || source[102].Filename != "0103_dependency_disposition_guards.sql" || source[101].Filename != "0102_dependency_dispositions.sql" || source[100].Filename != "0101_repository_connect_plans.sql" || source[99].Filename != "0100_append_only_truncate.sql" || source[98].Filename != "0099_repository_connection_unbound.sql" || source[97].Filename != "0098_repository_allowlist.sql" || source[96].Filename != "0097_stop_feedback_supersede.sql" || source[95].Filename != "0096_model_stop_gateway.sql" || source[94].Filename != "0095_engine_metrics_stopped_before_exit.sql" || source[93].Filename != "0094_execution_engine_metrics.sql" || source[92].Filename != "0093_review_model_stop.sql" || source[91].Filename != "0092_repository_connections.sql" || source[90].Filename != "0091_model_stop_diagnostic.sql" || source[89].Filename != "0090_merge_non_required_check_stop.sql" || source[88].Filename != "0089_merge_stranding_retried.sql" || source[87].Filename != "0088_stop_feedback_terminal_verification.sql" || source[86].Filename != "0087_ci_failure_check_items.sql" || source[85].Filename != "0086_review_findings.sql" || source[84].Filename != "0085_flow_console_held_decision.sql" || source[83].Filename != "0084_merge_strandings.sql" || source[82].Filename != "0083_validate_stop_feedback_detail.sql" || source[81].Filename != "0082_stop_feedback_detail_followups.sql" || source[80].Filename != "0081_module_mismatch_decision.sql" || source[79].Filename != "0080_required_check_infra_retry.sql" || source[78].Filename != "0079_verification_stop_review.sql" || source[77].Filename != "0078_repository_readiness.sql" || source[76].Filename != "0077_review_criterion_conflict.sql" || source[75].Filename != "0076_no_change_diagnostic.sql" || source[74].Filename != "0075_stop_feedback.sql" || source[73].Filename != "0074_verification_kill_stop_decisions.sql" || source[72].Filename != "0073_delivery_policy_frozen.sql" || source[71].Filename != "0072_intake_repository_lanes.sql" || source[70].Filename != "0071_publication_base_moved.sql" || source[69].Filename != "0070_tool_call_timeout.sql" || source[68].Filename != "0069_infrastructure_stop_decision.sql" || source[67].Filename != "0068_intake_backoff_resets.sql" || source[66].Filename != "0067_already_satisfied_decision.sql" || source[65].Filename != "0066_delivery_drills.sql" || source[64].Filename != "0065_delivery_approvals.sql" || source[63].Filename != "0064_delivery_quarantine_clears.sql" || source[62].Filename != "0063_delivery_production_soak.sql" || source[61].Filename != "0062_delivery_dependency_refresh.sql" || source[60].Filename != "0061_publication_lookup_retry.sql" || source[59].Filename != "0060_model_call_cap_64.sql" || source[58].Filename != "0059_capture_refusal_reasons.sql" || source[57].Filename != "0058_publication_scope_refusals.sql" || source[56].Filename != "0057_review_budget_exhausted.sql" || source[55].Filename != "0056_generation_trace.sql" || source[54].Filename != "0055_verification_repair_missing_tests.sql" || source[53].Filename != "0054_merge_required_check_failed.sql" || source[52].Filename != "0053_model_call_cap_48.sql" || source[51].Filename != "0052_delivery_journal.sql" || source[50].Filename != "0051_verification_stop_writer.sql" || source[49].Filename != "0050_verification_stops.sql" || source[48].Filename != "0049_verification_repair.sql" || source[47].Filename != "0048_verification_failure.sql" || source[46].Filename != "0047_flow_console_work_reader.sql" || source[45].Filename != "0046_external_review_declaration.sql" || source[44].Filename != "0045_admission_feedback.sql" || source[43].Filename != "0044_external_review_repair.sql" || source[42].Filename != "0043_external_review.sql" || source[41].Filename != "0042_generator_tool_calls.sql" || source[40].Filename != "0041_large_workspace_bounds.sql" || source[35].Filename != "0036_review_feedback.sql" || source[36].Filename != "0037_review_repair.sql" || source[37].Filename != "0038_generic_publication_scope.sql" || source[38].Filename != "0039_flow_console_reader.sql" || source[39].Filename != "0040_merge_retry_before_send.sql" {
+	if len(source) != 112 || source[111].Filename != "0112_per_kind_repair_budget.sql" || source[110].Filename != "0111_candidate_analysis_repair.sql" || source[109].Filename != "0110_engine_budget_syntax_stop.sql" || source[108].Filename != "0109_review_response_policy_stop.sql" || source[107].Filename != "0108_verification_window_decision.sql" || source[106].Filename != "0107_model_stop_answer_truncated.sql" || source[105].Filename != "0106_generation_syntax_gate.sql" || source[104].Filename != "0105_repository_home.sql" || source[103].Filename != "0104_disposition_unauthorized.sql" || source[102].Filename != "0103_dependency_disposition_guards.sql" || source[101].Filename != "0102_dependency_dispositions.sql" || source[100].Filename != "0101_repository_connect_plans.sql" || source[99].Filename != "0100_append_only_truncate.sql" || source[98].Filename != "0099_repository_connection_unbound.sql" || source[97].Filename != "0098_repository_allowlist.sql" || source[96].Filename != "0097_stop_feedback_supersede.sql" || source[95].Filename != "0096_model_stop_gateway.sql" || source[94].Filename != "0095_engine_metrics_stopped_before_exit.sql" || source[93].Filename != "0094_execution_engine_metrics.sql" || source[92].Filename != "0093_review_model_stop.sql" || source[91].Filename != "0092_repository_connections.sql" || source[90].Filename != "0091_model_stop_diagnostic.sql" || source[89].Filename != "0090_merge_non_required_check_stop.sql" || source[88].Filename != "0089_merge_stranding_retried.sql" || source[87].Filename != "0088_stop_feedback_terminal_verification.sql" || source[86].Filename != "0087_ci_failure_check_items.sql" || source[85].Filename != "0086_review_findings.sql" || source[84].Filename != "0085_flow_console_held_decision.sql" || source[83].Filename != "0084_merge_strandings.sql" || source[82].Filename != "0083_validate_stop_feedback_detail.sql" || source[81].Filename != "0082_stop_feedback_detail_followups.sql" || source[80].Filename != "0081_module_mismatch_decision.sql" || source[79].Filename != "0080_required_check_infra_retry.sql" || source[78].Filename != "0079_verification_stop_review.sql" || source[77].Filename != "0078_repository_readiness.sql" || source[76].Filename != "0077_review_criterion_conflict.sql" || source[75].Filename != "0076_no_change_diagnostic.sql" || source[74].Filename != "0075_stop_feedback.sql" || source[73].Filename != "0074_verification_kill_stop_decisions.sql" || source[72].Filename != "0073_delivery_policy_frozen.sql" || source[71].Filename != "0072_intake_repository_lanes.sql" || source[70].Filename != "0071_publication_base_moved.sql" || source[69].Filename != "0070_tool_call_timeout.sql" || source[68].Filename != "0069_infrastructure_stop_decision.sql" || source[67].Filename != "0068_intake_backoff_resets.sql" || source[66].Filename != "0067_already_satisfied_decision.sql" || source[65].Filename != "0066_delivery_drills.sql" || source[64].Filename != "0065_delivery_approvals.sql" || source[63].Filename != "0064_delivery_quarantine_clears.sql" || source[62].Filename != "0063_delivery_production_soak.sql" || source[61].Filename != "0062_delivery_dependency_refresh.sql" || source[60].Filename != "0061_publication_lookup_retry.sql" || source[59].Filename != "0060_model_call_cap_64.sql" || source[58].Filename != "0059_capture_refusal_reasons.sql" || source[57].Filename != "0058_publication_scope_refusals.sql" || source[56].Filename != "0057_review_budget_exhausted.sql" || source[55].Filename != "0056_generation_trace.sql" || source[54].Filename != "0055_verification_repair_missing_tests.sql" || source[53].Filename != "0054_merge_required_check_failed.sql" || source[52].Filename != "0053_model_call_cap_48.sql" || source[51].Filename != "0052_delivery_journal.sql" || source[50].Filename != "0051_verification_stop_writer.sql" || source[49].Filename != "0050_verification_stops.sql" || source[48].Filename != "0049_verification_repair.sql" || source[47].Filename != "0048_verification_failure.sql" || source[46].Filename != "0047_flow_console_work_reader.sql" || source[45].Filename != "0046_external_review_declaration.sql" || source[44].Filename != "0045_admission_feedback.sql" || source[43].Filename != "0044_external_review_repair.sql" || source[42].Filename != "0043_external_review.sql" || source[41].Filename != "0042_generator_tool_calls.sql" || source[40].Filename != "0041_large_workspace_bounds.sql" || source[35].Filename != "0036_review_feedback.sql" || source[36].Filename != "0037_review_repair.sql" || source[37].Filename != "0038_generic_publication_scope.sql" || source[38].Filename != "0039_flow_console_reader.sql" || source[39].Filename != "0040_merge_retry_before_send.sql" {
 		t.Fatal("fixture catalog changed")
+	}
+	if count < 112 {
+		// Reverse 0112: the per-kind repair budget (0037's lineage and
+		// allowance keys, 0044's external attempt check, and the observer's
+		// review repair hand-off policy).
+		if _, err = db.Pool.ExecContext(ctx, `DROP POLICY flow_console_reader ON public.review_repair_handoffs;
+DROP POLICY stop_feedback_reader ON public.review_repair_handoffs;
+ALTER TABLE public.external_repair_executions DROP CONSTRAINT external_repair_executions_attempt_check;
+ALTER TABLE public.external_repair_executions ADD CONSTRAINT external_repair_executions_attempt_check CHECK (attempt BETWEEN 2 AND 5);
+DROP INDEX public.execution_repairs_one_review;
+DROP INDEX public.execution_repairs_one_verification;
+ALTER TABLE public.execution_repairs DROP CONSTRAINT execution_repairs_chain;
+ALTER TABLE public.execution_repairs DROP CONSTRAINT execution_repairs_chain_shape, DROP CONSTRAINT execution_repairs_chain_key, DROP CONSTRAINT execution_repairs_one_attempt;
+ALTER TABLE public.execution_repairs DROP COLUMN attempt, DROP COLUMN repair_budget, DROP COLUMN parent_repair_child;
+ALTER TABLE public.execution_repairs ADD CONSTRAINT execution_repairs_pkey PRIMARY KEY (work_item_uuid);
+DROP INDEX public.repair_model_budgets_work_item;
+ALTER TABLE public.repair_model_budgets DROP CONSTRAINT repair_model_budgets_pkey;
+ALTER TABLE public.repair_model_budgets ADD CONSTRAINT repair_model_budgets_pkey PRIMARY KEY (work_item_uuid);
+ALTER TABLE public.repair_model_budgets ADD CONSTRAINT repair_model_budgets_work_item_uuid_fkey FOREIGN KEY (work_item_uuid) REFERENCES public.execution_repairs(work_item_uuid);
+DELETE FROM public.schema_migrations WHERE filename='0112_per_kind_repair_budget.sql';`); err != nil {
+			t.Fatal(err)
+		}
+		source = source[:111]
+	}
+	if count < 111 {
+		// Reverse 0111: the candidate-analysis repair reason (0081's reason
+		// checks and 0055's empty-summary check).
+		if _, err = db.Pool.ExecContext(ctx, `ALTER TABLE public.verification_failures DROP CONSTRAINT verification_failures_reason_check;
+ALTER TABLE public.verification_failures ADD CONSTRAINT verification_failures_reason_check CHECK (reason IN ('candidate-failed', 'no-test-change', 'no-failing-test', 'out-of-publication-scope', 'delta-too-large', 'module-mismatch'));
+ALTER TABLE public.verification_repair_feedback DROP CONSTRAINT verification_repair_feedback_reason_check;
+ALTER TABLE public.verification_repair_feedback ADD CONSTRAINT verification_repair_feedback_reason_check CHECK (reason IN ('candidate-failed', 'no-test-change', 'no-failing-test', 'out-of-publication-scope', 'delta-too-large', 'module-mismatch'));
+ALTER TABLE public.verification_repair_feedback DROP CONSTRAINT verification_repair_feedback_missing_tests_empty;
+ALTER TABLE public.verification_repair_feedback ADD CONSTRAINT verification_repair_feedback_missing_tests_empty CHECK (reason = 'candidate-failed' OR summary = convert_to('{"failingTests":[],"compilerErrors":[],"missingDependencies":false,"truncated":false}', 'UTF8'));
+DELETE FROM public.schema_migrations WHERE filename='0111_candidate_analysis_repair.sql';`); err != nil {
+			t.Fatal(err)
+		}
+		source = source[:110]
+	}
+	if count < 110 {
+		// Reverse 0110: the syntax location of the budgets' exit codes 30
+		// and 31 (0106's syntax check).
+		if _, err = db.Pool.ExecContext(ctx, `ALTER TABLE public.execution_failures DROP CONSTRAINT execution_failures_syntax_check;
+ALTER TABLE public.execution_failures ADD CONSTRAINT execution_failures_syntax_check CHECK ((syntax_path IS NULL) = (syntax_line IS NULL) AND (syntax_path IS NULL OR exit_code = 29));
+DELETE FROM public.schema_migrations WHERE filename='0110_engine_budget_syntax_stop.sql';`); err != nil {
+			t.Fatal(err)
+		}
+		source = source[:109]
+	}
+	if count < 109 {
+		// Reverse 0109: the review stop reasons response-policy-<rule>
+		// (0093's review reason check).
+		if _, err = db.Pool.ExecContext(ctx, `ALTER TABLE public.review_runs DROP CONSTRAINT review_runs_reason_check;
+ALTER TABLE public.review_runs ADD CONSTRAINT review_runs_reason_check CHECK(reason IN ('','expired','revoked','uncertain','rejected','request-changes','review-budget-exhausted','criterion-conflict','model-provider','model-provider-request-too-large','model-provider-rate-limited','model-deadline'));
+DELETE FROM public.schema_migrations WHERE filename='0109_review_response_policy_stop.sql';`); err != nil {
+			t.Fatal(err)
+		}
+		source = source[:108]
+	}
+	if count < 108 {
+		// Reverse 0108: the verification stop decision verification-window
+		// (0074's decision check and writer policy, with 0081's module-mismatch).
+		if _, err = db.Pool.ExecContext(ctx, `ALTER TABLE public.verification_stops DROP CONSTRAINT verification_stops_decision_check;
+ALTER TABLE public.verification_stops ADD CONSTRAINT verification_stops_decision_check CHECK (decision IN ('', 'incomplete-evidence', 'invalid-delta', 'harness-changed', 'test-deleted', 'no-test-change', 'uncertain', 'candidate-failed', 'no-cross-report', 'regression', 'no-failing-test', 'baseline-failing', 'candidate-secret', 'candidate-analysis', 'out-of-publication-scope', 'delta-too-large', 'already-satisfied', 'candidate-dependencies-unavailable', 'verification-timeout', 'verification-out-of-memory', 'module-mismatch'));
+ALTER POLICY verification_stop_writer ON public.verification_stops WITH CHECK (current_user = 'aisdlc_verifier' AND EXISTS (SELECT 1 FROM public.verification_requests r WHERE r.id = verification_id AND r.state = 'failed' AND r.reason IN ('comparison-failed', 'uncertain', 'revoked') AND r.claim_token IS NOT NULL AND r.xmin = pg_current_xact_id()::xid AND (verification_stops.decision = '' OR (r.reason = 'comparison-failed' AND verification_stops.decision NOT IN ('candidate-dependencies-unavailable', 'verification-timeout', 'verification-out-of-memory')) OR (r.reason = 'uncertain' AND verification_stops.decision IN ('candidate-dependencies-unavailable', 'verification-timeout', 'verification-out-of-memory')))));
+DELETE FROM public.schema_migrations WHERE filename='0108_verification_window_decision.sql';`); err != nil {
+			t.Fatal(err)
+		}
+		source = source[:107]
+	}
+	if count < 107 {
+		// Reverse 0107: the model call stop answer-truncated.
+		if _, err = db.Pool.ExecContext(ctx, `ALTER TABLE public.execution_failures DROP CONSTRAINT execution_failures_model_stop_check;
+ALTER TABLE public.execution_failures ADD CONSTRAINT execution_failures_model_stop_check CHECK (model_stop IN ('provider', 'provider-request-too-large', 'provider-rate-limited', 'deadline', 'gateway'));
+DELETE FROM public.schema_migrations WHERE filename='0107_model_stop_answer_truncated.sql';`); err != nil {
+			t.Fatal(err)
+		}
+		source = source[:106]
+	}
+	if count < 106 {
+		// Reverse 0106: the syntax location columns and the
+		// capture-format-failed stop reason (0092's stop check).
+		if _, err = db.Pool.ExecContext(ctx, `ALTER TABLE public.execution_failures DROP CONSTRAINT execution_failures_syntax_check;
+ALTER TABLE public.execution_failures DROP COLUMN syntax_line;
+ALTER TABLE public.execution_failures DROP COLUMN syntax_path;
+ALTER TABLE public.execution_requests DROP CONSTRAINT execution_requests_stop_reason_check;
+ALTER TABLE public.execution_requests ADD CONSTRAINT execution_requests_stop_reason_check
+    CHECK (stop_reason IN ('', 'aborted', 'expired', 'authority-revoked', 'uncertain', 'candidate-captured',
+        'capture-lifecycle', 'capture-export-size', 'capture-bundle', 'capture-prepared-input', 'capture-claim-lapsed',
+        'capture-timeout', 'capture-canceled', 'capture-proof-phase', 'capture-no-change', 'capture-repair-unchanged-tree',
+        'capture-external-review-declaration', 'capture-external-review-scope', 'capture-delta-build', 'capture-store',
+        'capture-internal', 'repository-disconnected'));
+DELETE FROM public.schema_migrations WHERE filename='0106_generation_syntax_gate.sql';`); err != nil {
+			t.Fatal(err)
+		}
+		source = source[:105]
 	}
 	if count < 105 {
 		// Reverse 0105: the home chain, the set-home plans and the connect
@@ -1387,8 +1482,15 @@ func TestUpgradeFenceRepairProtocolDistinctAndTyped(t *testing.T) {
 	}
 }
 
-// The configuration protocol admits the current catalog (105), a source
-// missing only the home chain (104), a source missing the unauthorized
+// The configuration protocol admits the current catalog (112), a source
+// missing only the per-kind repair budget bridge (111), a source
+// missing the candidate-analysis repair relaxation too (110), a source
+// missing the engine budget syntax stop relaxation too (109), a source
+// missing the review response-policy stop relaxation too (108), a source
+// missing the verification-window decision relaxation too (107), a source
+// missing the model stop answer-truncated relaxation too (106), a source
+// missing the syntax gate too (105), a source missing the home chain too
+// (104), a source missing the unauthorized
 // release reason too (103), a source missing
 // the dependency disposition guards too (102), a source missing
 // the dependency dispositions too (101), a source missing the
@@ -1437,7 +1539,7 @@ func TestUpgradeFenceRepairProtocolDistinctAndTyped(t *testing.T) {
 // console's policy relaxation (46), and a source missing the additive tool
 // journal (0042), and refuses a started tool call.
 func TestConfigurationUpgradeFenceProtocolAdmitsToolJournalSource(t *testing.T) {
-	for _, count := range []int{41, 42, 46, 47, 52, 53, 54, 55, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105} {
+	for _, count := range []int{41, 42, 46, 47, 52, 53, 54, 55, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112} {
 		// One subtest per source, so each fixture database and its pools close
 		// before the next opens: fifty open fixtures exhaust a default
 		// max_connections of 100 and the fence is then denied.

@@ -40,6 +40,12 @@ type workerFailure struct {
 	// stage names a worker exit with a known meaning; empty is the generic
 	// worker-exit stage.
 	stage string
+	// exploration marks an unchanged exploration-budget stop
+	// (ExplorationBudgetStop, issue #1845); rereads is its repeated
+	// identical read count, -1 when it could not be read. For the log line only: the stage stays
+	// worker-exit and nothing decides on either.
+	exploration bool
+	rereads     int
 	// scc is the launcher's untrusted record of SCC's original termination
 	// (zero when absent), for the operator log only.
 	scc executor.SCCTermination
@@ -56,6 +62,20 @@ const RepairNoChangeStage = repair.NoChangeStage
 // GenerationNoChangeStage is candidate.GenerationNoChangeStage, the stop of an
 // initial generation that exited without proposing a change.
 const GenerationNoChangeStage = candidate.GenerationNoChangeStage
+
+// GenerationSyntaxStage is candidate.GenerationSyntaxStage, the stop of a
+// generation whose candidate still held an unparseable changed file
+// (candidate.SyntaxInvalidExitCode, issue #1831).
+const GenerationSyntaxStage = candidate.GenerationSyntaxStage
+
+// EngineBudgetSecondsStage and EngineBudgetStepsStage are the stops of a
+// generation that ended on a launcher budget and whose candidate the syntax
+// gate then refused (candidate.TimeBudgetSyntaxExitCode and
+// StepBudgetSyntaxExitCode, issue #1865).
+const (
+	EngineBudgetSecondsStage = candidate.EngineBudgetSecondsStage
+	EngineBudgetStepsStage   = candidate.EngineBudgetStepsStage
+)
 
 func (e workerFailure) Error() string {
 	if e.stage != "" {
@@ -77,6 +97,13 @@ func (e workerFailure) Unwrap() error {
 // other exit the generic worker-exit stage (""). Only the signed
 // assignment's attempt and repair references are read.
 func workerExitStage(assignment []byte, code int32) string {
+	if stage := candidate.SyntaxRefusedStage(code); stage != "" {
+		// The launcher's syntax gate refused the candidate (issue #1831),
+		// for any generation: initial, repair or external review repair.
+		// A generation a launcher budget ended is named by that budget
+		// (issue #1865), the syntax location kept as its detail.
+		return stage
+	}
 	if code != candidate.NoChangeExitCode {
 		return ""
 	}
@@ -154,6 +181,38 @@ func NoChangeDiagnostic(err error) (cause, counts string, ok bool) {
 	return failed.noChange.Cause, counts, true
 }
 
+// GenerationSyntaxDiagnostic returns the location of the first unparseable
+// changed file of a generation-syntax stop (issue #1831), or of an
+// engine-budget-seconds or engine-budget-steps stop (issue #1865): a clean repository
+// path and its line (0 when the parser named none), from the launcher's
+// untrusted termination record. ok is false for every other stop and for a
+// stop whose record carried none.
+func GenerationSyntaxDiagnostic(err error) (path string, line int, ok bool) {
+	var failed workerFailure
+	if !errors.As(err, &failed) || !candidate.SyntaxRefusedExitCode(failed.code) || failed.stage != candidate.SyntaxRefusedStage(failed.code) || failed.scc.SyntaxPath == "" ||
+		!executor.ValidSyntaxLocation(failed.scc.SyntaxPath, failed.scc.SyntaxLine) {
+		return "", 0, false
+	}
+	return failed.scc.SyntaxPath, failed.scc.SyntaxLine, true
+}
+
+// GenerationSyntaxStopForTest is a generation-syntax stop whose termination
+// record names path and line, for other packages' tests (the worker's log
+// line); it grants and decides nothing.
+func GenerationSyntaxStopForTest(path string, line int) error {
+	return workerFailure{code: candidate.SyntaxInvalidExitCode, recorded: true, stage: GenerationSyntaxStage,
+		scc: executor.SCCTermination{Label: "exit:0", SyntaxPath: path, SyntaxLine: line}}
+}
+
+// EngineBudgetSyntaxStopForTest is the stop of a syntax-refused exit code
+// (candidate.SyntaxRefusedExitCode) whose termination record names path and
+// line, for other packages' tests (the worker's log line); it grants and
+// decides nothing.
+func EngineBudgetSyntaxStopForTest(code int32, path string, line int) error {
+	return workerFailure{code: code, recorded: true, stage: candidate.SyntaxRefusedStage(code),
+		scc: executor.SCCTermination{Label: "exit:22", SyntaxPath: path, SyntaxLine: line}}
+}
+
 // NoChangeStopForTest is a generation-no-change stop carrying diagnostic,
 // for other packages' tests (the worker's log line); it grants and decides
 // nothing.
@@ -185,6 +244,14 @@ func (e modelRequestStop) Unwrap() error { return e.stop }
 // packages' tests (the worker's log line); it grants and decides nothing.
 func ModelRequestStopForTest(stage string, sequence uint64, held, windowLeft time.Duration) error {
 	return modelRequestStop{stop: ControllerError{stage}, sequence: sequence, held: held, windowLeft: windowLeft}
+}
+
+// ExplorationStopForTest is an unchanged step-budget or livelock stop named
+// exploration-budget (issue #1845) with its trace attribute and repeated read
+// count (-1 unknown), for other packages' tests (the worker's log line); it
+// grants and decides nothing.
+func ExplorationStopForTest(code int32, trace string, rereads int) error {
+	return workerFailure{code: code, recorded: true, trace: trace, exploration: true, rereads: rereads}
 }
 
 // WorkerExitStopForTest is a generic worker-exit stop with the launcher's SCC
@@ -250,7 +317,7 @@ func DiagnosticStage(err error) string {
 		}
 	}
 	switch stopped.Stage {
-	case "source-preflight-authority", "source-preflight-snapshot-stale", "sandbox-runtime-class", "source-rate-limited", "source-unavailable", "configuration", "ownership", "resources", "config", "pod", "readiness", "source", "model", "start", "tools", "execution", "execution-authority", "execution-authority-snapshot-stale", "execution-observe", "execution-read", "execution-sequence", "execution-exit-race", "execution-tool-read", "execution-tool-sequence", "execution-tool-publish", "worker-exit", RepairNoChangeStage, GenerationNoChangeStage, "export", "capture", "cleanup", "cleanup-pod", "cleanup-config", "cleanup-confirm":
+	case "source-preflight-authority", "source-preflight-snapshot-stale", "sandbox-runtime-class", "source-rate-limited", "source-unavailable", "configuration", "ownership", "resources", "config", "pod", "readiness", "source", "model", "start", "tools", "execution", "execution-authority", "execution-authority-snapshot-stale", "execution-observe", "execution-read", "execution-sequence", "execution-exit-race", "execution-tool-read", "execution-tool-sequence", "execution-tool-publish", "worker-exit", RepairNoChangeStage, GenerationNoChangeStage, GenerationSyntaxStage, EngineBudgetSecondsStage, EngineBudgetStepsStage, "export", "capture", "cleanup", "cleanup-pod", "cleanup-config", "cleanup-confirm":
 		return stopped.Stage
 	}
 	if strings.HasPrefix(stopped.Stage, "model-") {
@@ -488,6 +555,13 @@ func (e sessionEnd) Trace(ctx context.Context) (steptrace.Trace, bool) {
 	return trace, err == nil
 }
 
+// ExplorationTrace reads the exploration form of the generation's step trace
+// (steptrace.DecodeExploration): false when it could not be read.
+func (e sessionEnd) ExplorationTrace(ctx context.Context) (steptrace.Trace, bool) {
+	trace, err := e.session.ExportExplorationTrace(ctx)
+	return trace, err == nil
+}
+
 // NoChangeTrace reads the no-change form of the generation's step trace
 // (steptrace.DecodeNoChange): false when it could not be read.
 func (e sessionEnd) NoChangeTrace(ctx context.Context) (steptrace.Trace, bool) {
@@ -624,7 +698,15 @@ func finishGeneration(ctx context.Context, db *store.DB, l *Lifecycle, end gener
 		// A worker the controller stopped after a failed model call keeps
 		// that call's stop with the observation (issue #1634), so the stop
 		// comment and the flow console can name the model provider.
-		recorded := observed && recordFailure(ctx, db, l, uid, container, code, noChange, modelStopOf(modelStop))
+		// A syntax-refused exit (issue #1831; a budget's own code since
+		// issue #1865) keeps the location of its first unparseable file,
+		// from the launcher's termination record, with the observation:
+		// diagnostic only, like the no-change cause.
+		var syntax *store.SyntaxLocation
+		if observed && candidate.SyntaxRefusedExitCode(code) && scc.SyntaxPath != "" {
+			syntax = &store.SyntaxLocation{Path: scc.SyntaxPath, Line: scc.SyntaxLine}
+		}
+		recorded := observed && recordFailure(ctx, db, l, uid, container, code, noChange, modelStopOf(modelStop), syntax)
 		// The engine self-report (issue #1670) of a worker whose exit was
 		// observed and that is not exported: an exported one is recorded
 		// with its export below. Evaluation data only, before the stop.
@@ -712,7 +794,20 @@ func finishGeneration(ctx context.Context, db *store.DB, l *Lifecycle, end gener
 	if (ended == candidate.StepBudgetExitCode || ended == candidate.LivelockExitCode || ended == candidate.UnbuiltFinalEditExitCode) && l.Unchanged(exported) {
 		failure := workerFailure{code: ended, recorded: true}
 		if trace != nil {
-			failure.trace = steptrace.Record{Trace: *trace, TestFiles: 0}.Counts().Attribute()
+			counts := steptrace.Record{Trace: *trace, TestFiles: 0}.Counts()
+			failure.trace = counts.Attribute()
+			switch {
+			case ended == candidate.StepBudgetExitCode && counts.Exploration():
+				// The step budget ran out while the run only explored.
+				failure.exploration = true
+				failure.rereads, _ = explorationDetail(ctx, end, reserve)
+			case ended == candidate.LivelockExitCode:
+				// SCC's exit 23 is a tool livelock or its exploration guard:
+				// only the guard's own stop event names it.
+				if rereads, stopped := explorationDetail(ctx, end, reserve); stopped {
+					failure.exploration, failure.rereads = true, rereads
+				}
+			}
 		}
 		return record, failure
 	}
@@ -735,6 +830,49 @@ func finishGeneration(ctx context.Context, db *store.DB, l *Lifecycle, end gener
 		return store.CandidateRecord{}, failure
 	}
 	return record, nil
+}
+
+// explorationTracer is a generation end that can read the exploration form
+// of its step trace (sessionEnd.ExplorationTrace, issue #1845).
+type explorationTracer interface {
+	ExplorationTrace(context.Context) (steptrace.Trace, bool)
+}
+
+// explorationDetail reads the exploration form of the generation's trace
+// through the exploration helper within reserve: the repeated identical read
+// count (-1 when it cannot be read: no room, an earlier helper, an invalid
+// answer) and whether SCC logged its exploration guard stop (false then).
+// Best effort and for the log line only.
+func explorationDetail(ctx context.Context, end generationEnd, reserve time.Time) (rereads int, guardStop bool) {
+	tracer, ok := end.(explorationTracer)
+	if !ok || time.Until(reserve) <= time.Second {
+		return -1, false
+	}
+	ctx, cancel := context.WithDeadline(ctx, reserve)
+	defer cancel()
+	trace, ok := tracer.ExplorationTrace(ctx)
+	if !ok {
+		return -1, false
+	}
+	return trace.RepeatReads, trace.GuardStop
+}
+
+// ExplorationBudgetStop is the name the worker log gives a run that left no
+// change and spent its budget reading (issue #1845): a step-budget run (25)
+// with an exploration-only trace, or an SCC exit 23 whose audit log holds the
+// exploration guard's stop event (a tool livelock, also 23, is never named).
+// The stage stays worker-exit.
+const ExplorationBudgetStop = "exploration-budget"
+
+// GenerationExplorationDiagnostic reports an exploration-budget stop (issue
+// #1845) and its repeated identical read count (-1 when unknown). ok is false
+// for every other stop.
+func GenerationExplorationDiagnostic(err error) (rereads int, ok bool) {
+	var failed workerFailure
+	if !errors.As(err, &failed) || !failed.exploration {
+		return 0, false
+	}
+	return failed.rereads, true
 }
 
 // captureFailure is a refused candidate capture: its enumerated reason

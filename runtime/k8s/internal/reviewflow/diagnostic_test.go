@@ -55,6 +55,9 @@ func TestReviewDiagnosticStageIsBounded(t *testing.T) {
 		ControllerError{Stage: "model-mailbox-read-helper-transport-deadline"}: "model-mailbox-read-helper-transport-deadline",
 		ControllerError{Stage: "model-mailbox-read-helper-transport-expired"}:  "model-mailbox-read-helper-transport-expired",
 		ControllerError{Stage: "model-mailbox-read-helper-transport-other"}:    "model-unknown",
+		ControllerError{Stage: "model-mailbox-read-envelope-expired"}:          "model-mailbox-read-envelope-expired",
+		ControllerError{Stage: "model-mailbox-read-envelope-messages"}:         "model-mailbox-read-envelope-messages",
+		ControllerError{Stage: "model-mailbox-read-envelope-sensitive"}:        "model-unknown",
 	} {
 		if got := DiagnosticStage(err); got != want {
 			t.Fatalf("%v: got %q, want %q", err, got, want)

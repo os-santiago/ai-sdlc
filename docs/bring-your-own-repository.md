@@ -106,6 +106,8 @@ edits:
 | `... at least N test cases ...` | The case count is near or over the report bound; see [step 3](#3-make-verification-match-ci), item 5. |
 | `PostgreSQL sidecar ...` | Check the database name and that the schema is created at startup. Spring Boot gets a sidecar only when its default profile sets a PostgreSQL URL. |
 | `No JUnit report is configured` | Configure a reporter that writes one file and set `verification.result.junitPath`. Without a report, decisions are weak and the reviewer judges them. |
+| `Verification repair is disabled: verification.result.junitPath is not set ...` | Without `junitPath`, verification repair does not run at all, not only that decisions are weak: a candidate whose test fails ends the flow as `no-test-report` after a full generation, even when the failure names one test. Have the command write one JUnit report (for pytest, `--junitxml=ai-sdlc-junit.xml`) and set `verification.result.junitPath`. The installer (`plan`, `local`) and `install.sh doctor --project-manifest` name it too. |
+| `WARNING: the repository uses pytest, which is not in the pinned Python image` | Replace `verification.image` with an image pinned by digest that has pytest and the test dependencies. The proposed command already writes `ai-sdlc-junit.xml`, named by `junitPath`. |
 | `Check publication.allow` | Narrow or widen the source directories a candidate may change; see [scope limits](#scope-limits). |
 
 The full field reference is in
@@ -167,20 +169,29 @@ Open the workflow of the required check and compare it with
    ```
 
 4. **Same toolchain version**, through `verification.image`.
-5. **One JUnit report within the parser's bounds**: at most 512 test cases
-   (`MaxTests`), 64 MiB, names up to 1 KiB. The runner refuses a larger
-   report, so no verification can decide; a larger suite needs a narrower
-   command, for example per module in separate installations. The proposal
+5. **One JUnit report within the parser's bounds**: at most 8192 test cases
+   (`MaxTests`, duplicates counted; 512 before issue #1868), 64 MiB, names up
+   to 1 KiB. The runner refuses a larger report (`report-too-many-tests`), so
+   no verification can decide; a larger suite needs a narrower command, for
+   example per module in separate installations. For Maven, the proposal
    counts the verified modules' test annotations (`@Test`,
    `@ParameterizedTest`, `@RepeatedTest`, `@TestFactory`, `@TestTemplate`,
    plus the tests a class inherits from a test class of its module, without
    the integration tests its Docker handling skips or excludes) and
-   notes a count above 384; above 512 the note is a `WARNING`. The count is
+   notes a count above 6144; above 8192 the note is a `WARNING`. For a pytest
+   proposal, it notes a static count of `def test` functions in `test_*.py`
+   and `*_test.py` files (pytest's default discovery) whenever it finds any,
+   with a `WARNING` above 8192; compare it with `pytest --collect-only -q`.
+   That count is an estimate, not a bound: a parametrized test reports one
+   case per parameter set (context-peer counts about 620 statically and
+   reports about 880), and files over 256 KiB or more than four directories
+   deep are not fully counted. The Maven count is
    a lower bound, because a parameterized or dynamic test reports one case
    per invocation: for quarkus-super-heroes it gives 303 for rest-villains
    and rest-heroes, which report 319 cases, and 518 for all eight of the
-   repository's test-bearing modules, so the full proposal is flagged. Count
-   the cases of the first local run (step 4).
+   repository's test-bearing modules, which the former 512-case bound
+   flagged and the 8192-case bound admits. Count the cases of the first
+   local run (step 4).
 
 ### Docker-dependent tests
 
@@ -515,8 +526,9 @@ JUnit report, and its install failed offline (`ENOTCACHED`).
 - The dependency cache is automated for Maven only; npm is filled by hand;
   Gradle, Go and Python dependencies must be in the image. pnpm and Yarn need
   a custom image.
-- JUnit is proposed for Maven, Gradle and Vitest. Jest (jest-junit), Mocha,
-  `node --test`, Go and unittest need a reporter you configure.
+- JUnit is proposed for Maven, Gradle, Vitest and pytest. Jest (jest-junit),
+  Mocha, `node --test`, Go and unittest need a reporter you configure; until
+  then verification repair does not run for them (`no-test-report`).
 - The workflow scan reads plain job definitions with an indentation scan.
   Reusable workflows (job-level `uses:`, whose checks GitHub reports as
   `<caller> / <called job>`), computed matrices, `include`/`exclude`,
@@ -524,7 +536,7 @@ JUnit report, and its install failed offline (`ENOTCACHED`).
   flagged. An unresolved matrix requires an explicit `--check`. The test job is
   recognized by its `run:` steps; a job that tests only through an action
   (`uses:` steps) is chosen by its name.
-- At most 512 test cases per report, a 600-second command timeout, a 1 GiB
+- At most 8192 test cases per report, a 600-second command timeout, a 1 GiB
   workspace for the tree and build output, and the publication limits above.
 - Production delivery (`--delivery`) builds Quarkus JVM fast-jars only, on
   the reviewed JDK 25 runtime base, and the production role provisions no

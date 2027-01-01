@@ -9,6 +9,8 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import subprocess
+import unicodedata
 
 import dependency_cache_install
 import install_container_run
@@ -64,16 +66,72 @@ def load(path, repository):
 REPOSITORY = re.compile(r'[a-z0-9][a-z0-9._-]{0,99}/[a-z0-9][a-z0-9._-]{0,99}')
 
 
+# Verification repair reads the failing test names from the JUnit report;
+# without verification.result.junitPath it stops at once (#1867).
+REPAIR_DISABLED = ('verification repair is disabled: verification.result.junitPath is not set, so a candidate whose '
+                   'test fails ends the flow as no-test-report instead of being repaired. Have the test command write '
+                   'one JUnit report (for pytest, --junitxml=ai-sdlc-junit.xml) and set verification.result.junitPath '
+                   'to it')
+
+
+def repair_disabled(manifest):
+    """REPAIR_DISABLED when the manifest's verification names no JUnit report,
+    else None."""
+    verification = (manifest or {}).get('verification')
+    result = verification.get('result') if isinstance(verification, dict) else None
+    path = result.get('junitPath') if isinstance(result, dict) else None
+    return None if isinstance(path, str) and path else REPAIR_DISABLED
+
+
 def reviewed(repository, manifest):
     """A repository may be published to when it is a reference or installed."""
     return repository in REFERENCES or (manifest is not None and manifest.get('repository') == repository)
 
 
+# The migrator's refusals of a project manifest (issue #1839): a field error
+# ("invalid project manifest: verification.timeoutSeconds 1200 is outside
+# 30..600") or one of its fixed messages, after the Go log timestamp. They
+# name fields, reviewed bounds and integers, never a manifest string value.
+_REFUSAL = re.compile(r'(?:\d{4}/\d\d/\d\d \d\d:\d\d:\d\d )?'
+                      r'(invalid project manifest: \S.*|project manifest does not match the installation repository'
+                      r'|a reference repository uses its built-in manifest)')
+REFUSAL_LIMIT = 1024
+
+
+def refusal_reason(stderr):
+    """The migrator's refusal from a failed compile's standard error, or None.
+
+    Only the last line that is wholly a migrator refusal is kept, with
+    control and format characters replaced and its length bounded; any other
+    output (a panic, the container runtime's own lines) is never echoed: the
+    input holds the manifest, which may carry secrets.
+    """
+    if isinstance(stderr, bytes):
+        stderr = stderr.decode('utf-8', 'replace')
+    for line in reversed((stderr if isinstance(stderr, str) else '').splitlines()):
+        line = ''.join(' ' if unicodedata.category(c) in ('Cc', 'Cf', 'Zl', 'Zp') else c for c in line).strip()
+        match = _REFUSAL.fullmatch(line)
+        if match:
+            reason = match.group(1)
+            return reason if len(reason) <= REFUSAL_LIMIT else reason[:REFUSAL_LIMIT - 3] + '...'
+    return None
+
+
 def compile_installation(run, provider, image, policy, manifest):
-    """Compile with the pinned migrator; it refuses references and mismatches."""
-    result = install_container_run.run(run, [provider, 'run', '--rm', '-i', '--network=none', '--log-driver=none', image,
-                                             'compile-project-installation'],
-                                       input=json.dumps({'policy': policy, 'manifest': manifest}), capture_output=True)
+    """Compile with the pinned migrator; it refuses references and mismatches.
+
+    A refusal is raised with the migrator's bounded reason (refusal_reason),
+    so the operator sees which field to correct.
+    """
+    try:
+        result = install_container_run.run(run, [provider, 'run', '--rm', '-i', '--network=none', '--log-driver=none',
+                                                 image, 'compile-project-installation'],
+                                           input=json.dumps({'policy': policy, 'manifest': manifest}), capture_output=True)
+    except subprocess.CalledProcessError as error:
+        reason = refusal_reason(error.stderr)
+        if reason is None:
+            raise
+        raise ValueError('The pinned migrator refused the project manifest: ' + reason) from None
     if len(result.stdout) > 4 * MAX_BYTES:
         raise ValueError('Project installation output exceeded its bound')
     compiled = json.loads(result.stdout)

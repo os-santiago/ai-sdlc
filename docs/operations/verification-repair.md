@@ -11,16 +11,22 @@ repairable the same way, once, with fixed feedback instead of a summary
 outside the repository's publication scope (`out-of-publication-scope` or
 `delta-too-large`, [below](#publication-scope-refusals), #982) and of one that
 changes only modules other than the one its issue declares (`module-mismatch`,
-[below](#module-mismatch-refusals), #1353). Its calls and bytes come only from the original work item budget's
+[below](#module-mismatch-refusals), #1353), and a refusal because an analysis
+command newly fails (`candidate-analysis`, with an analysis summary,
+[below](#analysis-refusals), #1872). Its calls and bytes come only from the original work item budget's
 remaining capacity, which always includes the
 [repair reserve](review-repair.md#repair-reserve) the first attempt could not
 use (the model mailbox ends it on its step budget at its call allocation, so
 it still ends with a captured candidate; the repair child is ended at its
 remaining calls the same way), under the original authority; it runs in its own window of at most
 55 minutes, like a review repair child. The repaired candidate goes through full verification and
-a fresh independent review. Exactly one repair is possible per issue, of
-either kind: a verification repair and a [review repair](review-repair.md)
-share the single `maxRepairs: 1`. Any later refusal ends the work, failing
+a fresh independent review. How many repairs an issue gets is its
+[repair budget](#repair-budgets): under the **per-kind** budget (the default
+of a new installation, `maxRepairs: 2`) one verification repair and one
+[review repair](review-repair.md), at most three attempts, and a repair never
+follows a repair of the same kind; under the **shared** budget
+(`maxRepairs: 1`, every installation before issue #1876) exactly one repair of
+either kind. A refusal after the budget is spent ends the work, failing
 closed.
 
 The feature is **off by default**.
@@ -36,10 +42,12 @@ New installations opt in with `--verification-repair` on `install.py plan` or
 `install.py local`. It requires `--review-repair` (and so
 `--independent-review`) and the verification profile, and:
 
-- adds `verificationRepair: true` to the generation profile next to review
-  repair's `maxRepairs: 1`. The profile digest binds it into each original
-  signed generation, so the option is **not retroactive**: a candidate
-  generated before it was enabled is never repaired this way;
+- adds `verificationRepair: true` to the generation profile next to the
+  [repair budget](#repair-budgets)'s `maxRepairs` (2 for per-kind, the
+  default of a first installation; 1 for shared). The profile digest binds it
+  into each original signed generation, so the option is **not
+  retroactive**: a candidate generated before it was enabled is never
+  repaired this way;
 - enables verification failure summaries (`verificationFailureSummary.enabled`)
   and sets the chart value `verificationRepair.enabled`, which renders
   `AI_SDLC_VERIFICATION_REPAIR=true` for the components and the migrator (the
@@ -53,6 +61,69 @@ can tell a weakened test from a fixed one, so the refusal is not repaired
 (outcome `no-test-report`). Schema 49 (`0049_verification_repair.sql`) and
 matching component and mailbox images are required; missing-tests refusals
 also need schema 55 (`0055_verification_repair_missing_tests.sql`).
+
+## Repair budgets
+
+`--repair-budget` (`install.repairBudget` in an OpenShift beta
+configuration) selects how many repairs an issue gets. It requires
+`--verification-repair`.
+
+| Budget | `maxRepairs` | Repairs per issue | Attempts |
+| --- | --- | --- | --- |
+| `per-kind` | 2 | one verification repair and one review repair, in either order; the second repairs the first repair's candidate | at most 3 |
+| `shared` | 1 | one repair of either kind | at most 2 |
+
+- **Default.** A first installation with `--verification-repair` and no
+  `--repair-budget` gets `per-kind`. Re-running `install.py local` (or
+  `./install.sh openshift up`) on an existing installation without
+  `--repair-budget` **keeps the recorded budget**: an installation recorded
+  with `maxRepairs: 1` renders exactly the same generation profile and
+  digest as before, and keeps the shared budget. Turning verification repair
+  on later on an installation that did not have it takes the default.
+- **Switching an existing installation, without `openshift down`.** Run the
+  same `install.py local` (or `openshift up`, with
+  `"repairBudget": "per-kind"` in `install`) once with
+  `--repair-budget per-kind`; `shared` switches back. The generation profile
+  and its digest change in place, the components reload it, and no
+  reinstallation is needed. The change is **not retroactive** and does not
+  carry the old budget over: a repair derives only under the profile its
+  original generation was signed under, so a repair that work in flight
+  would still need after the switch is not derived: its hand-off is
+  recorded `stale` (`terminal-rejection` when the new budget no longer
+  allows that repair at all), and the work stops safely without a repair,
+  failing closed.
+  Switch when no work is in flight (let active work finish first); new work
+  gets the new budget. Schema 112 (`0112_per_kind_repair_budget.sql`) and matching images are
+  required; an upgrade applies the migration before the profile can be
+  switched (an older image refuses a `maxRepairs: 2` profile, failing closed).
+- **Bounds.** Each bound of a single repair still holds for each repair:
+  the signed hand-off and inbox, the original authority and profile, its own
+  window of at most 55 minutes, full verification and a fresh independent
+  review of the repaired candidate. The three attempts share the one work
+  item budget: the first repair gets the budget's remaining capacity (the
+  [repair reserve](review-repair.md#repair-reserve) plus the first attempt's
+  leftover); the second gets what is then left, the remaining capacity minus
+  the first repair's allowance use, so all three attempts together never
+  exceed the budget. The database repeats the chain rules
+  (`execution_repairs`: one row per attempt and per kind; an attempt-3 row
+  must chain onto an attempt-2 row of the same work item derived under the
+  per-kind budget).
+- **When the budget is spent.** A refusal of a candidate whose budget is
+  spent (the shared budget's one repair, a second repair's candidate, or a
+  repair's candidate refused by the kind it already used) records
+  `terminal-rejection`, and the orchestrator closes the work through the
+  signed stop, as before. The flow console names that stop
+  `repair-budget-spent`, with the repairs that spent the budget in the
+  attribute `spent` (`verification`, `review`, `verification:review` or
+  `review:verification`, in attempt order), on the verification or review stage that refused it
+  ([flow console](#flow-console)). The stored outcome does not tell a spent
+  budget from an integrity mismatch of the refused candidate (its payload
+  not binding its record, which also records `terminal-rejection`), so a
+  repair child's mismatch is shown as `repair-budget-spent` too; both stop
+  the work the same way.
+- **Model upstream runtime transition.** The reviewed transition
+  (`tools/model_upstream_runtime_upgrade.py`) still requires `maxRepairs: 1`
+  and refuses a per-kind profile; switch the budget after it.
 
 ## How a repair is derived
 
@@ -90,8 +161,9 @@ also need schema 55 (`0055_verification_repair_missing_tests.sql`).
    (`execution_repairs.parent_verification_id`), the child allowance
    (`repair_model_budgets`) and the filtered summary for the child, with the
    refusal's reason (`verification_repair_feedback`). It also appends the signed `execute-work`
-   command. The work item key in `execution_repairs` allows one repair of
-   either kind per issue. The derivation must happen before the original
+   command. `execution_repairs` allows one repair per attempt and per kind,
+   and a second repair only under the per-kind budget
+   ([repair budgets](#repair-budgets)). The derivation must happen before the original
    request expires, while the original generation, the refused verification
    and the signed handoff are valid. The child then runs in its own window, a
    full generation lifetime from the derivation (`execution.RepairExpiry`, at
@@ -145,8 +217,7 @@ capacity.
 `no-test-change` (the candidate changed no test file) and `no-failing-test`
 (no candidate test was shown to fail on the base code, which also covers
 timeouts, skipped tests and new tests missing from the cross report) mean
-the same thing:
-the change may be right, but its tests do not demonstrate it. A generation
+the same thing: the change may be right, but its tests do not demonstrate it. A generation
 that ran out of steps before writing its tests ends this way. The fix is
 clear and needs nothing from the candidate, so with verification repair
 enabled these refusals are repairable too, through exactly the same route:
@@ -180,6 +251,25 @@ enabled these refusals are repairable too, through exactly the same route:
   after the first rule. No candidate-derived text, no fence and no context
   pack focus are added.
 
+  The `no-failing-test` text also names the cause of issue #1870, worded
+  for every language: when a test file cannot even be loaded on the base
+  code (for example, a Python test module that imports a name only the
+  change adds), only its new tests count, and only when every test file that
+  fails to load is one the change adds or modifies. A sentence marked for
+  pytest says that only module-level test functions count, not tests inside
+  a class or existing tests of that module, and referring to the new code
+  inside the test makes the test fail on the base code on its own. Like the rest
+  of the feedback, this text is fixed. It names the cause in every
+  `no-failing-test` repair, because the refusal carries no candidate-derived
+  detail to the child.
+
+**Tests that do not load on the base code.** Since `decide/v14`, new
+module functions of a Python test module that did not import on the base
+code count as failing there, under the
+[collection-failure rule](../architecture/generic-inner-loop.md#verification-with-the-repositorys-own-tests-repository-testsv1).
+Before, they were missing from the cross report and the candidate was
+refused `no-failing-test` (issue #1870).
+
 **Trade-off.** A refusal that only means "missing tests" now costs one more
 model round, from the same work item budget (the repair reserve and the
 first attempt's leftover), instead of ending the work. In exchange, a
@@ -188,11 +278,12 @@ chance it needs. The repaired candidate must still pass `Decide` in full
 (fail-to-pass with a per-test report, no regression, no harness change, no
 test deletion) and a fresh independent review, so the repair cannot weaken
 the bar. It cannot loop either: any refusal of the repaired candidate is
-terminal. A missing-tests repair also uses up the work item's single repair
-slot, which every verification repair shares with review repair
-(`maxRepairs: 1`): a repaired candidate that the independent review then
-answers with `request_changes` cannot get a review repair, and the work
-ends. `no-failing-test` is decided from one cross run; a test that
+terminal. A missing-tests repair also uses up the work item's verification
+repair: under the shared budget (`maxRepairs: 1`) it is the one repair, so a
+repaired candidate that the independent review then answers with
+`request_changes` cannot get a review repair, and the work ends; under the
+per-kind budget that refusal gets the one review repair
+([repair budgets](#repair-budgets)). `no-failing-test` is decided from one cross run; a test that
 passes on the base code by chance (a flaky test) can therefore make a
 correct candidate pay for one repair round, which the same rules bound.
 
@@ -379,6 +470,57 @@ hide changes from the check, which fails safe: no continuation starts, and
 verification counts the export itself. There is no flag; the check needs only the worker
 image of this change. With an older worker image, generations behave as
 before.
+
+## Analysis refusals
+
+A `candidate-analysis` refusal means an analysis command
+(`verification.analysis`, for example `ruff check` or `go vet`) passed on the
+base code and failed on the candidate, after every test rule passed. A lint
+finding (an unused import, a formatting difference) is the most mechanical
+failure a candidate can have, so with verification repair enabled it is
+repairable once (issue #1872), through the same route as `candidate-failed`:
+
+- the verifier records an analysis summary
+  ([verification-failure-summary](verification-failure-summary.md#analysis-summary),
+  record `v4`) and the refusal fact in the refusal's transaction, only when
+  the installation enables verification repair (schema 111,
+  `0111_candidate_analysis_repair.sql`, a relaxation). A schema without it,
+  or an installation without verification repair, records the plain refusal,
+  which stays terminal;
+- the same decision, outcomes (the per-test report requirement included),
+  signed command, orchestrator checks, reserve, budget, window, lineage, one
+  repair per work item and closure apply. The child's feedback row keeps the
+  reason and the summary; `repair.SummaryShape` binds the two wherever they
+  are read;
+- the child's prompt names each failed command by its manifest index, its
+  argv and directory (from the bound manifest, trusted) and its exit code,
+  then a fenced block of quoted locations and rule codes:
+
+  ```text
+  - verification.analysis.commands[0] (ruff check --no-cache ., run from the repository root) exited with code 1; it reported the locations below.
+  <untrusted-verification-failure>
+  analysis-command 0 exit-code 1
+  analysis-finding 0 "src/words.py:1:8" "F401"
+  truncated false
+  </untrusted-verification-failure>
+  ```
+
+  A command without locations is named alone. The section forbids
+  disabling, suppressing or reconfiguring the analysis;
+- the operator log names the failed commands and exit codes on every
+  installation:
+  `verification reconciliation stopped safely: refused-candidate-analysis analysis=commands[0]:exit=1`.
+
+**Prevention.** Every generation assignment of a repository with analysis
+carries its commands (`analysis`, omitted otherwise), and the prompt lists
+them as commands verification runs on the candidate. The commands have no
+size room of their own: when they alone would push an assignment over
+`MaxAssignmentBytes`, preparation drops them (the assignment is otherwise
+unchanged) and a repair then names each failed command by its index only.
+With the repository's
+toolchain the generator is told to run them once with `run_shell`; otherwise
+to follow their configuration. Running them in a separate pod after
+generation (like the format step) is not done.
 
 ## Module mismatch refusals
 
@@ -965,9 +1107,11 @@ neither the tool's candidate nor the build check. The export used to read
 every file of the repository, so such a file reached verification, review and
 publication although no `build_test` run and no build check ever saw it.
 
-With generator tools offered, the launcher therefore aligns the export with
-`GitCandidate` before every exit the controller exports (0, 23, 25, 26, 27
-and 28): it removes each file the candidate's ignore rules ignore that is not
+The launcher therefore aligns the export with `GitCandidate` before every
+exit the controller exports (0, 23, 25, 26, 27 and 28). Since issue #1831 it
+does so with or without generator tools, because the
+[syntax gate](executor-failure-diagnostics.md#syntax-invalid-exit-29) lists
+the candidate with the same ignore rules: it removes each file the candidate's ignore rules ignore that is not
 in the baseline commit, and each directory left empty by a removal. The
 exported candidate then holds exactly the files `GitCandidate` stages:
 
@@ -1401,9 +1545,15 @@ decide reason (`decision`), so a missing-tests or publication scope repair
 shows the same path as a `candidate-failed` one: verification, repair, then the child's generation.
 A repair child that ended without a change stops with diagnostic
 `repair-no-change` ([a repair without a change](#a-repair-without-a-change)).
-When the repaired candidate is refused, the flow ends in `terminal-rejection`
-and its trigger is that latest refusal (the child's own decide reason), not
-the refusal that started the repair. The child's model calls and captured
+When a repaired candidate is refused and the [repair budget](#repair-budgets)
+is spent, the decision is named `repair-budget-spent` (status
+`terminal-rejection`) with the attribute `spent` (the repairs that spent the
+budget, in attempt order: `verification`, `review`, `verification:review`
+or `review:verification`); a review refusal whose budget is spent shows the same
+`review` event with step `repair`. The flow ends at the repair station with
+that cause, and its trigger is that latest refusal (the child's own decide
+reason, or the review's verdict), not the refusal that started the repair.
+A `terminal-rejection` of an original candidate keeps its name. The child's model calls and captured
 candidate are generative work. Its pods, verification, decisions and closure
 are automated work.
 

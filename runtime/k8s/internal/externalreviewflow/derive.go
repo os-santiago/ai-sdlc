@@ -85,15 +85,16 @@ func startCommand(p authority.Policy, receipt, payload []byte) (execution.Comman
 }
 
 // childExpiry is the expiry of a child derived at now for a round with
-// deadline (milliseconds): a full generation lifetime (execution.RepairExpiry),
+// deadline (milliseconds): a full generation and verification window
+// (execution.RepairExpiry),
 // cut by the deadline. It refuses a window that has ended, and, when the child
 // is offered CI tools (a tool budget and tools, the spec its assignment
 // carries: execution.ToolsFor), one the deadline cuts below one whole tool run
 // plus the reserve for editing and the final answer once the child's
 // generation starts (executor.RepairRoom after execution.RepairStartSeconds):
 // such a child cannot finish.
-func childExpiry(now time.Time, deadline int64, profile executor.Profile, tools *generatortools.Spec, startSeconds int) (int64, bool) {
-	expires := min(deadline, execution.RepairExpiry(now, profile.MaxSeconds, startSeconds))
+func childExpiry(now time.Time, deadline int64, profile executor.Profile, tools *generatortools.Spec, startSeconds, verificationSeconds int) (int64, bool) {
+	expires := min(deadline, execution.RepairExpiry(now, profile.MaxSeconds, startSeconds, verificationSeconds))
 	window := time.UnixMilli(expires).Sub(now)
 	if window <= 0 || !executor.RepairRoom(profile, tools, int(window/time.Second)-execution.RepairStartSeconds(startSeconds)) {
 		return 0, false
@@ -110,7 +111,7 @@ func deriveExpiry(now time.Time, deadline int64, profile executor.Profile, repos
 	if !ok {
 		return 0, false
 	}
-	return childExpiry(now, deadline, profile, tools, execution.StartSecondsFor(repository, projectSHA256))
+	return childExpiry(now, deadline, profile, tools, execution.StartSecondsFor(repository, projectSHA256), execution.VerificationSecondsFor(repository, projectSHA256))
 }
 
 // DeriveEffect is reachable only through the orchestrator's signed inbox. It
