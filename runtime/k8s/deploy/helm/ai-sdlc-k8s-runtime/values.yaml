@@ -9,18 +9,79 @@ image:
   pullPolicy: IfNotPresent
 imagePullSecrets: []
 serviceAccount: {create: true, name: ""}
+# Readiness probe timeout (seconds) of every runtime component. 0 omits the
+# field, so the kubelet default (1 s) applies and installations recorded
+# before this setting render unchanged. The installer sets 5 for new
+# installations: /readyz bounds its own checks to 3 s, and a 1 s probe
+# cancels a slow API or database read and reports it as a missing dependency.
+probes: {readinessTimeoutSeconds: 0}
+# Prometheus metrics (docs/operations/metrics.md). Off by default: nothing
+# below renders and installations recorded before this setting render
+# unchanged. Enabled, each runtime component also listens on port, serving
+# only GET /metrics (bounded counters, never issue or model content), and a
+# NetworkPolicy admits scrapeFrom to that port alone, never to the
+# component's routes. Requires networkPolicy.enabled.
+metrics:
+  enabled: false
+  port: 9090
+  # NetworkPolicy peers that may scrape, required when enabled, for example
+  # [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: monitoring}}}].
+  scrapeFrom: []
+  # A Prometheus Operator PodMonitor for the metrics port. Needs the
+  # monitoring.coreos.com CRDs (OpenShift user workload monitoring has them).
+  podMonitor: {enabled: false, interval: 30s}
 runtime:
   intakePaused: false
   mode: maintenance
   # Administrative first-install exclusion; not a workflow pause/cleanup API.
   # Installer must prove no history or owned execution before stopping services.
   paused: false
+  # Disconnect-only end state (issue #1757): no repository is served. The last
+  # policy stays in place and must be frozen (inner, and outer with build);
+  # the intake and every delivery Deployment render 0 replicas, while
+  # PostgreSQL and the flow console keep running. Only the installer's
+  # repository disconnect sets it: it renders unbound=true first, waits until
+  # no intake or delivery pod runs, and only then runs the migrator's
+  # unbind-repository (store.UnbindRepository's precondition).
+  unbound: false
 candidate:
   credentialRevision: ""
   configJSON: ""
   apiServerCIDRs: []
+  # Generator tools: bind the execution controller to a Role in ai-sdlc-ci
+  # (created by ./install.sh local --tekton-ci) to run catalog pipelines.
+  generatorTools: false
+  # Format step (issue #1512): when the installed project manifest declares
+  # verification.format (verification mode), the execution controller runs
+  # that formatter on each exported candidate, before capture, in one offline
+  # pod in ai-sdlc-verifiers (the verification image, the sealed dependency
+  # cache and the verification resource bounds), and gets a Role there for it.
+  # false opts out: the candidate is then captured unformatted and its
+  # evidence records the step as skipped (installation).
+  formatStep: true
 verifier:
   digest: ""
+  # Mount the pre-existing Secret ai-sdlc-source-reader (key credential.json:
+  # a read-only token scoped to the configured repository) into the verifier
+  # container only, so verification and review read source authenticated
+  # instead of from the forge's anonymous quota. Never mounted into the pods
+  # the verifier creates. See docs/operations/helm-chart-secret-contract.md.
+  sourceCredential: false
+# Sandbox RuntimeClass for every executor, reviewer and verification pod. Use
+# the platform's standard sandbox class (for example gvisor on GKE Sandbox,
+# kata on OpenShift sandboxed containers, kata-mshv-vm-isolation on AKS Pod
+# Sandboxing). The local kind installer creates ai-sdlc-offline. Controllers
+# verify the class exists before they become ready; there is no unsandboxed
+# fallback. The installer writes the same name into the execution and review
+# configuration documents; the chart rejects a mismatch. The class's
+# scheduling (nodeSelector, tolerations) is accepted as admission adds it.
+sandbox:
+  runtimeClassName: ai-sdlc-offline
+  # Per-pod overhead headroom for a class with overhead.podFixed (Kata adds
+  # one, for example cpu 250m and memory 350Mi). Each sandbox namespace quota
+  # grows by it for every pod it admits, and the controllers refuse a class
+  # whose overhead exceeds it. Empty: only a class without overhead is used.
+  podOverhead: {cpu: "", memory: ""}
 intake:
   configJSON: ""
   credentialSecret: ai-sdlc-github-client
@@ -38,6 +99,126 @@ project:
   # Set from the migrator's project installation output; sizes the verifier
   # namespace for the manifest's three concurrent repository-tests runs.
   verifierQuota: {}
+# Optional in-cluster dependency proxy (docs/operations/dependency-cache.md).
+# Off by default: nothing renders. Enabled (installer: --dependency-proxy
+# maven,npm), it creates the ai-sdlc-dependencies namespace with a deny-all
+# policy and one caching proxy (Maven on port 8080, npm on 8081) whose cache
+# is a PersistentVolumeClaim. The proxy is the only pod there with egress
+# (DNS, and HTTPS to the configured upstream hosts only) and accepts only
+# dependency task pods of clientNamespace labelled
+# ai-sdlc.io/ci-egress: dependency-proxy. Verification and test pods never
+# reach it: they stay network=none or deny-all.
+dependencyProxy:
+  enabled: false
+  image: docker.io/nginxinc/nginx-unprivileged@sha256:0c79d56aee561a1d81c63f00eee5fb5fe29279560cdc55e91425133104c7fbe6
+  # The namespace of the dependency tasks (the Tekton CI namespace).
+  clientNamespace: ai-sdlc-ci
+  maven:
+    enabled: true
+    # Requests are proxied to https://<upstreamHost>/maven2/ with
+    # certificate verification; artifacts are cached as immutable.
+    upstreamHost: repo.maven.apache.org
+    # Optional allowlist of repository path prefixes (groupId paths ending
+    # in "/", for example "io/quarkus/"). Empty proxies the whole repository.
+    allowedPaths: []
+  npm:
+    enabled: false
+    upstreamHost: registry.npmjs.org
+    # Optional allowlist of package names or whole scopes ("react",
+    # "@types/*"). Empty proxies the whole registry.
+    allowedPackages: []
+    # Pass npm audit's bulk advisory requests (POST, never cached) to the
+    # upstream. They disclose the dependency names and versions of the
+    # audited lockfile to the registry; needed only by npm audit fix.
+    audit: false
+  storageSize: 20Gi
+  # Empty: storage.storageClass. One proxy pod writes the cache.
+  storageClass: ""
+  accessMode: ReadWriteOnce
+# Trusted resolution of candidate dependency overlays (epic #1035 step 2,
+# docs/operations/dependency-cache.md#candidate-overlays). The installer
+# enables it with --dependency-overlay (verification mode, a project manifest
+# with verification.dependencies.overlayPath, Tekton CI and a repository
+# manager). Enabled, the verifier may create only the catalog's
+# ai-sdlc-maven-dependency-overlay runs, and the ai-sdlc-ci-overlay-sealer
+# account seals their deps-overlay-* claims; both are bounded by RBAC and the
+# admission policies in files/dependency-overlay-policies.yaml.
+dependencyOverlay:
+  enabled: false
+  # The work claim each resolution fills and seals.
+  storageSize: 2Gi
+  # Empty: storage.storageClass, else the default class. ai-sdlc-shared with
+  # ReadWriteMany on a kind cluster created with --workers --shared-storage;
+  # any ReadWriteMany class (--shared-storage-class) elsewhere.
+  storageClass: ""
+  accessMode: ReadWriteOnce
+  # How long a verification waits for the sealed overlay (60-1800): one
+  # resolution run (at most 900 s) and its wait for the CI fetch pod.
+  waitSeconds: 1200
+# Automated refresh and seal of the verifier's base dependency cache (issue
+# #1057, docs/operations/dependency-cache.md#automated-refresh-and-seal). The
+# installer enables it with --dependency-cache-auto (verification mode, a
+# project manifest with verification.dependencies and 1-8 tekton.modules,
+# Tekton CI and a repository manager). Enabled, a verification that finds no
+# sealed deps-<key> for its base key may create one catalog
+# ai-sdlc-maven-dependency-cache run, and waits for it; the
+# ai-sdlc-ci-cache-sealer account seals the filled deps-<key> claim. Both are
+# bounded by RBAC and the admission policies in
+# files/dependency-cache-policies.yaml.
+dependencyCacheAuto:
+  enabled: false
+  # The work claim each fill writes and seals (the base cache).
+  storageSize: 8Gi
+  # Empty: storage.storageClass, else the default class. ai-sdlc-shared with
+  # ReadWriteMany on a kind cluster created with --workers --shared-storage;
+  # any ReadWriteMany class (--shared-storage-class) elsewhere.
+  storageClass: ""
+  accessMode: ReadWriteOnce
+  # How long a verification waits for the sealed cache (60-3600). A fill
+  # that outlasts the wait keeps running and seals for later verifications.
+  waitSeconds: 1200
+# Optional in-cluster repository manager (Sonatype Nexus Repository Community
+# Edition): the single controlled egress to Maven Central for trusted
+# dependency stages, caching what it fetches. See
+# docs/operations/repository-manager.md. The installer enables it with
+# --repository-manager nexus and creates the admin Secret
+# repository-manager-admin in ai-sdlc-dependencies before rendering.
+repositoryManager:
+  enabled: false
+  # Nexus Repository 3.99.0 (Docker Hub sonatype/nexus3:3.99.0, index digest).
+  image: docker.io/sonatype/nexus3@sha256:88b503a63083c9b24c56de9f24b4fd991d7de4afe4c7bf6572835157e574e62b
+  # The provisioning sidecar's interpreter (python:3.14.10-alpine3.24, index
+  # digest); it runs files/repository-manager-provision.py, standard library only.
+  provisionerImage: docker.io/library/python@sha256:5862d971d1f0ae26b258cefa4e893556b1d3aba81bd2ff30888704ad378bab67
+  # Namespace of the consumers (the Tekton CI namespace); only its pods
+  # labelled ai-sdlc.io/ci-egress: repository-manager reach the manager.
+  clientNamespace: ai-sdlc-ci
+  # The maven-central proxy's remote: an HTTPS repository root ending in "/".
+  upstreamURL: https://repo.maven.apache.org/maven2/
+  # Optional IPv4 CIDRs the manager may reach on TCP 443 (the upstream's
+  # addresses). Empty allows public addresses only, as the dependency proxy:
+  # NetworkPolicy cannot match host names, so the upstream host is bound by
+  # the manager's configuration.
+  upstreamCIDRs: []
+  # Released artifacts are immutable (-1: never re-fetched); metadata and
+  # "not found" answers are re-checked after these many minutes, so a newly
+  # published release becomes visible.
+  contentMaxAgeMinutes: -1
+  metadataMaxAgeMinutes: 60
+  negativeCacheMinutes: 10
+  # The operator's acceptance of the Community Edition EULA and its mandatory
+  # telemetry notice (--repository-manager-accept-terms); provisioning
+  # refuses to accept them otherwise.
+  acceptTerms: false
+  # JVM heap and direct memory, and the container memory (request and
+  # limit) that must hold both plus at least 512 MiB of JVM overhead.
+  heapMiB: 768
+  directMemoryMiB: 512
+  memoryMiB: 2048
+  storageSize: 20Gi
+  # Empty: storage.storageClass. One Nexus pod writes the volume.
+  storageClass: ""
+  accessMode: ReadWriteOnce
 migrator:
   enabled: true
   digest: ""
@@ -53,13 +234,117 @@ postgres:
     enabled: false
     image: docker.io/library/postgres:17-alpine@sha256:005c5c37db96c1e6652a79ea31f9886402fba81ac95dc2db897739121dd7f8f2
     storageSize: 2Gi
+    # Empty: storage.storageClass. Fixed at first install: a StatefulSet's
+    # volumeClaimTemplates cannot change.
     storageClass: ""
+    accessMode: ReadWriteOnce
   cloudNativePG:
     enabled: true
     clusterName: ai-sdlc-postgres
     instances: 1
     storageSize: 1Gi
+    # Empty: storage.storageClass, else the operator's default.
+    storageClass: ""
   databaseURLSecret: {name: ai-sdlc-postgres-app, key: uri}
+# Scheduled database backup (docs/operations/backup-and-restore.md). Off by
+# default: nothing below renders and recorded installations render unchanged.
+# Enabled, a CronJob runs pg_dump --format=custom as the bootstrap owner, read
+# from the database Secret (postgres.databaseURLSecret or the CloudNativePG
+# <clusterName>-app Secret), against the same database the components use,
+# bundled or external. Each run writes one timestamped file to the backup
+# volume and keeps the newest retention files.
+backup:
+  enabled: false
+  # Cron schedule, interpreted in timeZone.
+  schedule: "17 2 * * *"
+  timeZone: Etc/UTC
+  # Complete backups kept on the volume; older ones are deleted after a
+  # successful run.
+  retention: 7
+  # pg_dump image, pinned by digest. Empty uses postgres.local.image, so
+  # pg_dump matches the bundled server's major version. For an external
+  # server, use an image whose pg_dump major version is the same or newer.
+  image: ""
+  storage:
+    # An existing PersistentVolumeClaim. Empty creates <fullname>-backup with
+    # size, storageClass (empty: storage.storageClass) and accessMode; Helm
+    # keeps it on uninstall.
+    existingClaim: ""
+    size: 5Gi
+    storageClass: ""
+    accessMode: ReadWriteOnce
+  # A run that cannot start within this many seconds of its schedule is skipped.
+  startingDeadlineSeconds: 600
+  # Retries of a failed run, and the deadline of one run with its retries.
+  backoffLimit: 1
+  activeDeadlineSeconds: 3600
+  resources:
+    requests: {cpu: 50m, memory: 64Mi}
+    limits: {cpu: "1", memory: 512Mi}
+# Read-only flow console (docs/operations/flow-console.md): a web timeline of
+# the autonomous flow derived from the journal. Off by default: nothing below
+# renders and recorded installations render unchanged. Enabled, it runs one
+# Deployment and a ClusterIP Service, reads the journal as the dedicated
+# aisdlc_flow_console role and holds no write or Kubernetes API privilege.
+# Requires networkPolicy.enabled.
+# Before enabling, add a "flow-console" password to the migrator's
+# passwords.json (migrator.credentialsSecret) and create databaseSecret with
+# that role's postgresql:// URL under key "uri".
+console:
+  enabled: false
+  digest: ""
+  port: 8091
+  databaseSecret: ai-sdlc-flow-console-database
+  # NetworkPolicy peers admitted to the console port. Empty admits none:
+  # reach it with kubectl port-forward.
+  accessFrom: []
+  pollSeconds: 3
+  windowHours: 24
+  staleWaitMinutes: 10
+  # Progress bars count the delivery milestones after merged (built,
+  # released, deployed, production-verified) only when the outer loop
+  # (delivery-controller) is installed; otherwise they show not-configured.
+  outerLoop: false
+  # Production address linked from the per-flow view (absolute http or
+  # https URL, no credentials). Empty shows no link.
+  productionUrl: ""
+  resources:
+    requests: {cpu: 25m, memory: 48Mi}
+    limits: {cpu: 250m, memory: 256Mi}
+  # OpenShift only (requires openshift.enabled): expose the console through a
+  # Route, behind the OpenShift oauth-proxy sidecar
+  # (docs/operations/openshift.md#flow-console-route). Off: nothing below
+  # renders. On: a reencrypt Route (router to proxy TLS with the service CA
+  # serving certificate) to the proxy port only; the proxy admits a user
+  # after OpenShift login only when a SubjectAccessReview allows "get" on
+  # flowconsoles.ai-sdlc.os-santiago.dev, which a Role grants to group; ingress to the proxy port
+  # is admitted only from the router's namespace. The console port itself
+  # keeps accessFrom (port-forward), so nothing is reachable unauthenticated.
+  route:
+    enabled: false
+    # Empty: the router assigns <release>-flow-console-<namespace>.<apps domain>.
+    host: ""
+    # OpenShift group allowed to use the console (required).
+    group: ""
+    # oauth-proxy image pinned by digest (required), for example the
+    # cluster's own: oc get istag -n openshift oauth-proxy:v4.4
+    proxyImage: ""
+    # Operator-created Secret, or created once by openshift up, with key
+    # session_secret (16, 24 or 32 bytes); only its name is referenced.
+    cookieSecret: ai-sdlc-flow-console-proxy
+    # Session lifetime, 1 to 24 hours. The group check runs only at login, so
+    # a user removed from the group keeps access until the cookie expires.
+    cookieExpireHours: 8
+    proxyPort: 8443
+    # Proxy egress (the whole pod's): the Kubernetes API endpoint addresses
+    # (empty uses candidate.apiServerCIDRs) and the addresses the OAuth
+    # server's route host reaches (required). Policy matches after DNAT, so
+    # list endpoint or router addresses, never a Service IP like 172.30.0.1.
+    apiServerCIDRs: []
+    oauthCIDRs: []
+    proxyResources:
+      requests: {cpu: 10m, memory: 32Mi}
+      limits: {cpu: 200m, memory: 128Mi}
 # Maintenance never invokes this engine or loads a model credential.
 engine: scc
 modelProvider:
@@ -101,9 +386,12 @@ components:
     name: release-manager
     digest: ""
     port: 8084
+    # Publication fetches the pinned source and applies the candidate: up to
+    # two trees at the workspace bundle limit of 128 MiB of content
+    # (docs/operations/large-repositories.md).
     resources:
       requests: {cpu: 25m, memory: 32Mi}
-      limits: {cpu: 250m, memory: 128Mi}
+      limits: {cpu: 250m, memory: 512Mi}
   relay:
     name: relay
     digest: ""
@@ -120,19 +408,149 @@ openshift:
   # 1000), and the transports accept only the exact annotations, MCS level and
   # default pull secret that OpenShift admission adds to a compiled pod.
   enabled: false
-  route: {enabled: false, host: ""}
+# Storage of every PersistentVolumeClaim the platform creates
+# (docs/operations/storage.md). storageClass is the class of each claim whose
+# own storageClass above is empty: the database, the dependency proxy and
+# repository manager, the backup volume, the dependency cache and overlay
+# work claims, and the per-run Tekton workspace claims the controllers create
+# (AI_SDLC_WORKSPACE_STORAGE_CLASS). Empty: the cluster's default class, as
+# before. Access modes stay per claim: ReadWriteOnce for the single-writer
+# volumes, and ReadWriteMany only for the dependency claims with a class that
+# offers it.
+storage:
+  storageClass: ""
 
 review:
   enabled: false
   configJSON: ""
+  # Offer the reviewer model only the read-only tools the review response
+  # policy accepts (the verifier's model gateway removes every other tool
+  # definition). The installer sets it for new installations; absent or false
+  # keeps the earlier rendering, so recorded installations render unchanged.
+  narrowModelTools: false
 
 publication:
   enabled: false
   credentialRevision: ""
 
+# Admission feedback (docs/operations/admission-feedback.md): post one
+# fixed-template comment on an issue that admission did not start (for example
+# a missing "## Acceptance criteria" list), once per issue revision, with the
+# publication credential. Off by default; requires publication.
+admissionFeedback:
+  enabled: false
+
+# Delivery station (docs/operations/delivery-controller.md): build, release,
+# deploy and verify in production each merged change of the project
+# manifest's delivery section. Off by default; requires merge, network
+# policy, a project manifest whose delivery.namespace equals the authority
+# policy environment and whose delivery.registry equals registry below
+# (installer: --delivery). Enabled, it runs the delivery controller with the
+# dedicated aisdlc_delivery_controller database role (add a
+# "delivery-controller" password to the migrator's passwords.json and create
+# databaseSecret with that role's postgresql:// URL under key "uri").
+delivery:
+  enabled: false
+  digest: ""
+  # The pinned delivery registry (host:port): the controller builds for,
+  # and reads image facts from, this registry only, and refuses a manifest
+  # naming another.
+  registry: registry.ai-sdlc-delivery.svc.cluster.local:5000
+  # IPv4:port of the registry Service for CI pods (no DNS there); empty
+  # resolves registry's host from the controller.
+  registryAddress: ""
+  registryNamespace: ai-sdlc-delivery
+  # Where release images are pushed and pulled (installer:
+  # --delivery-registry; docs/operations/openshift.md#delivery-registry):
+  # zot, the in-cluster registry above (plain HTTP; the default, rendered as
+  # before); internal, the OpenShift integrated registry, with registry set
+  # to image-registry.openshift-image-registry.svc:5000/<delivery namespace>
+  # (a dedicated ai-sdlc-delivery-pusher ServiceAccount in ai-sdlc-ci bound
+  # to system:image-builder, whose token Secret the chart renders without
+  # data for the cluster to fill and only the push Task mounts, and
+  # system:image-puller for the production namespace; requires
+  # openshift.enabled); or external, an operator registry
+  # (host[:port][/path]) reached on registryEgressCIDRs, pushed to with the
+  # operator's dockerconfigjson Secret registryPushSecret in ai-sdlc-ci (only
+  # its name is referenced). TLS is verified for internal and external
+  # unless registryInsecure is set (external only, with an explicit port).
+  registryMode: zot
+  registryPushSecret: ""
+  registryInsecure: false
+  registryEgressCIDRs: []
+  runtimeClass: ai-sdlc-offline
+  databaseSecret: ai-sdlc-delivery-database
+  # Merges older than this are not delivered (for example on first enable).
+  windowHours: 6
+  # Refresh the shared Tekton Maven cache before packaging a merge that
+  # changed dependency key files: the controller runs the reviewed
+  # maven-dependencies pipelines (plain, and -browser for a browser module)
+  # on the merged revision and waits for them. Only with a repository manager
+  # (the installer sets it with --repository-manager*): the dependency Task
+  # then resolves through the manager only
+  # (docs/operations/delivery-controller.md#dependency-refresh).
+  dependencyRefresh: false
+  # Optional approval gate before the production patch (off by default; the
+  # installer sets it with --delivery-approval): a run that built and
+  # released its image waits, holding no claim and patching nothing, until
+  # an operator approves it with the controller's approve-delivery
+  # subcommand, or is stopped safely after timeoutHours
+  # (docs/operations/delivery-controller.md#approval-gate).
+  approval:
+    required: false
+    timeoutHours: 24
+  # Kubernetes API egress of the controller; empty uses
+  # candidate.apiServerCIDRs (set by the installer).
+  apiServerCIDRs: []
+  resources:
+    requests: {cpu: 25m, memory: 48Mi}
+    limits: {cpu: 250m, memory: 256Mi}
+
+# Verification failure summaries (docs/operations/verification-failure-summary.md):
+# record the failing test names and compiler error locations of a
+# "candidate-failed" refusal, bound to the verification, for a later repair.
+# Off by default; verification mode only. Upgrade the mailbox image with, or
+# before, the verifier.
+verificationFailureSummary:
+  enabled: false
+
+# Verification repair (docs/operations/verification-repair.md): derive one
+# bounded repair generation from a "candidate-failed" refusal, or from a
+# "no-test-change" or "no-failing-test" refusal with fixed feedback. The child runs
+# in its own window of at most 55 minutes; only its calls and bytes are
+# bounded by the original's remaining capacity. Off by default. Requires
+# verification mode, independent review, verificationFailureSummary and a
+# generation profile with maxRepairs 1 and verificationRepair (the installer's
+# --verification-repair writes both). Not retroactive: the profile opt-in is
+# bound into each original signed generation.
+verificationRepair:
+  enabled: false
+
+# Dependency maintenance verification (docs/architecture/generic-inner-loop.md#dependency-maintenance):
+# let a repository-tests candidate pass without a test that fails on the
+# base code when it changes no test file, every other change is an upgrade
+# of a dependency to a strictly newer release with a sealed overlay, and the
+# unchanged test suite passes on the base code and on the candidate. The decision carries the reason
+# "dependency-maintenance", which the reviewer and the pull request body
+# name. Off by default; installation policy only (a repository manifest
+# cannot enable it). Turning it off invalidates maintenance passes not yet
+# published or merged. Requires verification mode and independent review
+# (the installer's --verification-dependency-maintenance).
+verificationDependencyMaintenance:
+  enabled: false
+
 merge:
   enabled: false
   configJSON: ""
+  # External review repair policy JSON (ai-sdlc.external-review/v1); empty
+  # (the default) renders nothing and leaves the feature off.
+  externalReviewJSON: ""
+  # CI-failure repair policy JSON (ai-sdlc.ci-failure-repair/v1); empty
+  # (the default) renders nothing and leaves the feature off
+  # (docs/operations/ci-failure-repair.md). Setting it also enables the
+  # shared signed repair derivation (AI_SDLC_EXTERNAL_REVIEW and the
+  # repair-external-review relay route), which derives CI-failure rounds.
+  ciFailureRepairJSON: ""
 
 build:
   enabled: false
@@ -160,24 +578,42 @@ release:
 # gateways. The worker/verifier contract never changes; only the adapter does.
 # Upstream adapters use one fixed endpoint: plain HTTP is accepted only for a
 # literal RFC 1918/ULA address, and egress is opened only to that CIDR and port.
+# An https:// URL with an empty cidr uses the existing public TCP 443 egress
+# rule; with a cidr, egress is opened to that CIDR and port as well.
 # They benchmark the model at startup and stay unready until it passes.
 modelGateway:
   # agent-cli: a local agent CLI as the completion model (Codex CLI wrapper).
-  # openai: any OpenAI-compatible /v1/chat/completions endpoint.
+  # openai: any OpenAI-compatible Chat Completions endpoint (a path ending in
+  # /chat/completions, such as /v1/chat/completions or /oai/v1/chat/completions).
   # anthropic: the Anthropic Messages API (/v1/messages); needs credentialSecret.
   adapter: agent-cli
   upstream:
     url: ""
     model: ""
+    # Required for plain HTTP; optional for an https:// URL (see above).
     cidr: ""
+    # Optional further CIDRs of an https:// URL whose name resolves to several
+    # private addresses (load-balanced DNS); each is opened like cidr.
+    # cidrs: ["10.0.0.11/32", "10.0.0.12/32"]
     port: 8080
     # Installation ceiling for one upstream call; the startup benchmark derives
     # the actual timeout and refuses to become ready above this ceiling.
     seconds: 300
     # Optional Secret (key "credential") with the upstream API key.
     credentialSecret: ""
+    # Optional PEM CA certificates (https:// url only): rendered as the
+    # ConfigMap <fullname>-model-upstream-ca and the gateways' ONLY trust
+    # pool for the upstream (the system store is then not used for it).
+    # The installer validates it (--model-upstream-ca-file).
+    caBundle: ""
     # Send chat_template_kwargs.enable_thinking=false (llama.cpp/vLLM only).
     directAnswers: false
+    # Optional: never send temperature (for models that refuse it).
+    # omitSamplingParameters: true
+    # Optional: the upstream's largest request body in bytes (32768-16777216).
+    # Unset, the gateways send at most 144 KiB (the 128 KiB mailbox request
+    # plus bounded framing); set, they compact earlier tool results to fit.
+    # maxRequestBytes: 131072
   # Planning envelope for the startup benchmark: the largest prompt and answer
   # one SCC step may need.
   benchmark:
@@ -188,3 +624,11 @@ modelGateway:
   reviewBenchmark:
     promptTokens: 16384
     completionTokens: 1024
+  # The retry window of the openai and anthropic gateways (issue #1634): the
+  # seconds one model call may wait between its attempts after transient
+  # upstream failures (429, 502, 503, 504, 529, or a failed connection), on a
+  # jittered backoff that an upstream Retry-After only lengthens, and only
+  # while at least 30 s of the call's budget remain. A token-paced provider
+  # needs about 10-15 s after a burst. 0 turns the retries off; at most 600.
+  # The same setting for both gateways and every installation mode.
+  retryWindowSeconds: 60

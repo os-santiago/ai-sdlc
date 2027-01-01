@@ -1,0 +1,108 @@
+{
+  "version": 1,
+  "memoryMarginPercent": 5,
+  "diskMarginGiB": 5,
+  "stations": {
+    "verification": "one verification triple (baseline, cross and candidate runs)",
+    "ci": "the Tekton CI candidate and fetch pods the quotas admit, with browser steps",
+    "execution": "a sandboxed generation with its independent review"
+  },
+  "components": {
+    "controlPlaneNode": {
+      "label": "kind control-plane node",
+      "node": "controlPlane", "disk": "containerStorage", "station": null, "source": "estimate",
+      "memoryMiB": 1536, "cpus": 1, "diskGiB": 4,
+      "basis": "estimate: API server, etcd, controllers, CoreDNS, kindnet, local-path provisioner and containerd; the node image"
+    },
+    "runtime": {
+      "label": "runtime components and database",
+      "node": "controlPlane", "disk": "containerStorage", "station": null, "source": "limit",
+      "memoryMiB": 3584, "cpus": 1, "diskGiB": 6,
+      "basis": "chart: the components' memory limits (3072 MiB) plus 512 MiB for PostgreSQL; runtime images, database volume"
+    },
+    "workerNode": {
+      "label": "kind worker nodes",
+      "node": "sandbox", "disk": "containerStorage", "station": null, "source": "estimate",
+      "memoryMiB": 512, "cpus": 0, "diskGiB": 4,
+      "basis": "estimate per worker: kubelet, containerd, kindnet, kube-proxy, the offline runtime; images pulled again on every node"
+    },
+    "sandboxExecution": {
+      "label": "sandboxed executors",
+      "node": "sandbox", "disk": "containerStorage", "station": "execution", "source": "quota",
+      "memoryMiB": 4096, "toolchainMemoryMiB": 6144, "cpus": 1, "diskGiB": 2,
+      "basis": "chart: ai-sdlc-executors quota limits.memory (6Gi with a manifest generation.toolchain)"
+    },
+    "independentReview": {
+      "label": "independent reviewers",
+      "node": "sandbox", "disk": "containerStorage", "station": "execution", "source": "quota",
+      "memoryMiB": 2048, "cpus": 0.5, "diskGiB": 1,
+      "basis": "chart: reviewer namespace quota limits.memory"
+    },
+    "verificationRuns": {
+      "label": "verification runs",
+      "node": "sandbox", "disk": "containerStorage", "station": "verification", "source": "quota",
+      "memoryMiB": 2048, "cpus": 1, "diskGiB": 4,
+      "basis": "chart: default verifier quota limits.memory; with a project manifest, its three concurrent runs (memory plus service memory each)"
+    },
+    "tektonControllers": {
+      "label": "Tekton Pipelines controllers",
+      "node": "controlPlane", "disk": "containerStorage", "station": null, "source": "estimate",
+      "memoryMiB": 512, "cpus": 0.5, "diskGiB": 2,
+      "basis": "estimate: pipelines controller, webhook and resolvers; their images"
+    },
+    "tektonCandidatePod": {
+      "label": "Tekton CI candidate pods",
+      "node": "sandbox", "disk": "containerStorage", "station": "ci", "source": "estimate",
+      "memoryMiB": 3072, "cpus": 0.5, "diskGiB": 0,
+      "basis": "planning peak per pod of the candidate quota: a Maven step (request 2Gi, limit 6Gi) with its forked test JVM"
+    },
+    "tektonFetchPod": {
+      "label": "Tekton CI fetch pods (dependency fills)",
+      "node": "sandbox", "disk": "containerStorage", "station": "ci", "source": "estimate",
+      "memoryMiB": 3072, "cpus": 0.5, "diskGiB": 0,
+      "basis": "planning peak per pod of the fetch quota: a full Maven dependency fill (request 2Gi, limit 6Gi)"
+    },
+    "tektonCache": {
+      "label": "Tekton CI Maven caches",
+      "node": "sandbox", "disk": "caches", "station": null, "source": "estimate",
+      "memoryMiB": 0, "cpus": 0, "diskGiB": 10,
+      "basis": "estimate per --tekton-ci-repository: the Maven cache, run source claims and sealed dependency caches"
+    },
+    "browserPipelines": {
+      "label": "browser pipelines",
+      "node": "sandbox", "disk": "containerStorage", "station": "ci", "source": "estimate",
+      "memoryMiB": 2048, "cpus": 0.5, "diskGiB": 4,
+      "basis": "estimate: a headless browser beside the Maven step, and its image, for manifest tekton modules with browser: true"
+    },
+    "repositoryManager": {
+      "label": "in-cluster repository manager",
+      "node": "controlPlane", "disk": "containerStorage", "station": null, "source": "limit",
+      "cpus": 0.5, "diskGiB": 20,
+      "basis": "repository_manager_install: the container memory (request equal to limit) plus the provisioner sidecar, not repeated here; measured about 1.2 GB resident when idle (docs/operations/repository-manager.md); chart storageSize"
+    },
+    "dependencyProxy": {
+      "label": "dependency proxy",
+      "node": "controlPlane", "disk": "containerStorage", "station": null, "source": "estimate",
+      "memoryMiB": 128, "cpus": 0.25, "diskGiB": 20,
+      "basis": "estimate: one nginx cache; chart storageSize"
+    },
+    "flowConsole": {
+      "label": "flow console",
+      "node": "controlPlane", "disk": "containerStorage", "station": null, "source": "limit",
+      "memoryMiB": 256, "cpus": 0.1, "diskGiB": 0,
+      "basis": "chart: console memory limit"
+    },
+    "delivery": {
+      "label": "delivery controller and production workload",
+      "node": "controlPlane", "disk": "containerStorage", "station": null, "source": "estimate",
+      "memoryMiB": 1280, "cpus": 0.5, "diskGiB": 4,
+      "basis": "chart: delivery controller memory limit (256 MiB) plus 1 GiB estimated for the production deployment; built images"
+    },
+    "dependencyOverlay": {
+      "label": "dependency overlay claims",
+      "node": "sandbox", "disk": "caches", "station": null, "source": "option",
+      "memoryMiB": 0, "cpus": 0, "diskGiB": 2,
+      "basis": "--dependency-overlay-size (default 2Gi); its resolution runs inside the fetch quota, counted there"
+    }
+  }
+}

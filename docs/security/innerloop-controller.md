@@ -16,11 +16,27 @@ Issue/model content cannot choose those capabilities. The sequence is:
 4. Acknowledge start, exchange model requests serially and recheck authority on
    every idle cycle and each broker boundary.
 5. Observe the original worker's zero exit, export and capture the unvalidated delta.
+   The launcher's step-budget exit 25 and time-budget exit 26, and SCC's
+   livelock exit 23, are exported and captured the same way, once their
+   observation is retained (a time-budget export also keeps the capture's own
+   bound before the claim ends); see
+   [step-budget exit 25](../operations/executor-failure-diagnostics.md#step-budget-exit-25),
+   [time-budget exit 26](../operations/executor-failure-diagnostics.md#time-budget-exit-26)
+   and [livelock exit 23](../operations/executor-failure-diagnostics.md#livelock-exit-23).
+   After a model call that failed at the provider or its deadline, the
+   controller stops the worker (`/executor-control stop`) and exports and
+   captures its exit 27 the same way, only for its own stop and with the
+   failed call's durable ledger state; see
+   [model-failure exit 27](../operations/executor-failure-diagnostics.md#model-failure-exit-27).
+   The launcher's unbuilt-final-edit exit 28 (a clean generation whose last
+   edit no passing `build_test` run covered) is exported and captured like
+   exit 23; see
+   [unbuilt-final-edit exit 28](../operations/executor-failure-diagnostics.md#unbuilt-final-edit-exit-28).
 6. Delete acknowledged resources using UID preconditions, including on failure.
 
 Completion is driven by the worker instance, not by a fixed call count, model
 prose or `finish_reason`. Duplicate reads must be byte/identity equivalent to
-the preceding request. Gaps, rebinding, nonzero exit, revoked authority,
+the preceding request. Gaps, rebinding, any other nonzero exit, revoked authority,
 ambiguous dispatch or cancellation stop the attempt; there is no provider retry.
 Read/exit races use a distinct transport outcome emitted only after validating
 the helper result and observing the original worker exit. Protocol rejection

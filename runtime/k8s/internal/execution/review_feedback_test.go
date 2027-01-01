@@ -11,6 +11,7 @@ import (
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/modelbroker"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/reviewresult"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/store"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/verification"
 )
 
 func reviewFeedbackFixture(t *testing.T, ttl ...time.Duration) (*lifecycleFixture, *store.DB, store.ReviewRun, store.ReviewClaim, reviewresult.Result) {
@@ -18,6 +19,13 @@ func reviewFeedbackFixture(t *testing.T, ttl ...time.Duration) (*lifecycleFixtur
 }
 
 func reviewFeedbackFixtureConfigured(t *testing.T, configure []func(*fixture), ttl ...time.Duration) (*lifecycleFixture, *store.DB, store.ReviewRun, store.ReviewClaim, reviewresult.Result) {
+	t.Helper()
+	return reviewFeedbackFixtureFinal(t, configure, "Add a boundary regression test.\nVERDICT: request_changes", ttl...)
+}
+
+// reviewFeedbackFixtureFinal is reviewFeedbackFixtureConfigured with the
+// reviewer's final request for changes.
+func reviewFeedbackFixtureFinal(t *testing.T, configure []func(*fixture), final string, ttl ...time.Duration) (*lifecycleFixture, *store.DB, store.ReviewRun, store.ReviewClaim, reviewresult.Result) {
 	t.Helper()
 	f, db, r := reviewJournalFixtureConfigured(t, nil, configure)
 	ctx := context.Background()
@@ -35,11 +43,18 @@ func reviewFeedbackFixtureConfigured(t *testing.T, configure []func(*fixture), t
 			t.Fatal(err)
 		}
 	}
-	c, result := reviewFeedbackEffects(t, f.Admin, db, r)
+	c, result := reviewFeedbackEffectsFinal(t, f.Admin, db, r, final)
 	return f, db, r, c, result
 }
 
 func reviewFeedbackEffects(t *testing.T, admin, db *store.DB, r store.ReviewRun) (store.ReviewClaim, reviewresult.Result) {
+	t.Helper()
+	return reviewFeedbackEffectsFinal(t, admin, db, r, "Add a boundary regression test.\nVERDICT: request_changes")
+}
+
+// reviewFeedbackEffectsFinal is reviewFeedbackEffects with the reviewer's
+// final request for changes.
+func reviewFeedbackEffectsFinal(t *testing.T, admin, db *store.DB, r store.ReviewRun, final string) (store.ReviewClaim, reviewresult.Result) {
 	t.Helper()
 	ctx := context.Background()
 	c := claimReview(t, db, r)
@@ -60,8 +75,8 @@ func reviewFeedbackEffects(t *testing.T, admin, db *store.DB, r store.ReviewRun)
 		if kind == "import" {
 			digest = tree
 		}
-		if db.AcknowledgeReviewEffect(ctx, e, uid, digest) != nil {
-			t.Fatal("effect")
+		if err := db.AcknowledgeReviewEffect(ctx, e, uid, digest); err != nil {
+			t.Fatalf("acknowledge %s effect: %v", kind, err)
 		}
 	}
 	for sequence := 1; sequence <= 2; sequence++ {
@@ -69,7 +84,7 @@ func reviewFeedbackEffects(t *testing.T, admin, db *store.DB, r store.ReviewRun)
 		if e != nil {
 			t.Fatal(e)
 		}
-		message := map[string]any{"role": "assistant", "content": "Add a boundary regression test.\nVERDICT: request_changes"}
+		message := map[string]any{"role": "assistant", "content": final}
 		finish := "stop"
 		if sequence == 1 {
 			message["content"] = nil
@@ -88,13 +103,16 @@ func reviewFeedbackEffects(t *testing.T, admin, db *store.DB, r store.ReviewRun)
 	}
 
 	effect, e := db.BeginReviewEffect(ctx, c, "export")
-	if e != nil || db.AcknowledgeReviewEffect(ctx, effect, pod, tree) != nil {
-		t.Fatal("export")
+	if e != nil {
+		t.Fatalf("begin export effect: %v", e)
+	}
+	if err := db.AcknowledgeReviewEffect(ctx, effect, pod, tree); err != nil {
+		t.Fatalf("acknowledge export effect: %v", err)
 	}
 	if db.ConfirmReviewCleanup(ctx, c) != nil {
 		t.Fatal("cleanup")
 	}
-	return c, reviewresult.Result{Verdict: "request_changes", FinalMessage: "Add a boundary regression test.\nVERDICT: request_changes", Iterations: 2, ReadCalls: 1}
+	return c, reviewresult.Result{Verdict: "request_changes", FinalMessage: final, Iterations: 2, ReadCalls: 1}
 }
 
 func TestReviewFeedbackExactPrivateHistoricalRecord(t *testing.T) {
@@ -118,7 +136,7 @@ func TestReviewFeedbackExactPrivateHistoricalRecord(t *testing.T) {
 			t.Fatal("feedback mutation permitted")
 		}
 	}
-	if next, err := db.NextVerifiedForReview(ctx); err != nil || next != "" {
+	if next, err := db.NextVerifiedForReview(ctx, verification.CurrentRecipeRevision(f.Material.Policy.Repository)); err != nil || next != "" {
 		t.Fatal("rejected review redispatched")
 	}
 	var state, reason string
@@ -231,7 +249,14 @@ func TestReviewFeedbackLostCommitAndInsertDenial(t *testing.T) {
 func TestReviewFeedbackExpiryDuringInsertRollsBackDecision(t *testing.T) {
 	f, db, r, c, s := reviewFeedbackFixture(t, 3*time.Second)
 	ctx := context.Background()
-	if _, e := f.Admin.Pool.Exec(`CREATE FUNCTION public.feedback_record_pause() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_advisory_xact_lock(81927832); RETURN NEW; END $$; CREATE TRIGGER feedback_record_pause AFTER INSERT ON review_feedback FOR EACH ROW EXECUTE FUNCTION public.feedback_record_pause()`); e != nil {
+	// The fixture reset truncates tables but keeps functions and triggers:
+	// replace any left by an earlier run and drop both afterwards, so that
+	// multi-test runs on one database neither fail here nor pause later
+	// feedback inserts.
+	t.Cleanup(func() {
+		_, _ = f.Admin.Pool.Exec(`DROP TRIGGER IF EXISTS feedback_record_pause ON review_feedback; DROP FUNCTION IF EXISTS public.feedback_record_pause()`)
+	})
+	if _, e := f.Admin.Pool.Exec(`CREATE OR REPLACE FUNCTION public.feedback_record_pause() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_advisory_xact_lock(81927832); RETURN NEW; END $$; DROP TRIGGER IF EXISTS feedback_record_pause ON review_feedback; CREATE TRIGGER feedback_record_pause AFTER INSERT ON review_feedback FOR EACH ROW EXECUTE FUNCTION public.feedback_record_pause()`); e != nil {
 		t.Fatal(e)
 	}
 	lock, e := f.Admin.Pool.BeginTx(ctx, nil)

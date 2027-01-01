@@ -105,8 +105,35 @@ def _save(path, value):
             os.unlink(name)
 
 
-def reconcile(state, repository=floor.REPOSITORY):
-    """The local installer owns this lock and receipt; neither enters a workspace."""
+SCOPED_RECEIPTS = 'merge-protection'
+
+
+def receipt_path(state, repository, create=False):
+    """The receipt of repository's native protection in state.
+
+    The first repository an installation protects keeps the original
+    merge-protection.json. An audited repository rotation (`repository
+    rotate`, #1643) protects another repository with its own receipt,
+    merge-protection/<owner>__<name>.json, which only the rotation creates
+    (create=True); once it exists, a later installer run for that repository
+    reads it. Without one, a run for a repository other than the original's
+    still meets the original receipt and is refused (the scope changed)."""
+    state = Path(state)
+    legacy = state / 'merge-protection.json'
+    current = read_receipt(legacy)
+    if current is None or current.get('repository') == repository:
+        return legacy
+    scoped = state / SCOPED_RECEIPTS / (repository.replace('/', '__') + '.json')
+    if create or os.path.lexists(scoped):
+        return scoped
+    return legacy
+
+
+def reconcile(state, repository=floor.REPOSITORY, scoped=False):
+    """The local installer owns this lock and receipt; neither enters a workspace.
+
+    scoped (the rotation only) lets a repository other than the original's
+    get its own receipt (receipt_path)."""
     configuration(repository)  # Reject unsupported scope before filesystem effects.
     state = Path(state)
     if not state.is_absolute():
@@ -132,31 +159,55 @@ def reconcile(state, repository=floor.REPOSITORY):
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise ValueError('Native protection installation already running') from None
-        return _reconcile(state / 'merge-protection.json', repository)
+        path = receipt_path(state, repository, create=scoped)
+        if path.parent != state:
+            path.parent.mkdir(mode=0o700, exist_ok=True)
+            metadata = path.parent.lstat()
+            if not stat.S_ISDIR(metadata.st_mode) or metadata.st_uid != os.getuid() or metadata.st_mode & 0o077:
+                raise ValueError('Native protection receipts must be an owned private directory')
+            parent_fd = os.open(state, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                os.fsync(parent_fd)
+            finally:
+                os.close(parent_fd)
+        return _reconcile(path, repository)
     finally:
         os.close(fd)
+
+
+def read_receipt(path):
+    """The native protection receipt, or None when absent: an owned regular
+    file (never through a link) of at most 4 KiB."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return None
+    try:
+        metadata = os.fstat(fd)
+        if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.getuid() or metadata.st_size > 4096:
+            raise ValueError('Invalid native protection receipt')
+        raw = os.read(fd, 4097)
+        if len(raw) > 4096:
+            raise ValueError('Native protection receipt exceeds limit')
+        receipt = json.loads(raw)
+    finally:
+        os.close(fd)
+    if not isinstance(receipt, dict):
+        raise ValueError('Invalid native protection receipt')
+    return receipt
+
+
+def body_sha256(body):
+    """The receipt's manifestSHA256 of a ruleset body (configuration())."""
+    return hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()
 
 
 def _reconcile(path, repository):
     _, body, base, manifest_hash = configuration(repository)
     # Validate the reviewed manifest itself against the runtime floor before I/O.
     validate(dict(body, id=1, source=repository, source_type='Repository'), repository)
-    receipt = None
-    try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
-    except FileNotFoundError:
-        fd = None
-    if fd is not None:
-        try:
-            metadata = os.fstat(fd)
-            if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.getuid() or metadata.st_size > 4096:
-                raise ValueError('Invalid native protection receipt')
-            raw = os.read(fd, 4097)
-            if len(raw) > 4096:
-                raise ValueError('Native protection receipt exceeds limit')
-            receipt = json.loads(raw)
-        finally:
-            os.close(fd)
+    receipt = read_receipt(path)
+    if receipt is not None:
         if (set(receipt) != {'repository', 'manifestSHA256', 'state', 'id'}
                 or receipt['repository'] != repository or receipt['manifestSHA256'] != manifest_hash
                 or receipt['state'] != 'ready' or type(receipt['id']) is not int or receipt['id'] <= 0):

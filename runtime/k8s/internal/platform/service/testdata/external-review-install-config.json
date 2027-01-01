@@ -1,0 +1,18 @@
+{
+  "AI_SDLC_AUTHORITY_POLICY_PATH": "/etc/ai-sdlc/authority/policy.json",
+  "AI_SDLC_BUILD": "false",
+  "AI_SDLC_CONTRACT_PATH": "/etc/ai-sdlc/contract/.ai-sdlc.yaml",
+  "AI_SDLC_ENVIRONMENT": "ai-sdlc-runtime",
+  "AI_SDLC_EXECUTION_CONFIG_PATH": "/etc/ai-sdlc/execution/config.json",
+  "AI_SDLC_EXTERNAL_REVIEW": "true",
+  "AI_SDLC_IDENTITY_PATH": "/etc/ai-sdlc/identity/identity.json",
+  "AI_SDLC_INDEPENDENT_REVIEW": "true",
+  "AI_SDLC_INTAKE_CONFIG_PATH": "/etc/ai-sdlc/intake/config.json",
+  "AI_SDLC_LOG_LEVEL": "info",
+  "AI_SDLC_MERGE": "true",
+  "AI_SDLC_PROVENANCE": "false",
+  "AI_SDLC_PUBLICATION": "true",
+  "AI_SDLC_RELAY_ROUTES": "{\"admit-issue\":\"http://ai-sdlc-admission-controller:8081/internal/admit-issue\",\"execute-work\":\"http://ai-sdlc-worker:8083/internal/execute-work\",\"plan-admission\":\"http://ai-sdlc-orchestrator:8082/internal/plan-admission\",\"publish-candidate\":\"http://ai-sdlc-release-manager:8084/internal/publish-candidate\",\"repair-candidate\":\"http://ai-sdlc-orchestrator:8082/internal/repair-candidate\",\"repair-external-review\":\"http://ai-sdlc-orchestrator:8082/internal/repair-external-review\",\"stop-rejected-work\":\"http://ai-sdlc-orchestrator:8082/internal/stop-rejected-work\",\"verify-artifact\":\"http://ai-sdlc-verifier:8087/internal/verify-artifact\"}",
+  "AI_SDLC_RELEASE": "false",
+  "AI_SDLC_RUNTIME_MODE": "verification"
+}

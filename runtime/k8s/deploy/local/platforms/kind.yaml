@@ -1,0 +1,8 @@
+# Platform values overlay for kind (docs/architecture/installation-modes.md#42-one-rendering-path).
+# The installer passes it after values.yaml and the profile, before the image
+# lock and the generated values, on every path that renders or installs the
+# runtime chart (install.py plan and local, quickstart, openshift up).
+# kind runs the chart defaults: no per-platform value is needed. The file stays
+# empty on purpose: a value set here becomes a supplied value that `helm get
+# values` records, and recorded installations re-render from those values.
+{}

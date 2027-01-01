@@ -1,0 +1,292 @@
+{
+  "name": "deps-cache-abababababababababababababababab-0a1b2c",
+  "request": {
+    "key": "abababababababababababababababababababababababababababababababab",
+    "modules": [
+      {
+        "browser": false,
+        "mavenArgs": [],
+        "name": "rest-heroes",
+        "services": [
+          "none"
+        ]
+      },
+      {
+        "browser": true,
+        "mavenArgs": [
+          "-Dtest=!*IT"
+        ],
+        "name": "rest-villains",
+        "services": [
+          "postgres"
+        ]
+      }
+    ],
+    "repository": "os-santiago/quarkus-super-heroes",
+    "revision": "cccccccccccccccccccccccccccccccccccccccc",
+    "settings": {
+      "accessMode": "ReadWriteOnce",
+      "storageClass": "gp3-csi",
+      "storageSize": "8Gi"
+    }
+  },
+  "runs": {
+    "kind": {
+      "apiVersion": "tekton.dev/v1",
+      "kind": "PipelineRun",
+      "metadata": {
+        "name": "deps-cache-abababababababababababababababab-0a1b2c",
+        "namespace": "ai-sdlc-ci"
+      },
+      "spec": {
+        "params": [
+          {
+            "name": "cache-key",
+            "value": "abababababababababababababababababababababababababababababababab"
+          },
+          {
+            "name": "repository",
+            "value": "os-santiago/quarkus-super-heroes"
+          },
+          {
+            "name": "revision",
+            "value": "cccccccccccccccccccccccccccccccccccccccc"
+          },
+          {
+            "name": "claim-size",
+            "value": "8Gi"
+          },
+          {
+            "name": "storage-class",
+            "value": "gp3-csi"
+          },
+          {
+            "name": "access-mode",
+            "value": "ReadWriteOnce"
+          },
+          {
+            "name": "module-1",
+            "value": "rest-heroes"
+          },
+          {
+            "name": "services-1",
+            "value": "none"
+          },
+          {
+            "name": "maven-args-1",
+            "value": []
+          },
+          {
+            "name": "browser-1",
+            "value": "false"
+          },
+          {
+            "name": "module-2",
+            "value": "rest-villains"
+          },
+          {
+            "name": "services-2",
+            "value": "postgres"
+          },
+          {
+            "name": "maven-args-2",
+            "value": [
+              "-Dtest=!*IT"
+            ]
+          },
+          {
+            "name": "browser-2",
+            "value": "true"
+          }
+        ],
+        "pipelineRef": {
+          "name": "ai-sdlc-maven-dependency-cache"
+        },
+        "taskRunSpecs": [
+          {
+            "pipelineTaskName": "prepare",
+            "podTemplate": {
+              "automountServiceAccountToken": true
+            },
+            "serviceAccountName": "ai-sdlc-ci-cache-sealer"
+          },
+          {
+            "pipelineTaskName": "seal",
+            "podTemplate": {
+              "automountServiceAccountToken": true
+            },
+            "serviceAccountName": "ai-sdlc-ci-cache-sealer"
+          }
+        ],
+        "taskRunTemplate": {
+          "podTemplate": {
+            "automountServiceAccountToken": false,
+            "securityContext": {
+              "fsGroup": 65532,
+              "runAsGroup": 65532,
+              "runAsNonRoot": true,
+              "runAsUser": 65532,
+              "seccompProfile": {
+                "type": "RuntimeDefault"
+              }
+            }
+          },
+          "serviceAccountName": "ai-sdlc-ci-runner"
+        },
+        "timeouts": {
+          "pipeline": "1h0m0s"
+        },
+        "workspaces": [
+          {
+            "name": "source",
+            "volumeClaimTemplate": {
+              "spec": {
+                "accessModes": [
+                  "ReadWriteOnce"
+                ],
+                "resources": {
+                  "requests": {
+                    "storage": "4Gi"
+                  }
+                }
+              }
+            }
+          },
+          {
+            "name": "maven-cache",
+            "persistentVolumeClaim": {
+              "claimName": "deps-abababababababababababababababababababababababababababababababab"
+            }
+          }
+        ]
+      }
+    },
+    "openshift": {
+      "apiVersion": "tekton.dev/v1",
+      "kind": "PipelineRun",
+      "metadata": {
+        "name": "deps-cache-abababababababababababababababab-0a1b2c",
+        "namespace": "ai-sdlc-ci"
+      },
+      "spec": {
+        "params": [
+          {
+            "name": "cache-key",
+            "value": "abababababababababababababababababababababababababababababababab"
+          },
+          {
+            "name": "repository",
+            "value": "os-santiago/quarkus-super-heroes"
+          },
+          {
+            "name": "revision",
+            "value": "cccccccccccccccccccccccccccccccccccccccc"
+          },
+          {
+            "name": "claim-size",
+            "value": "8Gi"
+          },
+          {
+            "name": "storage-class",
+            "value": "gp3-csi"
+          },
+          {
+            "name": "access-mode",
+            "value": "ReadWriteOnce"
+          },
+          {
+            "name": "module-1",
+            "value": "rest-heroes"
+          },
+          {
+            "name": "services-1",
+            "value": "none"
+          },
+          {
+            "name": "maven-args-1",
+            "value": []
+          },
+          {
+            "name": "browser-1",
+            "value": "false"
+          },
+          {
+            "name": "module-2",
+            "value": "rest-villains"
+          },
+          {
+            "name": "services-2",
+            "value": "postgres"
+          },
+          {
+            "name": "maven-args-2",
+            "value": [
+              "-Dtest=!*IT"
+            ]
+          },
+          {
+            "name": "browser-2",
+            "value": "true"
+          }
+        ],
+        "pipelineRef": {
+          "name": "ai-sdlc-maven-dependency-cache"
+        },
+        "taskRunSpecs": [
+          {
+            "pipelineTaskName": "prepare",
+            "podTemplate": {
+              "automountServiceAccountToken": true
+            },
+            "serviceAccountName": "ai-sdlc-ci-cache-sealer"
+          },
+          {
+            "pipelineTaskName": "seal",
+            "podTemplate": {
+              "automountServiceAccountToken": true
+            },
+            "serviceAccountName": "ai-sdlc-ci-cache-sealer"
+          }
+        ],
+        "taskRunTemplate": {
+          "podTemplate": {
+            "automountServiceAccountToken": false,
+            "securityContext": {
+              "runAsNonRoot": true,
+              "seccompProfile": {
+                "type": "RuntimeDefault"
+              }
+            }
+          },
+          "serviceAccountName": "ai-sdlc-ci-runner"
+        },
+        "timeouts": {
+          "pipeline": "1h0m0s"
+        },
+        "workspaces": [
+          {
+            "name": "source",
+            "volumeClaimTemplate": {
+              "spec": {
+                "accessModes": [
+                  "ReadWriteOnce"
+                ],
+                "resources": {
+                  "requests": {
+                    "storage": "4Gi"
+                  }
+                }
+              }
+            }
+          },
+          {
+            "name": "maven-cache",
+            "persistentVolumeClaim": {
+              "claimName": "deps-abababababababababababababababababababababababababababababababab"
+            }
+          }
+        ]
+      }
+    }
+  }
+}

@@ -1,0 +1,34 @@
+# Remediation trigger, shared by both platforms (#1573). It takes the repository's example
+# (examples/integrations/remediation-trigger) and folds in the edits that a live install needed:
+# - the per-install values (feed URL, intake account, Ortelius URL, mode) come from the
+#   remediation-trigger-params ConfigMap and are expanded into the arguments, so nobody edits the
+#   CronJob. deploy/inventory-remediation/install.sh writes them;
+# - no Ortelius login by default: Ortelius login is not a security boundary (network isolation is),
+#   and the demo install has no dedicated user. The ortelius-login component adds it back.
+# Every patch that removes or replaces an indexed entry tests the entry first, so a change of the
+# example breaks this build instead of patching the wrong argument or volume.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../../../../examples/integrations/remediation-trigger
+configMapGenerator:
+  - name: remediation-trigger-params
+    options:
+      # A fixed name: the CronJob reads it at each run, and re-applying never leaves old copies.
+      disableNameSuffixHash: true
+      labels:
+        app.kubernetes.io/name: remediation-trigger
+    literals:
+      - feed-url=https://lightwell-sim.apps.example.invalid/csaf/v2/vex/feed.json
+      - intake-login=INTAKE_ACCOUNT
+      - ortelius-url=http://ortelius.ortelius.svc:8080
+      - mode=plan
+      # Read only with the ortelius-login component.
+      - ortelius-user=remediation-trigger
+patches:
+  - target:
+      group: batch
+      version: v1
+      kind: CronJob
+      name: remediation-trigger
+    path: params.json

@@ -9,15 +9,6 @@ import (
 	"time"
 )
 
-func upgradeFenceFixture(t *testing.T, count int) (*DB, string, []MigrationIdentity) {
-	t.Helper()
-	catalog, err := MigrationCatalog()
-	if err != nil || count > len(catalog) {
-		t.Fatal("invalid fixture catalog", err)
-	}
-	return upgradeFixture(t, len(catalog)-count)
-}
-
 func TestUpgradeFencePreservesHistoryAndExcludesWriters(t *testing.T) {
 	for _, sourceCount := range []int{33, 34} {
 		db, name, source := upgradeFenceFixture(t, sourceCount)

@@ -11,14 +11,28 @@ It is built for platform and security teams who want AI-assisted delivery they
 can **audit and bound**: an issue is the only external input, there are no
 hidden human steps, and an independent check gates each consequential action.
 
-> **Status: alpha (`v0.1.0-alpha.1`).** The inner loop (issue → verified,
-> independently reviewed and merged pull request) now works for **your own
-> repository** from a reviewed project manifest, with verification by the
-> repository's own test suite in offline sandboxed pods
-> ([evidence](docs/evidence/2026-11-21-generic-inner-loop-e2e.md)). It is meant
-> for technical evaluation, not production: see the
+> **Status: community beta, `v0.2.0-beta.1` (pre-release).** Outside teams
+> can now test the end-to-end autonomous flow on OpenShift, from a labelled
+> issue to a merged pull request and, with a delivery manifest, production,
+> with generated code verified in Kata sandboxes. Use a disposable cluster:
+> it is not production-supported, and the beta name does not mean the
+> [release plan's Beta criteria](docs/releases/release-plan.md#alpha--beta)
+> are met. The maintainers delivered issues this way on one cluster and one
+> repository ([evidence](docs/evidence/2026-12-15-openshift-beta-kata-delivery.md));
+> no delivery rate has been measured yet, and parts of the OpenShift path
+> are still marked unit-tested only in their guides. Start with the
+> **[beta testing guide](docs/beta-testing.md)**: prerequisites, the first
+> delivery path, what to expect, known limitations and how to report
+> results.
+>
+> Before the beta, the alpha pre-releases (`v0.1.0-alpha.1` to
+> `v0.1.0-alpha.4`) made the inner loop (issue → verified, independently
+> reviewed and merged pull request) work for **your own repository** from a
+> reviewed project manifest, with verification by the repository's own test
+> suite in offline sandboxed pods
+> ([evidence](docs/evidence/2026-11-21-generic-inner-loop-e2e.md)). See the
 > [alpha release notes](docs/releases/v0.1.0-alpha.1.md) for known limits, the
-> [adoption guide](docs/adoption.md) to try it, the
+> [adoption guide](docs/adoption.md), the
 > [capability matrix](docs/capabilities.md) and the [roadmap](docs/roadmap.md).
 
 ## How it works
@@ -41,8 +55,11 @@ issue ──► admission ──► plan ──► generation ──► behaviou
   record.
 - **Model as a service:** generation and review reach models only through
   gateway adapters (OpenAI-compatible, Anthropic Messages, or an agent CLI
-  wrapper), with a startup benchmark that sets per-call timeouts. See
-  [model gateway adapters](docs/operations/model-gateway-adapters.md).
+  wrapper), with a startup benchmark that sets per-call timeouts. Your team
+  brings its own model endpoint:
+  **[Bring your own model endpoint](docs/operations/bring-your-own-model.md)**
+  (requirements, providers, credentials, egress, limits, troubleshooting). See
+  also [model gateway adapters](docs/operations/model-gateway-adapters.md).
 
 `ai-sdlc` is the Kubernetes/OpenShift runtime and portable contract for
 bounded, evidence-driven AI-assisted software delivery. See the
@@ -72,9 +89,46 @@ stopped fail-closed at provenance and at build capacity, exposing two
 installation defects that are now fixed or designed. See the
 [issue-only E2E record](docs/evidence/2026-11-20-issue-only-e2e.md).
 
-## Quickstart (local, kind)
+## Try it: one issue, end to end
 
-On Linux amd64 with Python 3.11+ and Docker or Podman:
+One command installs a local evaluation environment (kind cluster, runtime,
+flow console and your repository) after checking the host, showing the plan
+and asking for confirmation. It fetches one pinned, verified commit of
+AI-SDLC and runs `./install.sh quickstart` from it, with no sudo. Take
+`COMMIT` from the release notes or `main`:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/os-santiago/ai-sdlc/COMMIT/get.sh | bash -s -- --ref COMMIT quickstart
+# or
+git clone https://github.com/os-santiago/ai-sdlc.git && cd ai-sdlc && ./install.sh quickstart
+```
+
+Once a release attaches a stamped `get.sh` (none does yet), its asset needs
+no options: `curl -fsSL https://github.com/os-santiago/ai-sdlc/releases/download/TAG/get.sh | bash -s -- quickstart`.
+
+It prompts for the cluster, profile, repository, model preset and project
+manifest (or reads them from a reviewed `quickstart.json` with `--yes` for
+CI), resolves and verifies the signed images of the checked-out commit,
+handles the merge rule ID,
+waits until the doctor reports the runtime ready and prints how to open the
+console (`./install.sh console`) and file the first issue. No repository at
+hand? `./install.sh sample-target --owner YOU` copies a small sample with its
+manifest, and `./install.sh first-issue` prints a ready first issue (both are
+dry runs unless `--yes`). See **[Quickstart in one command](docs/quickstart.md)**
+for the prerequisites, what each prompt means, the bootstrap's trust chain,
+troubleshooting and uninstall, and **[Bring your own repository](docs/bring-your-own-repository.md)**
+to prepare your repository's manifest so verification runs what its CI runs.
+
+Then label an issue in your repository, written with a `## Acceptance criteria`
+list ([issue format](docs/try-it.md#issue-format)), and watch it become a merged pull
+request in the read-only flow console: **[TL;DR](docs/try-it.md)** (five steps)
+or the **[detailed guide](docs/try-it-detailed.md)** (what each stage does, how
+to read the console, and what to do when it stops).
+
+## Manual installation (advanced)
+
+`./install.sh quickstart` drives these same commands. To run them yourself, on
+Linux amd64 with Python 3.11+ and Docker or Podman:
 
 ```bash
 git clone https://github.com/os-santiago/ai-sdlc.git
@@ -85,10 +139,10 @@ cd ai-sdlc
 ./install.sh doctor
 ```
 
-This installs the runtime in maintenance mode (no delivery). `doctor` is a
-read-only health check (configuration, pinned images, migrations, readiness,
-credential presence and recorded intake/model connectivity); `status --issue N`
-traces one issue through the delivery chain. Neither advances work; see
+This installs the runtime in maintenance mode (no delivery). `doctor` checks
+an existing installation read-only and prints a JSON report of checks, each
+with a stable reason code and a remedy; `status --issue N` traces one issue
+through the delivery chain. Neither advances work; see
 [doctor and issue status](docs/operations/doctor.md). If the preflight
 reports low Linux inotify limits, run `sudo ./install.sh host --configure-host`,
 then retry as your normal user. The explicit adjustment affects this boot only;

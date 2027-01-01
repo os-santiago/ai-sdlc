@@ -13,7 +13,9 @@ import (
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/authority"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/delivery"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/executor"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/intake"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/project"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/store"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/testsupport"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/workspacebundle"
@@ -21,16 +23,30 @@ import (
 
 type fixture struct {
 	testsupport.Fixture
-	db                *store.DB
-	command           Command
-	buildFixtureTree  string
-	maxRepairs        int
-	profileSeconds    int
-	profileModel      string
+	db                 *store.DB
+	command            Command
+	buildFixtureTree   string
+	maxRepairs         int
+	verificationRepair bool
+	profileSeconds     int
+	profileModel       string
+	// profileTools, when set, gives the preparation profile a generator
+	// tool budget.
+	profileTools *executor.ToolProfile
+	// manifest, when set, is installed on every preparation load, as the
+	// worker's own authority load installs its policy's manifest (fixture
+	// components load a policy without one and clear it).
+	manifest          *project.Manifest
 	placementOverride *Placement
 	adevOverride      []byte
 	sourceOverride    *workspacebundle.Bundle
 	candidateChanges  map[string]string
+	// issueBodyPrefix, when set, starts the verification claim fixture's
+	// issue body (for example a module declaration).
+	issueBodyPrefix string
+	// reviewProofTamper, when set, rewrites the passed review proof before
+	// the publication fixture signs a command over it.
+	reviewProofTamper func([]byte) []byte
 }
 
 func newFixture(t *testing.T, configure ...func(*fixture)) *fixture {

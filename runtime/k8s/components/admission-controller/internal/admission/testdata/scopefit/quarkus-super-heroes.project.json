@@ -1,0 +1,49 @@
+{
+  "repository": "os-santiago/quarkus-super-heroes",
+  "publication": {
+    "allow": [
+      "rest-villains/src/main/java/**",
+      "rest-villains/src/test/java/**",
+      "rest-villains/src/main/resources/templates/**",
+      "rest-heroes/src/main/java/**",
+      "rest-heroes/src/test/java/**",
+      "rest-heroes/src/main/resources/templates/**",
+      "rest-villains/src/main/resources/openapi/**",
+      "rest-heroes/src/main/resources/openapi/**",
+      "rest-villains/pom.xml",
+      "rest-heroes/pom.xml"
+    ],
+    "maxChangedFiles": 8,
+    "maxChangedBytes": 131072,
+    "maxFileBytes": 32768
+  },
+  "verification": {
+    "testGlobs": [
+      "rest-villains/src/test/**",
+      "rest-heroes/src/test/**"
+    ],
+    "harnessGlobs": [
+      "pom.xml",
+      ".mvn/**",
+      "mvnw",
+      "mvnw.cmd",
+      "**/src/main/resources/application*",
+      "**/src/main/resources/import.sql",
+      "**/src/test/resources/**"
+    ]
+  },
+  "tekton": {
+    "modules": {
+      "rest-villains": {
+        "services": [
+          "postgres"
+        ]
+      },
+      "rest-heroes": {
+        "services": [
+          "postgres"
+        ]
+      }
+    }
+  }
+}

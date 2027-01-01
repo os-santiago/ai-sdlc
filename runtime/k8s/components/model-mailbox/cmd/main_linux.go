@@ -13,15 +13,20 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/executor"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/modelmailbox"
 )
 
+// controlDirectory is where the call budget marker is published: the
+// workspace volume the executor watches (executor.WorkspaceDirectory).
+const controlDirectory = executor.WorkspaceDirectory
+
 func run(ctx context.Context, args []string, input io.Reader, output io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("expected serve, read or respond")
+		return errors.New("expected serve, read, respond, read-tool or respond-tool")
 	}
 	mode := args[0]
-	if mode != "serve" && mode != "read" && mode != "respond" {
+	if mode != "serve" && mode != "read" && mode != "respond" && mode != "read-tool" && mode != "respond-tool" {
 		return errors.New("unsupported mailbox mode")
 	}
 	flags := flag.NewFlagSet("model-mailbox", flag.ContinueOnError)
@@ -31,6 +36,10 @@ func run(ctx context.Context, args []string, input io.Reader, output io.Writer) 
 	model := flags.String("model", "", "reviewed model, required with token cap")
 	maxTokens := flags.Int("max-tokens", 0, "reviewed per-request token cap")
 	waitSeconds := flags.Int("wait-seconds", 60, "reviewed per-call window from the profile")
+	toolCalls := flags.Int("tool-calls", 0, "generator tool calls allowed in this attempt (0: route off)")
+	toolWait := flags.Int("tool-wait-seconds", 0, "window for one generator tool call")
+	surface := flags.String("tool-surface", "", "offer the model only this generator tool surface: ci or ci-shell (requires the tool route)")
+	modelCalls := flags.Int("model-calls", 0, "the generation's model call allocation; a request beyond it ends the generation on its step budget (0: no limit)")
 	if flags.Parse(args[1:]) != nil || flags.NArg() != 0 {
 		return errors.New("invalid mailbox arguments")
 	}
@@ -38,8 +47,14 @@ func run(ctx context.Context, args []string, input io.Reader, output io.Writer) 
 		return errors.New("invalid mailbox call window")
 	}
 	wait := time.Duration(*waitSeconds) * time.Second
+	if (*toolCalls == 0) != (*toolWait == 0) || (mode != "serve" && *toolCalls != 0) || (*surface != "" && *toolCalls == 0) {
+		return errors.New("invalid mailbox tool limits")
+	}
 	if (mode != "serve" && (*model != "" || *maxTokens != 0)) || ((*model == "") != (*maxTokens == 0)) {
 		return errors.New("invalid mailbox request limits")
+	}
+	if *modelCalls < 0 || *modelCalls > modelmailbox.MaxRequests || (mode != "serve" && *modelCalls != 0) {
+		return errors.New("invalid mailbox call limit")
 	}
 	id := modelmailbox.Identity{Attempt: *attempt, PodUID: *uid}
 	if id.Validate() != nil {
@@ -63,13 +78,7 @@ func run(ctx context.Context, args []string, input io.Reader, output io.Writer) 
 	defer store.Close()
 	switch mode {
 	case "serve":
-		var server *modelmailbox.Server
-		var err error
-		if *model != "" {
-			server, err = modelmailbox.NewRestrictedServer(store, id, wait, modelmailbox.RequestLimits{Model: *model, MaxTokens: *maxTokens})
-		} else {
-			server, err = modelmailbox.NewServer(store, id, wait)
-		}
+		server, err := serveServer(store, id, wait, serveOptions{model: *model, maxTokens: *maxTokens, toolCalls: *toolCalls, toolWait: *toolWait, surface: *surface, modelCalls: *modelCalls, control: controlDirectory})
 		if err != nil {
 			return err
 		}
@@ -94,6 +103,25 @@ func run(ctx context.Context, args []string, input io.Reader, output io.Writer) 
 			return err
 		}
 		return json.NewEncoder(output).Encode(receipt)
+	case "read-tool":
+		request, err := store.ReadToolRequest(id)
+		if err != nil {
+			return err
+		}
+		return json.NewEncoder(output).Encode(request)
+	case "respond-tool":
+		raw, err := io.ReadAll(io.LimitReader(input, modelmailbox.MaxEnvelopeBytes+1))
+		if err != nil {
+			return errors.New("cannot read bounded tool response")
+		}
+		response, err := modelmailbox.Decode(raw)
+		if err != nil {
+			return err
+		}
+		if err := store.WriteToolResponse(id, response); err != nil {
+			return err
+		}
+		return json.NewEncoder(output).Encode(map[string]string{"published": response.RequestSHA256})
 	}
 	return errors.New("unsupported mailbox mode")
 }
@@ -134,4 +162,49 @@ func bounded(ctx context.Context, invoke func() error) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+}
+
+// serveOptions are the serve mode's validated request, tool and surface flags.
+type serveOptions struct {
+	model                          string
+	maxTokens, toolCalls, toolWait int
+	surface                        string
+	// modelCalls is the generation's call allocation (0: none); a request
+	// beyond it publishes the executor's call budget marker in control.
+	modelCalls int
+	control    string
+}
+
+// serveServer builds the serving mailbox from its flags: the reviewed request
+// limits, the tool route, the tool surface and the call limit.
+func serveServer(store *modelmailbox.Store, id modelmailbox.Identity, wait time.Duration, o serveOptions) (*modelmailbox.Server, error) {
+	var server *modelmailbox.Server
+	var err error
+	if o.model != "" {
+		server, err = modelmailbox.NewRestrictedServer(store, id, wait, modelmailbox.RequestLimits{Model: o.model, MaxTokens: o.maxTokens})
+	} else {
+		server, err = modelmailbox.NewServer(store, id, wait)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if o.toolCalls != 0 {
+		if err := server.EnableTools(modelmailbox.ToolLimits{MaxCalls: o.toolCalls, Wait: time.Duration(o.toolWait) * time.Second}); err != nil {
+			return nil, err
+		}
+	}
+	if o.surface != "" {
+		if err := server.RestrictTools(o.surface); err != nil {
+			return nil, err
+		}
+	}
+	if o.modelCalls != 0 {
+		marker := executor.CallBudget{Version: executor.CallBudgetVersion, PodUID: id.PodUID, Calls: o.modelCalls}
+		if err := server.LimitCalls(o.modelCalls, func(ctx context.Context) error {
+			return executor.PublishCallBudget(ctx, o.control, marker)
+		}); err != nil {
+			return nil, err
+		}
+	}
+	return server, nil
 }

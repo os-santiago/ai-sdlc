@@ -24,6 +24,9 @@ see [kill-switch.md](kill-switch.md).
 | `component-authority.md` | Versioned component capabilities and signed delivery boundary |
 | `component-authority.schema.json` | Machine-readable component authority policy |
 | `local-install.schema.json` | Credential-free local installer configuration |
+| `evaluation.schema.json` | Credential-free evaluation run configuration (`./install.sh eval`) |
+| `daily-release-evidence.schema.json` | Validation evidence of a daily pre-release candidate ([runbook](../docs/operations/daily-release.md)) |
+| `daily-release-context.schema.json` | Optional highlights, limitations and upgrade notes of a daily pre-release |
 
 GitHub Actions-specific execution contracts are preserved only by the
 `deprecated-github-actions-runtime-2026-11-14` tag.

@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -17,14 +19,18 @@ import (
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/authority"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/forge"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/project"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/repositorytests"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/workspacebundle"
 )
 
 // Writer is an inactive transport primitive. Its trusted caller MUST commit a
 // fresh effect intent before calling, revalidate current durable authority via
-// fence, and quarantine every ambiguous result. It cannot resume/adopt a branch,
+// fence, and quarantine every ambiguous result it cannot resolve (only a
+// tree or commit may be resolved, by a read of its content-addressed object
+// under the same claim; publicationflow). It cannot resume/adopt a branch,
 // update a ref, merge, release, deploy or derive authority from a model response.
-// Only the reviewed Homedir pilot is supported; URLs and identity are fixed.
+// Only supported repositories are accepted and URLs are fixed. The commit
+// identity comes from the plan, which resolves it from the installed manifest.
 type Writer struct {
 	repository, token, base string
 	http                    *http.Client
@@ -79,24 +85,48 @@ func (w *Writer) post(ctx context.Context, fence WriteFence, suffix string, valu
 	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
 	response, e := w.http.Do(req)
 	if e != nil {
-		return ErrPublication
+		return transportStop{StopTransport}
 	}
 	defer response.Body.Close()
-	if response.StatusCode != http.StatusCreated || response.ContentLength > 1024*1024 || response.Header.Get("Content-Encoding") != "" {
-		return ErrPublication
+	if response.StatusCode != http.StatusCreated {
+		return transportStop{statusClass(response.StatusCode)}
+	}
+	if response.ContentLength > 1024*1024 || response.Header.Get("Content-Encoding") != "" {
+		return transportStop{StopResponse}
 	}
 	raw, e = io.ReadAll(io.LimitReader(response.Body, 1024*1024+1))
 	if e != nil || len(raw) < 1 || len(raw) > 1024*1024 || !utf8.Valid(raw) {
-		return ErrPublication
+		return transportStop{StopResponse}
 	}
 	// GitHub may add metadata fields; retain strict duplicate-key rejection before
 	// projecting its response onto the finite fields that bind this operation.
 	var object map[string]json.RawMessage
-	if authority.DecodeStrict(raw, &object) != nil || object == nil || json.Unmarshal(raw, out) != nil || ctx.Err() != nil || fence(ctx, requestDigest) != nil {
-		return ErrPublication
+	if authority.DecodeStrict(raw, &object) != nil || object == nil || json.Unmarshal(raw, out) != nil {
+		return transportStop{StopResponse}
+	}
+	if ctx.Err() != nil || fence(ctx, requestDigest) != nil {
+		return transportStop{StopFence}
 	}
 	return nil
 }
+
+// sent returns the classified post failure, or a mismatch when a decoded
+// response is not the planned object.
+func sent(post error, matches bool) error {
+	if post != nil {
+		return post
+	}
+	if !matches {
+		return transportStop{StopMismatch}
+	}
+	return nil
+}
+
+// validatePlan only re-checks a plan PrepareTree built from the manifest the
+// authorizing policy binds (project.Bound), and the plan digest the claim
+// records fixes its contents. The writer has no policy in scope, so it uses
+// Lookup: another policy load's manifest can at worst refuse the plan here,
+// never widen what was planned.
 func validatePlan(repository string, p TreePlan) (int, error) {
 	manifest, ok := project.Lookup(repository)
 	if !ok || !project.Supported(repository) || p.Repository != repository {
@@ -116,13 +146,13 @@ func validatePlan(repository string, p TreePlan) (int, error) {
 		return 0, ErrPublication
 	}
 	n, e := strconv.Atoi(match[1])
-	if e != nil || n > 2147483647 || p.CommitMessage != "fix(ai-sdlc): address issue #"+match[1]+" [skip release]" || !workspacebundle.ValidSourceSHA(p.Request.BaseTree) || !workspacebundle.ValidSourceSHA(p.ExpectedTreeSHA) {
+	if e != nil || n > 2147483647 || p.CommitMessage != "fix(ai-sdlc): address issue #"+match[1]+" [skip release]" || p.CommitIdentity.Validate() != nil || !workspacebundle.ValidSourceSHA(p.Request.BaseTree) || !workspacebundle.ValidSourceSHA(p.ExpectedTreeSHA) {
 		return 0, ErrPublication
 	}
 	paths, total := map[string]bool{}, 0
 	for _, v := range p.Request.Tree {
 		total += len(v.Content)
-		if !manifest.Publication.Allows(v.Path) || paths[v.Path] || v.Mode != "100644" || v.Type != "blob" || len(v.Content) == 0 || len(v.Content) > 512*1024 || len(v.Content) > manifest.Publication.MaxFileBytes || total > manifest.Publication.MaxChangedBytes || !utf8.ValidString(v.Content) || strings.ContainsRune(v.Content, 0) {
+		if !manifest.Publication.Allows(v.Path) || paths[v.Path] || v.Mode != "100644" || v.Type != "blob" || len(v.Content) == 0 || len(v.Content) > project.MaxPublishedFileBytes || len(v.Content) > manifest.Publication.MaxFileBytes || total > manifest.Publication.MaxChangedBytes || !utf8.ValidString(v.Content) || strings.ContainsRune(v.Content, 0) {
 			return 0, ErrPublication
 		}
 		paths[v.Path] = true
@@ -143,8 +173,8 @@ func (w *Writer) CreateTree(ctx context.Context, fence WriteFence, p TreePlan) (
 		SHA       string `json:"sha"`
 		Truncated bool   `json:"truncated"`
 	}
-	if w.post(ctx, fence, "/git/trees", p.Request, &result) != nil || result.SHA != p.ExpectedTreeSHA || result.Truncated {
-		return "", ErrPublication
+	if e := sent(w.post(ctx, fence, "/git/trees", p.Request, &result), result.SHA == p.ExpectedTreeSHA && !result.Truncated); e != nil {
+		return "", e
 	}
 	return result.SHA, nil
 }
@@ -162,13 +192,76 @@ type commitRequest struct {
 	Committer commitPerson `json:"committer"`
 }
 
+// commitBody is the single builder of the commit request a publication
+// sends. The identity is the author, the committer and the Signed-off-by
+// trailer; the date is the claim's commit time.
+func commitBody(subject, tree, parent string, identity project.CommitIdentity, date time.Time) commitRequest {
+	person := commitPerson{identity.Name, identity.Email, date.UTC().Format(time.RFC3339)}
+	message := subject + "\n\nSigned-off-by: " + identity.Name + " <" + identity.Email + ">\n"
+	return commitRequest{message, tree, []string{parent}, person, person}
+}
+
+// commitSHA is the Git commit object identity of a commit request: the SHA
+// the forge assigns to exactly that commit (one parent, UTC timestamps).
+func commitSHA(c commitRequest) string {
+	author, e1 := time.Parse(time.RFC3339, c.Author.Date)
+	committer, e2 := time.Parse(time.RFC3339, c.Committer.Date)
+	if e1 != nil || e2 != nil || len(c.Parents) != 1 {
+		return ""
+	}
+	person := func(p commitPerson, date time.Time) string {
+		return fmt.Sprintf("%s <%s> %d +0000", p.Name, p.Email, date.Unix())
+	}
+	raw := fmt.Sprintf("tree %s\nparent %s\nauthor %s\ncommitter %s\n\n%s", c.Tree, c.Parents[0], person(c.Author, author), person(c.Committer, committer), c.Message)
+	return hex.EncodeToString(objectID("commit", []byte(raw)))
+}
+
+// The request bodies below, like commitBody and commitSHA, are shared with
+// the read-only reconciler, which re-derives them to prove which journaled
+// write it observes.
+type refRequest struct {
+	Ref string `json:"ref"`
+	SHA string `json:"sha"`
+}
+
+func branchBody(branch, commit string) refRequest {
+	return refRequest{"refs/heads/" + branch, commit}
+}
+
+type pullRequestRequest struct {
+	Title               string `json:"title"`
+	Body                string `json:"body"`
+	Head                string `json:"head"`
+	Base                string `json:"base"`
+	Draft               bool   `json:"draft"`
+	MaintainerCanModify bool   `json:"maintainer_can_modify"`
+}
+
+// proofMarker is the line of the pull request body that carries the plan digest.
+func proofMarker(proofDigest string) string {
+	return "Publication proof SHA-256: `" + proofDigest + "`."
+}
+
+// maintenanceNote is the pull request body line of a dependency
+// maintenance pass (Command.VerificationMode).
+const maintenanceNote = "Verification mode: dependency maintenance (installation policy). No test fails on the base code: the candidate changes no test file, every other change upgrades a dependency to a newer release, and the repository's existing, unchanged tests pass on the base code and on the candidate. That shows only that those tests still pass; review the version changes.\n"
+
+func pullRequestBody(repository string, issue int, title, branch, proofDigest, mode string) pullRequestRequest {
+	note := ""
+	if mode == repositorytests.DependencyMaintenance {
+		note = maintenanceNote
+	}
+	return pullRequestRequest{Title: title, Body: IssueReference(repository, issue) + "\n\nAI-SDLC verified candidate.\n" + note + proofMarker(proofDigest) + "\nIt merges only after the repository's required checks pass.\n", Head: branch, Base: "main"}
+}
+
+// CreateCommit uses the plan's recorded identity, not the current
+// installation's, and accepts only the commit object it planned.
 func (w *Writer) CreateCommit(ctx context.Context, fence WriteFence, p TreePlan, sourceSHA string, date time.Time) (string, error) {
 	if _, e := w.validatePlan(p); e != nil || !workspacebundle.ValidSourceSHA(sourceSHA) || date.IsZero() || date.Nanosecond() != 0 || date.Before(time.Now().Add(-time.Hour)) || date.After(time.Now().Add(time.Minute)) {
 		return "", ErrPublication
 	}
-	person := commitPerson{"Sergio Canales", "sergio.canales.e@gmail.com", date.UTC().Format(time.RFC3339)}
-	message := p.CommitMessage + "\n\nSigned-off-by: Sergio Canales <sergio.canales.e@gmail.com>\n"
-	value := commitRequest{message, p.ExpectedTreeSHA, []string{sourceSHA}, person, person}
+	value := commitBody(p.CommitMessage, p.ExpectedTreeSHA, sourceSHA, p.CommitIdentity, date)
+	message, person, planned := value.Message, value.Author, commitSHA(value)
 	var result struct {
 		SHA     string `json:"sha"`
 		Message string `json:"message"`
@@ -181,8 +274,9 @@ func (w *Writer) CreateCommit(ctx context.Context, fence WriteFence, p TreePlan,
 		Author    commitPerson `json:"author"`
 		Committer commitPerson `json:"committer"`
 	}
-	if w.post(ctx, fence, "/git/commits", value, &result) != nil || !workspacebundle.ValidSourceSHA(result.SHA) || result.Tree.SHA != p.ExpectedTreeSHA || len(result.Parents) != 1 || result.Parents[0].SHA != sourceSHA || strings.TrimSuffix(result.Message, "\n") != strings.TrimSuffix(message, "\n") || result.Author != person || result.Committer != person {
-		return "", ErrPublication
+	post := w.post(ctx, fence, "/git/commits", value, &result)
+	if e := sent(post, workspacebundle.ValidSourceSHA(result.SHA) && result.SHA == planned && result.Tree.SHA == p.ExpectedTreeSHA && len(result.Parents) == 1 && result.Parents[0].SHA == sourceSHA && strings.TrimSuffix(result.Message, "\n") == strings.TrimSuffix(message, "\n") && result.Author == person && result.Committer == person); e != nil {
+		return "", e
 	}
 	return result.SHA, nil
 }
@@ -190,11 +284,8 @@ func (w *Writer) CreateBranch(ctx context.Context, fence WriteFence, p TreePlan,
 	if _, e := w.validatePlan(p); e != nil || !workspacebundle.ValidSourceSHA(commit) {
 		return ErrPublication
 	}
-	ref := "refs/heads/" + p.Branch
-	value := struct {
-		Ref string `json:"ref"`
-		SHA string `json:"sha"`
-	}{ref, commit}
+	value := branchBody(p.Branch, commit)
+	ref := value.Ref
 	var result struct {
 		Ref    string `json:"ref"`
 		Object struct {
@@ -202,8 +293,8 @@ func (w *Writer) CreateBranch(ctx context.Context, fence WriteFence, p TreePlan,
 			SHA  string `json:"sha"`
 		} `json:"object"`
 	}
-	if w.post(ctx, fence, "/git/refs", value, &result) != nil || result.Ref != ref || result.Object.Type != "commit" || result.Object.SHA != commit {
-		return ErrPublication
+	if e := sent(w.post(ctx, fence, "/git/refs", value, &result), result.Ref == ref && result.Object.Type == "commit" && result.Object.SHA == commit); e != nil {
+		return e
 	}
 	return nil
 }
@@ -211,22 +302,17 @@ func (w *Writer) CreateBranch(ctx context.Context, fence WriteFence, p TreePlan,
 type PublishedPullRequest struct {
 	Number               int
 	HeadSHA, Branch, URL string
+	// BaseSHA is the base the forge reported; it differs from the source
+	// only together with StopBaseMoved.
+	BaseSHA string
 }
 
 func (w *Writer) CreatePullRequest(ctx context.Context, fence WriteFence, p TreePlan, sourceSHA, commit, proofDigest string) (PublishedPullRequest, error) {
 	number, e := w.validatePlan(p)
-	if e != nil || !workspacebundle.ValidSourceSHA(sourceSHA) || !workspacebundle.ValidSourceSHA(commit) || !workspacebundle.ValidDigest(proofDigest) {
+	if e != nil || !workspacebundle.ValidSourceSHA(sourceSHA) || !workspacebundle.ValidSourceSHA(commit) || !workspacebundle.ValidDigest(proofDigest) || !ValidVerificationMode(p.VerificationMode) {
 		return PublishedPullRequest{}, ErrPublication
 	}
-	value := struct {
-		Title               string `json:"title"`
-		Body                string `json:"body"`
-		Head                string `json:"head"`
-		Base                string `json:"base"`
-		Draft               bool   `json:"draft"`
-		MaintainerCanModify bool   `json:"maintainer_can_modify"`
-	}{
-		Title: p.CommitMessage, Body: "Refs #" + strconv.Itoa(number) + "\n\nAI-SDLC verified candidate.\nPublication proof SHA-256: `" + proofDigest + "`.\nTarget: local kind production test only.\n", Head: p.Branch, Base: "main"}
+	value := pullRequestBody(w.repository, number, p.CommitMessage, p.Branch, proofDigest, p.VerificationMode)
 	type end struct {
 		Ref  string `json:"ref"`
 		SHA  string `json:"sha"`
@@ -242,8 +328,30 @@ func (w *Writer) CreatePullRequest(ctx context.Context, fence WriteFence, p Tree
 		Head   end    `json:"head"`
 		Base   end    `json:"base"`
 	}
-	if w.post(ctx, fence, "/pulls", value, &result) != nil || result.Number < 1 || result.Number > 2147483647 || result.State != "open" || result.Draft || result.Head.Ref != p.Branch || result.Head.SHA != commit || result.Head.Repo.FullName != w.repository || result.Base.Ref != "main" || result.Base.SHA != sourceSHA || result.Base.Repo.FullName != w.repository || result.URL != "https://github.com/"+w.repository+"/pull/"+strconv.Itoa(result.Number) {
-		return PublishedPullRequest{}, ErrPublication
+	post := w.post(ctx, fence, "/pulls", value, &result)
+	// planned is every check of the response except the base SHA.
+	planned := result.Number >= 1 && result.Number <= 2147483647 && result.State == "open" && !result.Draft && result.Head.Ref == p.Branch && result.Head.SHA == commit && result.Head.Repo.FullName == w.repository && result.Base.Ref == "main" && result.Base.Repo.FullName == w.repository && result.URL == "https://github.com/"+w.repository+"/pull/"+strconv.Itoa(result.Number)
+	created := PublishedPullRequest{Number: result.Number, HeadSHA: commit, Branch: p.Branch, URL: result.URL, BaseSHA: result.Base.SHA}
+	if post == nil && planned && result.Base.SHA != sourceSHA && workspacebundle.ValidSourceSHA(result.Base.SHA) {
+		// The planned pull request exists, but GitHub reports the current
+		// tip of main as its base: main moved after the source was read.
+		// The head is the planned commit, whose only parent is the source,
+		// so the effect is known; the candidate must not merge as is.
+		return created, transportStop{StopBaseMoved}
 	}
-	return PublishedPullRequest{result.Number, commit, p.Branch, result.URL}, nil
+	if e := sent(post, planned && result.Base.SHA == sourceSHA); e != nil {
+		return PublishedPullRequest{}, e
+	}
+	return created, nil
+}
+
+// IssueReference links the pull request to its issue. For a repository
+// governed by a project manifest the merge is the final delivery stage, so
+// the pull request closes the issue. The built-in references continue to
+// build, attest and deploy after the merge, so their issues stay open.
+func IssueReference(repository string, issue int) string {
+	if _, builtin := project.Builtin(repository); builtin {
+		return "Refs #" + strconv.Itoa(issue)
+	}
+	return "Closes #" + strconv.Itoa(issue)
 }

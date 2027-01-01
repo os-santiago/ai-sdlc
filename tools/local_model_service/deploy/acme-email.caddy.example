@@ -1,0 +1,5 @@
+# Optional ACME account contact for the Caddyfile (issue #1163). Install it
+# beside the Caddyfile as acme-email.caddy and set ACME_EMAIL in caddy.env;
+# without it Caddy obtains certificates with an account that has no contact.
+#   install -m 0644 acme-email.caddy.example /etc/ai-sdlc-remote-caddy/acme-email.caddy
+email {$ACME_EMAIL}

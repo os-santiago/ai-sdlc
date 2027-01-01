@@ -18,9 +18,40 @@ data:
   AI_SDLC_BUILD: {{ .Values.build.enabled | quote }}
   AI_SDLC_PUBLICATION: {{ .Values.publication.enabled | quote }}
   AI_SDLC_INDEPENDENT_REVIEW: {{ .Values.review.enabled | quote }}
+  {{- if and (or .Values.merge.externalReviewJSON .Values.merge.ciFailureRepairJSON) .Values.merge.enabled .Values.publication.enabled .Values.review.enabled (eq .Values.runtime.mode "verification") }}
+  {{- /* The signed repair derivation (repair-external-review) serves
+         external review and CI-failure repair rounds alike. */}}
+  AI_SDLC_EXTERNAL_REVIEW: "true"
+  {{- end }}
+  {{- if and .Values.admissionFeedback.enabled .Values.publication.enabled }}
+  AI_SDLC_ADMISSION_FEEDBACK: "true"
+  {{- end }}
+  {{- if and (.Values.verificationFailureSummary).enabled (eq .Values.runtime.mode "verification") }}
+  AI_SDLC_VERIFICATION_FAILURE_SUMMARY: "true"
+  {{- end }}
+  {{- if (.Values.verificationRepair).enabled }}
+  {{- if not (and (.Values.verificationFailureSummary).enabled .Values.review.enabled (eq .Values.runtime.mode "verification")) }}
+  {{- fail "verification repair requires verification mode, independent review and verification failure summaries" }}
+  {{- end }}
+  AI_SDLC_VERIFICATION_REPAIR: "true"
+  {{- end }}
+  {{- if (.Values.verificationDependencyMaintenance).enabled }}
+  {{- if not (and .Values.review.enabled (eq .Values.runtime.mode "verification")) }}
+  {{- fail "dependency maintenance verification requires verification mode and independent review" }}
+  {{- end }}
+  {{- /* Read by the verifier (decision, review, handoff) and the release
+         manager (publication, merge): a maintenance pass is valid only
+         while this is set. */}}
+  AI_SDLC_VERIFICATION_DEPENDENCY_MAINTENANCE: "true"
+  {{- end }}
   AI_SDLC_RUNTIME_MODE: {{ .Values.runtime.mode | quote }}
   {{- if .Values.openshift.enabled }}
   AI_SDLC_PLATFORM: openshift
+  {{- end }}
+  {{- with (.Values.storage).storageClass }}
+  {{- /* The class of the per-run Tekton workspace claims the controllers
+         create (internal/tektontasks WorkspaceClaimTemplate). */}}
+  AI_SDLC_WORKSPACE_STORAGE_CLASS: {{ . | quote }}
   {{- end }}
   AI_SDLC_INTAKE_CONFIG_PATH: /etc/ai-sdlc/intake/config.json
   AI_SDLC_LOG_LEVEL: {{ .Values.logLevel | quote }}
@@ -34,6 +65,9 @@ data:
   {{- $_ := set $routes "repair-candidate" (printf "http://%s-orchestrator:%v/internal/repair-candidate" (include "ai-sdlc-k8s-runtime.fullname" .) .Values.components.orchestrator.port) }}
   {{- $_ := set $routes "stop-rejected-work" (printf "http://%s-orchestrator:%v/internal/stop-rejected-work" (include "ai-sdlc-k8s-runtime.fullname" .) .Values.components.orchestrator.port) }}
   {{- end }}
+  {{- end }}
+  {{- if and (or .Values.merge.externalReviewJSON .Values.merge.ciFailureRepairJSON) .Values.merge.enabled .Values.publication.enabled .Values.review.enabled (eq .Values.runtime.mode "verification") }}
+  {{- $_ := set $routes "repair-external-review" (printf "http://%s-orchestrator:%v/internal/repair-external-review" (include "ai-sdlc-k8s-runtime.fullname" .) .Values.components.orchestrator.port) }}
   {{- end }}
   {{- if .Values.publication.enabled }}
   {{- $_ := set $routes "publish-candidate" (printf "http://%s-release-manager:%v/internal/publish-candidate" (include "ai-sdlc-k8s-runtime.fullname" .) .Values.components.releaseManager.port) }}
@@ -53,6 +87,14 @@ data:
   AI_SDLC_RELAY_ROUTES: {{ $routes | toJson | quote }}
   {{- if has .Values.runtime.mode (list "candidate" "verification") }}
   AI_SDLC_EXECUTION_CONFIG_PATH: /etc/ai-sdlc/execution/config.json
+  {{- with .Values.sandbox.podOverhead }}
+  {{- if .cpu }}
+  AI_SDLC_SANDBOX_POD_OVERHEAD_CPU: {{ .cpu | quote }}
+  {{- end }}
+  {{- if .memory }}
+  AI_SDLC_SANDBOX_POD_OVERHEAD_MEMORY: {{ .memory | quote }}
+  {{- end }}
+  {{- end }}
   {{- end }}
   AI_SDLC_CONTRACT_PATH: /etc/ai-sdlc/contract/.ai-sdlc.yaml
 ---

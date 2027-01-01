@@ -1,3 +1,4 @@
+import argparse
 import contextlib
 import io
 import json
@@ -54,6 +55,35 @@ class InstallationConfigurationTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 install_config.load(Path(directory) / 'install.json')
 
+    def test_a_project_manifest_without_a_junit_report_is_named_at_plan(self):
+        manifest = {'version': 'ai-sdlc.project/v1', 'repository': 'example/service', 'baseBranch': 'main',
+                    'verification': {'result': {'exitCode': True}},
+                    'merge': {'rulesetID': 1, 'required': [{'context': 'test', 'appID': 15368}],
+                              'strictChecks': True, 'resolveThreads': True, 'humanApprovals': 0}}
+        with tempfile.TemporaryDirectory() as directory:
+            config = dict(self.fixture, repository='example/service', profile='verification', independentReview=True,
+                          publication=True, projectManifest='project.json',
+                          images=str((install.ROOT / 'examples' / self.fixture['images']).resolve()))
+            (Path(directory) / 'install.json').write_text(json.dumps(config))
+
+            def plan(command='plan'):
+                (Path(directory) / 'project.json').write_text(json.dumps(manifest))
+                errors = io.StringIO()
+                with patch.object(install, 'tools', return_value={'helm': 'helm', 'kind': 'kind', 'kubectl': 'kubectl'}), \
+                        patch.object(install, 'run', side_effect=None if command == 'plan' else ValueError('stop')), \
+                        contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(errors):
+                    try:
+                        install.main([command, '--config', str(Path(directory) / 'install.json')])
+                    except ValueError:
+                        pass
+                return errors.getvalue()
+            warned = plan()
+            self.assertIn('Warning: verification repair is disabled: verification.result.junitPath is not set', warned)
+            self.assertIn('no-test-report', warned)
+            self.assertNotIn('verification repair is disabled', plan('status'))
+            manifest['verification']['result']['junitPath'] = 'ai-sdlc-junit.xml'
+            self.assertNotIn('verification repair is disabled', plan())
+
     def test_rejects_untrusted_configuration_before_tools(self):
         invalid = [dict(self.fixture, token='synthetic'), dict(self.fixture, profile='active'),
                    dict(self.fixture, repository='../repo'), dict(self.fixture, cluster='../host'),
@@ -80,6 +110,24 @@ class InstallationConfigurationTests(unittest.TestCase):
                                   '--' + option, value, '--github-auth', 'gh-cli'])
             tools.assert_not_called()
 
+    def test_maintenance_still_requires_a_repository_in_the_schema(self):
+        # #1369: the LocalInstallation schema requires an OWNER/REPO even for
+        # the repository-free maintenance profile, so quickstart fills it with
+        # its explicit internal placeholder.
+        import install_quickstart
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'install.json'
+            missing = dict(self.fixture, profile='maintenance')
+            del missing['repository']
+            path.write_text(json.dumps(missing))
+            with self.assertRaises(ValueError):
+                install_config.load(path)
+            path.write_text(json.dumps(dict(self.fixture, profile='maintenance',
+                                            repository=install_quickstart.NO_REPOSITORY)))
+            values, _ = install_config.load(path)
+            self.assertEqual((values['profile'], values['repository']),
+                             ('maintenance', install_quickstart.NO_REPOSITORY))
+
     def test_relative_lock_resolution_and_canonical_digest(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / 'install.json'
@@ -99,6 +147,182 @@ class InstallationConfigurationTests(unittest.TestCase):
         install_config.resolve(args)
         self.assertEqual(args.cluster, 'ai-sdlc-homedir')
         self.assertIsNone(args.profile)
+
+    def test_generation_budget_is_recorded_bounded_and_candidate_only(self):
+        try:
+            import jsonschema
+        except ImportError:
+            self.skipTest('jsonschema is installed by tools/quality-requirements.txt')
+        schema = json.loads((install.ROOT / 'spec/local-install.schema.json').read_text())
+        candidate = json.loads((install.ROOT / 'examples/homedir-candidate.local-install.json').read_text())
+        candidate['images'] = str((install.ROOT / 'examples' / candidate['images']).resolve())
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'install.json'
+            jsonschema.validate(dict(candidate, generationSeconds=900, generationSteps=48), schema)
+            jsonschema.validate(dict(candidate, generationSeconds=1800, generationSteps=48), schema)
+            jsonschema.validate(dict(candidate, generationSeconds=900, generationSteps=64), schema)
+            with self.assertRaises(jsonschema.ValidationError):
+                jsonschema.validate(dict(candidate, generationSeconds=1801), schema)
+            selected = dict(candidate, generationSeconds=900, generationSteps=24)
+            jsonschema.validate(selected, schema)
+            path.write_text(json.dumps(selected))
+            values, digest = install_config.load(path)
+            self.assertEqual((values['generation_seconds'], values['generation_steps']), (900, 24))
+            path.write_text(json.dumps(candidate))
+            self.assertNotEqual(install_config.load(path)[1], digest)
+            self.assertNotIn('generation_seconds', install_config.load(path)[0])
+            # The plan renders the recorded budget into the candidate configuration.
+            path.write_text(json.dumps(selected))
+            rendered = []
+            def run(command, **kwargs):
+                rendered.append(json.loads(Path(command[-1]).read_text()))
+            with patch.object(install, 'tools', return_value={'helm': 'helm'}), patch.object(install, 'run', side_effect=run), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(install.main(['plan', '--config', str(path)]), 0)
+            profile = json.loads(rendered[0]['candidate']['configJSON'])['profile']
+            self.assertEqual((profile['maxSeconds'], profile['maxSteps']), (900, 24))
+            # More than 24 steps needs a model upstream; the Codex path refuses before tools.
+            path.write_text(json.dumps(dict(candidate, generationSteps=32)))
+            with patch.object(install, 'tools') as tools:
+                with self.assertRaisesRegex(ValueError, 'requires --model-upstream'):
+                    install.main(['plan', '--config', str(path)])
+                tools.assert_not_called()
+            path.write_text(json.dumps(selected))
+            with patch.object(install, 'tools') as tools:
+                with self.assertRaisesRegex(ValueError, 'conflicts'):
+                    install.main(['local', '--config', str(path), '--generation-seconds', '600'])
+                tools.assert_not_called()
+            # Status addresses the same scope without the plan/local-only option.
+            with patch.object(install, 'tools', return_value={'helm': 'helm', 'kind': 'kind', 'kubectl': 'kubectl'}), \
+                 patch.object(install, 'run', side_effect=ValueError('stop at cluster access')):
+                with self.assertRaisesRegex(ValueError, 'stop at cluster access'):
+                    install.main(['status', '--config', str(path)])
+            invalid = [dict(candidate, generationSeconds=599), dict(candidate, generationSeconds=1801),
+                       dict(candidate, generationSeconds=True), dict(candidate, generationSeconds='900'),
+                       dict(candidate, generationSteps=23), dict(candidate, generationSteps=65),
+                       dict(candidate, generationSteps=24.0), dict(self.fixture, generationSeconds=900),
+                       dict(self.fixture, generationSteps=32)]
+            for config in invalid:
+                path.write_text(json.dumps(config))
+                with self.subTest(config=config), self.assertRaises(ValueError):
+                    install_config.load(path)
+                # JSON Schema accepts 24.0 as an integer; the parser rejects it.
+                if not isinstance(config.get('generationSteps'), float):
+                    with self.subTest(schema=config), self.assertRaises(jsonschema.ValidationError):
+                        jsonschema.validate(config, schema)
+
+    def test_runtime_class_is_recorded_so_reinstalls_need_no_option(self):
+        try:
+            import jsonschema
+        except ImportError:
+            self.skipTest('jsonschema is installed by tools/quality-requirements.txt')
+        schema = json.loads((install.ROOT / 'spec/local-install.schema.json').read_text())
+        candidate = json.loads((install.ROOT / 'examples/homedir-candidate.local-install.json').read_text())
+        candidate['images'] = str((install.ROOT / 'examples' / candidate['images']).resolve())
+        openshift = ['--platform', 'openshift', '--kubeconfig', 'k', '--context', 'admin']
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'install.json'
+            selected = dict(candidate, runtimeClass='kata')
+            jsonschema.validate(selected, schema)
+            path.write_text(json.dumps(selected))
+            values, digest = install_config.load(path)
+            self.assertEqual(values['runtime_class'], 'kata')
+            path.write_text(json.dumps(candidate))
+            self.assertNotEqual(install_config.load(path)[1], digest)
+            self.assertNotIn('runtime_class', install_config.load(path)[0])
+            # The plan renders the recorded class without --runtime-class.
+            path.write_text(json.dumps(selected))
+            rendered = []
+            def run(command, **kwargs):
+                rendered.append(json.loads(Path(command[-1]).read_text()))
+            with patch.object(install, 'tools', return_value={'helm': 'helm'}), patch.object(install, 'run', side_effect=run), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(install.main(['plan', '--config', str(path), *openshift]), 0)
+            self.assertEqual(rendered[0]['sandbox'], {'runtimeClassName': 'kata'})
+            self.assertEqual(json.loads(rendered[0]['candidate']['configJSON'])['placement']['RuntimeClass'], 'kata')
+            with patch.object(install, 'tools') as tools:
+                # kind installs and uses ai-sdlc-offline.
+                with self.assertRaisesRegex(ValueError, 'use --platform openshift'):
+                    install.main(['plan', '--config', str(path)])
+                with self.assertRaisesRegex(ValueError, 'conflicts'):
+                    install.main(['local', '--config', str(path), '--runtime-class', 'gvisor', *openshift])
+                tools.assert_not_called()
+            # Status addresses the same scope without the plan/local-only option.
+            args = argparse.Namespace(config=path, command='status', runtime_class=None, **{key: None for key in
+                                      ('cluster', 'provider', 'images', 'repository', 'environment', 'profile')})
+            install_config.resolve(args)
+            self.assertIsNone(args.runtime_class)
+            invalid = [dict(candidate, runtimeClass=''), dict(candidate, runtimeClass='Kata'), dict(candidate, runtimeClass='kata/../runc'),
+                       dict(candidate, runtimeClass='a' * 254), dict(candidate, runtimeClass=7),
+                       dict(self.fixture, runtimeClass='kata'), dict(candidate, platform='kind', runtimeClass='kata')]
+            for config in invalid:
+                path.write_text(json.dumps(config))
+                with self.subTest(config=config), self.assertRaises(ValueError):
+                    install_config.load(path)
+                with self.subTest(schema=config), self.assertRaises(jsonschema.ValidationError):
+                    jsonschema.validate(config, schema)
+            # The default class may be recorded on any platform.
+            for config in (dict(candidate, runtimeClass='ai-sdlc-offline'), dict(candidate, platform='kind', runtimeClass='ai-sdlc-offline')):
+                path.write_text(json.dumps(config))
+                self.assertEqual(install_config.load(path)[0]['runtime_class'], 'ai-sdlc-offline')
+                jsonschema.validate(config, schema)
+
+    def test_answer_token_bound_is_recorded_bounded_and_candidate_only(self):
+        try:
+            import jsonschema
+        except ImportError:
+            self.skipTest('jsonschema is installed by tools/quality-requirements.txt')
+        schema = json.loads((install.ROOT / 'spec/local-install.schema.json').read_text())
+        candidate = json.loads((install.ROOT / 'examples/homedir-candidate.local-install.json').read_text())
+        candidate['images'] = str((install.ROOT / 'examples' / candidate['images']).resolve())
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'install.json'
+            upstream = Path(tmp) / 'upstream.json'
+            upstream.write_text(json.dumps({'adapter': 'openai', 'url': 'http://10.89.0.1:18090/v1/chat/completions',
+                                            'model': 'local-model', 'cidr': '10.89.0.1/32', 'port': 18090,
+                                            'seconds': 300, 'directAnswers': True, 'callSeconds': 330,
+                                            'reviewCallSeconds': 170, 'credentialSecret': ''}))
+            selected = dict(candidate, generationAnswerTokens=8192)
+            jsonschema.validate(selected, schema)
+            path.write_text(json.dumps(selected))
+            values, digest = install_config.load(path)
+            self.assertEqual(values['generation_answer_tokens'], 8192)
+            path.write_text(json.dumps(candidate))
+            self.assertNotEqual(install_config.load(path)[1], digest)
+            self.assertNotIn('generation_answer_tokens', install_config.load(path)[0])
+            # The plan renders the recorded bound with a model upstream.
+            path.write_text(json.dumps(selected))
+            rendered = []
+            def run(command, **kwargs):
+                rendered.append(json.loads(Path(command[-1]).read_text()))
+            with patch.object(install, 'tools', return_value={'helm': 'helm'}), patch.object(install, 'run', side_effect=run), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(install.main(['plan', '--config', str(path), '--model-upstream', str(upstream)]), 0)
+            self.assertEqual(json.loads(rendered[0]['candidate']['configJSON'])['profile']['maxTokens'], 8192)
+            self.assertEqual(rendered[0]['modelGateway']['benchmark']['completionTokens'], 8192)
+            # Above 4096 needs a model upstream; the Codex path refuses before tools.
+            with patch.object(install, 'tools') as tools:
+                with self.assertRaisesRegex(ValueError, 'requires --model-upstream'):
+                    install.main(['plan', '--config', str(path)])
+                with self.assertRaisesRegex(ValueError, 'conflicts'):
+                    install.main(['local', '--config', str(path), '--generation-answer-tokens', '4096'])
+                tools.assert_not_called()
+            # Status addresses the same scope without the plan/local-only option.
+            with patch.object(install, 'tools', return_value={'helm': 'helm', 'kind': 'kind', 'kubectl': 'kubectl'}), \
+                 patch.object(install, 'run', side_effect=ValueError('stop at cluster access')):
+                with self.assertRaisesRegex(ValueError, 'stop at cluster access'):
+                    install.main(['status', '--config', str(path)])
+            invalid = [dict(candidate, generationAnswerTokens=4095), dict(candidate, generationAnswerTokens=8193),
+                       dict(candidate, generationAnswerTokens=True), dict(candidate, generationAnswerTokens='8192'),
+                       dict(candidate, generationAnswerTokens=8192.0), dict(self.fixture, generationAnswerTokens=4096)]
+            for config in invalid:
+                path.write_text(json.dumps(config))
+                with self.subTest(config=config), self.assertRaises(ValueError):
+                    install_config.load(path)
+                # JSON Schema accepts 8192.0 as an integer; the parser rejects it.
+                if not isinstance(config.get('generationAnswerTokens'), float):
+                    with self.subTest(schema=config), self.assertRaises(jsonschema.ValidationError):
+                        jsonschema.validate(config, schema)
 
 
 if __name__ == '__main__':

@@ -13,13 +13,16 @@ import (
 	"time"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/authority"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/candidate"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/execution"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/executor"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/intake"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/modelbroker"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/podtransport"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/publicationflow"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/repairflow"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/reviewflow"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/sourcefetch"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/verificationflow"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/workspacebundle"
 )
@@ -113,6 +116,18 @@ func runRepairKind(t *testing.T, composition bool) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 420*time.Second)
 	defer cancel()
+	// The actual verification and review stages fetch the pinned source from
+	// the forge. Unauthenticated, shared CI runners hit the per-address rate
+	// limit and the stage stops at "source". CI's read-only identity stays in
+	// the trusted test process; it is never serialized into fixture controls,
+	// Pod specs, model prompts or reports.
+	if token := os.Getenv("AI_SDLC_TEST_SOURCE_TOKEN"); token != "" {
+		scoped, err := sourcefetch.WithReadCredential(ctx, "os-santiago/homedir", token)
+		if err != nil {
+			t.Fatal("invalid fixture source credential")
+		}
+		ctx = scoped
+	}
 	var original string
 	if e = f.Admin.Pool.QueryRow(`SELECT row_to_json(b)::text FROM model_budgets b`).Scan(&original); e != nil {
 		t.Fatal(e)
@@ -125,7 +140,7 @@ func runRepairKind(t *testing.T, composition bool) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if state, err := (verificationflow.Runtime{DB: f.Verifier, Load: policy, Client: verifierClient, Image: in.VerificationImage}).PollOnce(ctx); err != nil || state != "behavior-verified" {
+		if state, err := (verificationflow.Runtime{DB: f.Verifier, Load: policy, Client: verifierClient, Image: in.VerificationImage, RuntimeClass: in.Runtime.Placement.SandboxRuntimeClass()}).PollOnce(ctx); err != nil || state != "behavior-verified" {
 			t.Fatal("actual predecessor behavior", state, err)
 		}
 		reviewClient, err := podtransport.NewClient(in.ReviewConfig)
@@ -202,12 +217,29 @@ func runRepairKind(t *testing.T, composition bool) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	record, e := execution.RunController(ctx, f.Worker, f.LoadLifecycle, prepared, client, provider, func(context.Context) (execution.ModelPolicy, error) { return f.Runtime.Model, nil })
+	record, e := execution.RunController(ctx, f.Worker, f.LoadLifecycle, prepared, client, podtransport.RuntimeClassAdmission{}, provider, func(context.Context) (execution.ModelPolicy, error) { return f.Runtime.Model, nil })
 	if e != nil {
 		t.Fatal("actual child controller", execution.DiagnosticStage(e), "calls", calls.Load())
 	}
-	if record.RequestID != child || record.Changes != 2 || record.ModelCalls != 3 || calls.Load() != 3 || !feedbackSeen.Load() || !parentSeen.Load() {
-		t.Fatal("repair did not preserve parent and consume private feedback", record.Changes, record.ModelCalls, calls.Load(), feedbackSeen.Load(), parentSeen.Load())
+	// The child's signed remaining calls are its mailbox call limit (#957):
+	// with two calls the scripted read and write use them all and the
+	// mailbox ends the generation on its step budget, its candidate
+	// captured, before a third call; with more calls the model's final
+	// answer is the third call.
+	assignment, e := executor.ParseAssignment(prepared.Assignment(), authority.Digest(prepared.Assignment()), time.Now())
+	if e != nil || assignment.Repair == nil {
+		t.Fatal("child assignment", e)
+	}
+	profile, e := executor.ParseProfile(f.Profile, assignment.ProfileSHA256)
+	if e != nil {
+		t.Fatal(e)
+	}
+	wantCalls, wantEnded := int32(3), ""
+	if executor.CallLimit(assignment) == 2 || profile.MaxSteps == 2 {
+		wantCalls, wantEnded = 2, candidate.GenerationEndedStepBudget
+	}
+	if record.RequestID != child || record.Changes != 2 || record.ModelCalls != int(wantCalls) || calls.Load() != wantCalls || record.GenerationEnded != wantEnded || !feedbackSeen.Load() || !parentSeen.Load() {
+		t.Fatal("repair did not preserve parent and consume private feedback", record.Changes, record.ModelCalls, calls.Load(), record.GenerationEnded, feedbackSeen.Load(), parentSeen.Load())
 	}
 	var after, state, reason, cleanup string
 	if e = f.Admin.Pool.QueryRow(`SELECT row_to_json(b)::text FROM model_budgets b`).Scan(&after); e != nil || after != original {
@@ -243,7 +275,7 @@ func runRepairKind(t *testing.T, composition bool) {
 			t.Fatal(err)
 		}
 		observeUnchangedIssue()
-		if state, err := (verificationflow.Runtime{DB: f.Verifier, Load: policy, Client: verifierClient, Image: in.VerificationImage}).PollOnce(ctx); err != nil || state != "behavior-verified" {
+		if state, err := (verificationflow.Runtime{DB: f.Verifier, Load: policy, Client: verifierClient, Image: in.VerificationImage, RuntimeClass: in.Runtime.Placement.SandboxRuntimeClass()}).PollOnce(ctx); err != nil || state != "behavior-verified" {
 			t.Fatal("actual repaired behavior", state, err)
 		}
 		reviewClient, err := podtransport.NewClient(in.ReviewConfig)

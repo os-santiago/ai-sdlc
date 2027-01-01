@@ -89,7 +89,22 @@ func AdmissionForInstallation(c AdmissionConfiguration, slots []building.Slot) (
 	}
 	checks = append(checks, "has(object.spec.activeDeadlineSeconds) && object.spec.activeDeadlineSeconds == (variables.phase == 'build' ? 600 : 300)")
 	checks = append(checks, "object.spec.terminationGracePeriodSeconds <= 30 && object.spec.terminationGracePeriodSeconds >= 0 && (request.operation == 'CREATE' ? (!has(object.spec.nodeName) || object.spec.nodeName == '') : ((!has(object.spec.nodeName) || object.spec.nodeName == '') ? (!has(oldObject.spec.nodeName) || oldObject.spec.nodeName == '') : (object.spec.nodeName == oldObject.spec.nodeName && object.spec.nodeName == object.spec.nodeSelector['kubernetes.io/hostname']))) && !has(object.spec.runtimeClassName) && object.spec.schedulerName == 'default-scheduler' && (!has(object.spec.priorityClassName) || object.spec.priorityClassName == '') && (!has(object.spec.priority) || object.spec.priority == 0) && !has(object.spec.affinity) && (!has(object.spec.hostAliases) || object.spec.hostAliases.size() == 0) && object.spec.nodeSelector.size() == 1 && object.spec.dnsPolicy == 'ClusterFirst' && !has(object.spec.dnsConfig)")
-	checks = append(checks, "(!has(object.spec.imagePullSecrets) || object.spec.imagePullSecrets.size() == 0) && (!has(object.spec.resourceClaims) || object.spec.resourceClaims.size() == 0) && (!has(object.spec.tolerations) || object.spec.tolerations.all(t, t.key in ['node.kubernetes.io/not-ready','node.kubernetes.io/unreachable'] && t.operator == 'Exists' && t.effect == 'NoExecute' && t.tolerationSeconds == 300 && (!has(t.value) || t.value == '')))")
+	// schedulingGroup (Kubernetes 1.36), evictionResponders (1.37) and
+	// workloadRef (alpha in 1.35 only, which 1.36 replaced with
+	// schedulingGroup) put the Pod in a scheduling group or hand its
+	// eviction to other responders; a build Pod has neither (#1382). They are
+	// read through dyn(object.spec), as dyn(v.emptyDir).sizeLimit is, so the
+	// expression type-checks without warnings on API servers whose PodSpec
+	// schema predates them (such as Kubernetes 1.34 or 1.36) and still refuses
+	// them where they are served.
+	checks = append(checks, "(!has(object.spec.imagePullSecrets) || object.spec.imagePullSecrets.size() == 0) && (!has(object.spec.resourceClaims) || object.spec.resourceClaims.size() == 0) && !has(dyn(object.spec).schedulingGroup) && !has(dyn(object.spec).workloadRef) && (!has(dyn(object.spec).evictionResponders) || dyn(object.spec).evictionResponders.size() == 0) && (!has(object.spec.tolerations) || object.spec.tolerations.all(t, t.key in ['node.kubernetes.io/not-ready','node.kubernetes.io/unreachable'] && t.operator == 'Exists' && t.effect == 'NoExecute' && t.tolerationSeconds == 300 && (!has(t.value) || t.value == '')))")
+	// hostCgroupNamespace (Kubernetes 1.38, feature gate
+	// CgroupNamespacesSupport) set to true makes a container share the node's
+	// cgroup namespace, a host namespace like hostPID; a build container keeps
+	// its own (false, or unset for the runtime default). It is read through
+	// dyn(c) so the expression type-checks on API servers whose Container
+	// schema predates it.
+	checks = append(checks, "(object.spec.containers + object.spec.initContainers).all(c, !has(dyn(c).hostCgroupNamespace) || dyn(c).hostCgroupNamespace == false)")
 	checks = append(checks, "has(object.metadata.annotations) && object.metadata.annotations['ai-sdlc.expires-at'].matches('^[1-9][0-9]{12}$')")
 	checks = append(checks, mountChecks()...)
 	checks = append(checks, resourceChecks()...)

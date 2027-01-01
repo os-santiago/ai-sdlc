@@ -65,6 +65,73 @@ func run() error {
 			return errors.New("unexpected upgrade observation arguments")
 		}
 		return inspectUpgradeMigrations(os.Stdin, os.Stdout)
+	case "inspect-repository-quiescence":
+		if len(os.Args) != 2 {
+			return errors.New("unexpected repository quiescence arguments")
+		}
+		return inspectRepositoryQuiescence(os.Stdin, os.Stdout)
+	case "record-repository-connection":
+		if len(os.Args) != 2 {
+			return errors.New("unexpected repository connection arguments")
+		}
+		return recordRepositoryConnection(os.Stdin, os.Stdout)
+	case "disconnect-repository":
+		if len(os.Args) != 2 {
+			return errors.New("unexpected repository disconnect arguments")
+		}
+		return disconnectRepository(os.Stdin, os.Stdout)
+	case "unbind-repository":
+		if len(os.Args) != 2 {
+			return errors.New("unexpected repository unbind arguments")
+		}
+		return unbindRepository(os.Stdin, os.Stdout)
+	case "register-connect-plan", "abort-connect-plan", "inspect-connect-plan", "connect-repository", "policy-revision", "binding-digests":
+		if len(os.Args) != 2 {
+			return errors.New("unexpected repository connect arguments")
+		}
+		switch os.Args[1] {
+		case "register-connect-plan":
+			return registerConnectPlan(os.Stdin, os.Stdout)
+		case "abort-connect-plan":
+			return abortConnectPlan(os.Stdin, os.Stdout)
+		case "inspect-connect-plan":
+			return inspectConnectPlan(os.Stdin, os.Stdout)
+		case "connect-repository":
+			return connectRepository(os.Stdin, os.Stdout)
+		case "binding-digests":
+			return bindingDigests(os.Stdin, os.Stdout)
+		}
+		return policyRevision(os.Stdin, os.Stdout)
+	case "inspect-repository-home", "record-home-genesis", "register-home-plan", "abort-home-plan", "set-repository-home":
+		if len(os.Args) != 2 {
+			return errors.New("unexpected repository home arguments")
+		}
+		switch os.Args[1] {
+		case "inspect-repository-home":
+			return inspectRepositoryHome(os.Stdin, os.Stdout)
+		case "record-home-genesis":
+			return recordHomeGenesis(os.Stdin, os.Stdout)
+		case "register-home-plan":
+			return registerHomePlan(os.Stdin, os.Stdout)
+		case "abort-home-plan":
+			return abortHomePlan(os.Stdin, os.Stdout)
+		}
+		return setRepositoryHome(os.Stdin, os.Stdout)
+	case "inspect-repository-binding":
+		if len(os.Args) != 2 {
+			return errors.New("unexpected repository binding arguments")
+		}
+		return inspectRepositoryBinding(os.Stdin, os.Stdout)
+	case "record-repository-allowlist":
+		if len(os.Args) != 2 {
+			return errors.New("unexpected repository allowlist arguments")
+		}
+		return recordRepositoryAllowlist(os.Stdin, os.Stdout)
+	case "inspect-repository-allowlist":
+		if len(os.Args) != 2 {
+			return errors.New("unexpected repository allowlist inspection arguments")
+		}
+		return inspectRepositoryAllowlist(os.Stdin, os.Stdout)
 	case "describe-release-specs":
 		if len(os.Args) != 2 {
 			return errors.New("unexpected release observation arguments")
@@ -204,7 +271,28 @@ func run() error {
 		if release != "" && release != "false" && release != "true" {
 			return errors.New("invalid release option")
 		}
-		if err := db.ProvisionRolesForDeployment(ctx, passwords, os.Getenv("AI_SDLC_RUNTIME_MODE"), review == "true", publication == "true", merge == "true", build == "true", provenance == "true", release == "true", release == "true"); err != nil {
+		// AI_SDLC_EXTERNAL_REVIEW is set only when the installer renders an
+		// enabled external review policy (with verification, review,
+		// publication and merge); otherwise its grants stay revoked.
+		externalReview := os.Getenv("AI_SDLC_EXTERNAL_REVIEW")
+		if externalReview != "" && externalReview != "false" && externalReview != "true" {
+			return errors.New("invalid external review option")
+		}
+		// AI_SDLC_ADMISSION_FEEDBACK is set only when the installation enables
+		// admission feedback (with publication); otherwise its journal grants
+		// stay revoked.
+		admissionFeedback := os.Getenv("AI_SDLC_ADMISSION_FEEDBACK")
+		if admissionFeedback != "" && admissionFeedback != "false" && admissionFeedback != "true" {
+			return errors.New("invalid admission feedback option")
+		}
+		// AI_SDLC_VERIFICATION_REPAIR is set only when the installation
+		// enables verification repair (with independent review); otherwise
+		// its ledger grants stay revoked.
+		verificationRepair := os.Getenv("AI_SDLC_VERIFICATION_REPAIR")
+		if verificationRepair != "" && verificationRepair != "false" && verificationRepair != "true" {
+			return errors.New("invalid verification repair option")
+		}
+		if err := db.ProvisionRolesForVerificationRepair(ctx, passwords, os.Getenv("AI_SDLC_RUNTIME_MODE"), review == "true", publication == "true", merge == "true", build == "true", provenance == "true", release == "true", release == "true", externalReview == "true", admissionFeedback == "true", verificationRepair == "true"); err != nil {
 			return err
 		}
 		log.Print("schema and component database roles ready")

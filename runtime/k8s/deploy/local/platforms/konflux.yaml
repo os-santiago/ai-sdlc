@@ -1,0 +1,5 @@
+# Platform values overlay for Konflux (docs/architecture/installation-modes.md#42-one-rendering-path).
+# Konflux runs on a kind cluster, so like platforms/kind.yaml it needs no
+# per-platform value. Kept empty for the same reason: a value set here becomes
+# a supplied value that `helm get values` records.
+{}

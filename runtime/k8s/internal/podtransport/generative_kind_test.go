@@ -68,6 +68,10 @@ func TestRealCodexKubernetesMailboxFixture(t *testing.T) {
 	if err != nil || len(raw) > 256*1024 || json.Unmarshal(raw, &input) != nil {
 		t.Fatal("invalid private generative fixture input")
 	}
+	// The local kind fixtures use the installer's default sandbox class.
+	if input.Binding.RuntimeClass == "" {
+		input.Binding.RuntimeClass = executor.DefaultRuntimeClass
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
 	defer cancel()
 	client, err := NewClient(input.Config)
@@ -199,8 +203,8 @@ func fixtureWorkerExited(ctx context.Context, s *Session) bool {
 	if err != nil {
 		return false
 	}
-	if s.client.config.BearerToken != "" {
-		req.Header.Set("Authorization", "Bearer "+s.client.config.BearerToken)
+	if token := s.client.bearer(); token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
 	}
 	response, err := s.client.http.Do(req)
 	if err != nil {

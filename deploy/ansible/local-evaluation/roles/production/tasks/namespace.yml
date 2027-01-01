@@ -1,0 +1,6 @@
+---
+- name: Reconcile the namespace {{ ai_sdlc_production_namespace_name }}
+  ansible.builtin.include_tasks: apply.yml
+  vars:
+    ai_sdlc_production_manifest: "{{ lookup('ansible.builtin.template', 'namespace.yaml.j2') }}"
+    ai_sdlc_production_manifest_name: namespace {{ ai_sdlc_production_namespace_name }}

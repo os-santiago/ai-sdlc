@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"regexp"
+	"slices"
 	"time"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/authority"
@@ -112,8 +113,14 @@ func (db *DB) CheckPublication(ctx context.Context, c PublicationClaim) error {
 	defer cancel()
 	return db.WithTx(ctx, func(tx *sql.Tx) error { return lockPublication(ctx, tx, c) })
 }
+
+// StopPublication fails a claimed publication with its reason. Every reason
+// but PublicationBaseMoved is a stop whose last effect may be uncertain;
+// PublicationBaseMoved (migration 0071) stops a publication whose pull
+// request the forge created on a base that moved after the source was read,
+// after that effect was acknowledged, so it leaves nothing uncertain.
 func (db *DB) StopPublication(ctx context.Context, c PublicationClaim, reason string) error {
-	if reason != "expired" && reason != "revoked" && reason != "uncertain" && reason != "rejected" {
+	if reason != "expired" && reason != "revoked" && reason != "uncertain" && reason != "rejected" && reason != PublicationBaseMoved {
 		return ErrExecution
 	}
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
@@ -131,6 +138,58 @@ func (db *DB) StopPublication(ctx context.Context, c PublicationClaim, reason st
 	}
 	return nil
 }
+
+// Terminal reasons of a publication refused before its claim (migration
+// 0058). Every one is deterministic for the queued command, so retrying it
+// until expiry would only repeat the refusal: the candidate is outside the
+// bound manifest's publication policy (project.OutOfPublicationScope,
+// project.DeltaTooLarge), its tree plan is refused for another reason
+// (PublicationTreePlanRefused), or its pinned source could not be fetched
+// within the release manager's bounded attempts (PublicationSourceUnavailable).
+//
+// PublicationBaseMoved (migration 0071, issue #1265) is not a property of
+// the candidate: main no longer equals the candidate's source, because
+// another change merged after the source was read. The candidate is built on
+// the old base, and the merge and external review expect an unchanged base,
+// so it can never merge as is: the request stops at once, before any forge
+// write, instead of opening a pull request it cannot merge. It is also the
+// StopPublication reason of a claimed request whose pull request the forge
+// created on a moved base (the race after that check).
+const (
+	PublicationTreePlanRefused   = "tree-plan-refused"
+	PublicationSourceUnavailable = "source-unavailable"
+	PublicationBaseMoved         = "base-moved"
+)
+
+// PublicationRefusals is the closed set of RefusePublication reasons.
+var PublicationRefusals = []string{project.OutOfPublicationScope, project.DeltaTooLarge, PublicationTreePlanRefused, PublicationSourceUnavailable, PublicationBaseMoved}
+
+// RefusePublication stops a queued publication with one of
+// PublicationRefusals. It applies only before any claim: the request was
+// never claimed, so no forge write was planned, journaled or sent, and
+// nothing can be left uncertain. A claimed, published, failed or expired
+// request is refused.
+func (db *DB) RefusePublication(ctx context.Context, id, reason string) error {
+	if !publicationIDPattern.MatchString(id) || !slices.Contains(PublicationRefusals, reason) {
+		return ErrExecution
+	}
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	if AssertComponent(ctx, db.Pool, "release-manager") != nil {
+		return ErrExecution
+	}
+	result, e := db.Pool.ExecContext(ctx, `UPDATE publication_requests SET state='failed',reason=$2 WHERE id=$1 AND state='queued' AND claim_token IS NULL AND expires_at>clock_timestamp()
+ AND NOT EXISTS(SELECT 1 FROM publication_effects e WHERE e.request_id=$1)`, id, reason)
+	if e != nil {
+		return ErrExecution
+	}
+	n, e := result.RowsAffected()
+	if e != nil || n != 1 {
+		return ErrExecution
+	}
+	return nil
+}
+
 func (db *DB) NextPublication(ctx context.Context) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
@@ -185,6 +244,10 @@ type PublicationReceipt struct {
 	SHA         string `json:"sha"`
 	Branch      string `json:"branch,omitempty"`
 	PullRequest int    `json:"pullRequest,omitempty"`
+	// Observed marks a receipt recorded by reconciliation from a read-only
+	// forge observation, not from the write's own response. It closes an
+	// uncertain effect of a failed request and never enters a published record.
+	Observed bool `json:"observed,omitempty"`
 }
 
 func validPublicationReceipt(r PublicationReceipt) bool {
@@ -196,13 +259,13 @@ func validPublicationReceipt(r PublicationReceipt) bool {
 		return r.Branch == "" && r.PullRequest == 0
 	case "branch":
 		return regexp.MustCompile(`^ai-sdlc/issue-[1-9][0-9]{0,9}-[a-f0-9]{32}$`).MatchString(r.Branch) && r.PullRequest == 0
-	case "pull-request":
+	case "pull-request", "republish":
 		return regexp.MustCompile(`^ai-sdlc/issue-[1-9][0-9]{0,9}-[a-f0-9]{32}$`).MatchString(r.Branch) && r.PullRequest > 0 && r.PullRequest <= 2147483647
 	}
 	return false
 }
 func (db *DB) BeginPublicationEffect(ctx context.Context, c PublicationClaim, kind, digest string) (PublicationEffect, error) {
-	order := map[string]int{"tree": 0, "commit": 1, "branch": 2, "pull-request": 3}
+	order := map[string]int{"tree": 0, "commit": 1, "branch": 2, "pull-request": 3, "republish": 2}
 	previous, ok := order[kind]
 	if !ok || !modelDigest.MatchString(digest) {
 		return PublicationEffect{}, ErrExecution
@@ -214,8 +277,27 @@ func (db *DB) BeginPublicationEffect(ctx context.Context, c PublicationClaim, ki
 		if lockPublication(ctx, tx, c) != nil {
 			return ErrExecution
 		}
-		var total, done int
-		if tx.QueryRowContext(ctx, `SELECT count(*),count(*) FILTER(WHERE completed_at IS NOT NULL AND not_sent_at IS NULL) FROM publication_effects WHERE request_id=$1`, c.ID).Scan(&total, &done) != nil || total != previous || done != previous {
+		// An external review repair republishes (tree, commit, republish);
+		// every other publication creates a branch and a pull request.
+		var payload []byte
+		if tx.QueryRowContext(ctx, `SELECT payload FROM publication_requests WHERE id=$1`, c.ID).Scan(&payload) != nil {
+			return ErrExecution
+		}
+		if _, _, _, external := republishBinding(payload); external != (kind == "republish") && (kind == "republish" || kind == "branch" || kind == "pull-request") {
+			return ErrExecution
+		}
+		// Every live predecessor is acknowledged. A known-unsent row is only
+		// admitted for a tree or commit (migration 0061): the first attempt of
+		// a retried kind. This kind has no row yet (its first attempt), or
+		// exactly one row that a lookup proved absent for this very request
+		// (its single retry; publicationRetryUnlocked).
+		var total, done, unsent int
+		if tx.QueryRowContext(ctx, `SELECT count(*) FILTER(WHERE not_sent_at IS NULL),count(*) FILTER(WHERE completed_at IS NOT NULL AND not_sent_at IS NULL),
+ count(*) FILTER(WHERE not_sent_at IS NOT NULL AND kind NOT IN ('tree','commit'))
+ FROM publication_effects WHERE request_id=$1`, c.ID).Scan(&total, &done, &unsent) != nil || total != previous || done != previous || unsent != 0 {
+			return ErrExecution
+		}
+		if !publicationRetryUnlocked(ctx, tx, c.ID, kind, digest) {
 			return ErrExecution
 		}
 		if _, e := tx.ExecContext(ctx, `INSERT INTO publication_effects(request_id,kind,token,request_digest) VALUES($1,$2,$3,$4)`, c.ID, kind, effect.Token, digest); e != nil {
@@ -232,7 +314,7 @@ func (db *DB) BeginPublicationEffect(ctx context.Context, c PublicationClaim, ki
 	return effect, nil
 }
 func (db *DB) AcknowledgePublicationEffect(ctx context.Context, effect PublicationEffect, receipt PublicationReceipt) error {
-	if receipt.Kind != effect.Kind || !validPublicationReceipt(receipt) {
+	if receipt.Kind != effect.Kind || receipt.Observed || !validPublicationReceipt(receipt) {
 		return ErrExecution
 	}
 	raw, _ := json.Marshal(receipt)
@@ -274,13 +356,99 @@ func (db *DB) SealPublicationNotSent(ctx context.Context, effect PublicationEffe
 	return nil
 }
 
+// retriable reports whether an effect kind may be retried once after its
+// first attempt is known unsent: only the content-addressed Git objects.
+// Writing the identical tree or commit again creates the same object, so a
+// late first attempt and the retry can never disagree.
+func retriable(kind string) bool { return kind == "tree" || kind == "commit" }
+
+// PublicationAbsence is the record of a lookup that proved the expected
+// object of a tree or commit attempt absent (RecordPublicationEffectAbsent).
+// It is stored in the not-sent row's receipt column (migration 0061 admits a
+// receipt on a known-unsent row), never in a live receipt or the evidence: it
+// only distinguishes a lookup-proven absence, which unlocks the single retry,
+// from a pre-send seal (SealPublicationNotSent), which never does.
+type PublicationAbsence struct {
+	Version string `json:"version"`
+	Kind    string `json:"kind"`
+	SHA     string `json:"sha"`
+}
+
+const publicationAbsenceVersion = "ai-sdlc.publication-absence/v1"
+
+var gitObjectSHA = regexp.MustCompile(`^[a-f0-9]{40}$`)
+
+// publicationRetryUnlocked reports whether kind may be begun now with digest:
+// either it has no row yet (a first attempt), or it is a tree or commit with
+// exactly one row, known unsent, carrying a valid absence record for this
+// kind, and journaled with the identical request digest.
+func publicationRetryUnlocked(ctx context.Context, tx *sql.Tx, id, kind, digest string) bool {
+	rows, e := tx.QueryContext(ctx, `SELECT not_sent_at IS NOT NULL,request_digest,receipt_digest,receipt FROM publication_effects WHERE request_id=$1 AND kind=$2`, id, kind)
+	if e != nil {
+		return false
+	}
+	defer rows.Close()
+	n, ok := 0, false
+	for rows.Next() {
+		n++
+		var notSent bool
+		var requestDigest string
+		var receiptDigest sql.NullString
+		var raw []byte
+		if rows.Scan(&notSent, &requestDigest, &receiptDigest, &raw) != nil {
+			return false
+		}
+		var absence PublicationAbsence
+		ok = notSent && retriable(kind) && requestDigest == digest && raw != nil && receiptDigest.Valid && authority.Digest(raw) == receiptDigest.String &&
+			authority.DecodeStrict(raw, &absence) == nil && absence.Version == publicationAbsenceVersion && absence.Kind == kind && gitObjectSHA.MatchString(absence.SHA)
+	}
+	if rows.Err() != nil {
+		return false
+	}
+	return n == 0 || (n == 1 && ok)
+}
+
+// RecordPublicationEffectAbsent records that the first attempt of an
+// ambiguous tree or commit write is not sent, from a read made under the
+// same live claim: the forge answered 404 for the expected object sha while
+// the publication's parent commit stayed readable (publication.Reader). It
+// stores a PublicationAbsence naming sha with the not-sent mark, which
+// authorizes exactly one retry of the identical request, admitted as a fresh
+// effect (BeginPublicationEffect). It never applies to a branch, pull
+// request or republish, to an acknowledged or already resolved effect, to a
+// retry (a kind with more than one row), or after the claim ended. A late
+// first attempt can only create the same content-addressed object the retry
+// writes, so the record cannot hide a different effect.
+func (db *DB) RecordPublicationEffectAbsent(ctx context.Context, effect PublicationEffect, sha string) error {
+	if !retriable(effect.Kind) || !lifecycleUUID.MatchString(effect.Token) || !modelDigest.MatchString(effect.RequestDigest) || !gitObjectSHA.MatchString(sha) {
+		return ErrExecution
+	}
+	raw, _ := json.Marshal(PublicationAbsence{publicationAbsenceVersion, effect.Kind, sha})
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	return db.WithTx(ctx, func(tx *sql.Tx) error {
+		if lockPublication(ctx, tx, effect.Claim) != nil {
+			return ErrExecution
+		}
+		result, e := tx.ExecContext(ctx, `UPDATE publication_effects SET not_sent_at=clock_timestamp(),receipt=$5,receipt_digest=$6 WHERE request_id=$1 AND kind=$2 AND token=$3 AND request_digest=$4 AND completed_at IS NULL AND not_sent_at IS NULL AND receipt IS NULL
+ AND (SELECT count(*) FROM publication_effects o WHERE o.request_id=$1 AND o.kind=$2)=1`, effect.Claim.ID, effect.Kind, effect.Token, effect.RequestDigest, raw, authority.Digest(raw))
+		if e != nil {
+			return ErrExecution
+		}
+		if n, e := result.RowsAffected(); e != nil || n != 1 {
+			return ErrExecution
+		}
+		return checkPublicationTime(ctx, tx, effect.Claim)
+	})
+}
+
 type PublicationEvidence struct {
 	Kind, RequestDigest, ReceiptDigest string
 	Receipt                            PublicationReceipt
 }
 
 func readPublicationEffects(ctx context.Context, tx *sql.Tx, id string) ([]PublicationEvidence, error) {
-	rows, e := tx.QueryContext(ctx, `SELECT kind,request_digest,receipt_digest,receipt FROM publication_effects WHERE request_id=$1 AND completed_at IS NOT NULL AND not_sent_at IS NULL ORDER BY CASE kind WHEN 'tree' THEN 1 WHEN 'commit' THEN 2 WHEN 'branch' THEN 3 ELSE 4 END`, id)
+	rows, e := tx.QueryContext(ctx, `SELECT kind,request_digest,receipt_digest,receipt FROM publication_effects WHERE request_id=$1 AND completed_at IS NOT NULL AND not_sent_at IS NULL ORDER BY CASE kind WHEN 'tree' THEN 1 WHEN 'commit' THEN 2 WHEN 'branch' THEN 3 WHEN 'republish' THEN 3 ELSE 4 END`, id)
 	if e != nil {
 		return nil, ErrExecution
 	}
@@ -336,7 +504,7 @@ func (db *DB) FinishPublication(ctx context.Context, c PublicationClaim, proof [
 			return ErrExecution
 		}
 		for i, kind := range []string{"tree", "commit", "branch", "pull-request"} {
-			if effects[i].Kind != kind {
+			if effects[i].Kind != kind || effects[i].Receipt.Observed {
 				return ErrExecution
 			}
 		}

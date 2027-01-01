@@ -1,0 +1,95 @@
+---
+# Pruning needs the live picture of every kind node; with explicit addresses
+# only, it could cut off nodes it does not know about.
+- name: Refuse pruning without discovery
+  ansible.builtin.assert:
+    that: ai_sdlc_allowlist_discover | bool or not ai_sdlc_allowlist_prune | bool
+    fail_msg: ai_sdlc_allowlist_prune needs ai_sdlc_allowlist_discover=true.
+    quiet: true
+
+- name: Check cluster ownership
+  ansible.builtin.include_role:
+    name: common
+    tasks_from: ownership
+  when: ai_sdlc_allowlist_discover | bool and ai_sdlc_allowlist_check_ownership | bool
+
+- name: Discover the node addresses
+  ai_sdlc_kind_nodes:
+    provider: "{{ ai_sdlc_provider }}"
+    cluster: "{{ ai_sdlc_cluster }}"
+    network: "{{ ai_sdlc_kind_network }}"
+    shared_path: "{{ ai_sdlc_shared_path }}"
+  register: ai_sdlc_allowlist_nodes
+  until: ai_sdlc_allowlist_nodes.nodes | length >= ai_sdlc_allowlist_wait_nodes | int
+  retries: "{{ ai_sdlc_allowlist_wait_retries }}"
+  delay: 4
+  when: ai_sdlc_allowlist_discover | bool
+
+- name: Require node addresses
+  ansible.builtin.assert:
+    that: ai_sdlc_allowlist_nodes.addresses | length > 0
+    fail_msg: No running node of {{ ai_sdlc_cluster }} has an address on network {{ ai_sdlc_kind_network }}.
+    quiet: true
+  when: ai_sdlc_allowlist_discover | bool
+
+# The bridge gateway is the host side of the kind network; it is always kept.
+- name: Require the network gateway before pruning
+  ansible.builtin.assert:
+    that: ai_sdlc_allowlist_nodes.gateways | length > 0
+    fail_msg: Cannot read the gateway of network {{ ai_sdlc_kind_network }}; refusing to prune.
+    quiet: true
+  when: ai_sdlc_allowlist_prune | bool
+
+- name: Update the model service allowlist
+  ai_sdlc_allowlist:
+    path: "{{ ai_sdlc_maas_config }}"
+    add: "{{ (ai_sdlc_allowlist_nodes.addresses if ai_sdlc_allowlist_discover | bool else []) + ai_sdlc_allowlist_addresses }}"
+    keep: "{{ ai_sdlc_allowlist_keep + (ai_sdlc_allowlist_nodes.gateways if ai_sdlc_allowlist_discover | bool else []) }}"
+    live: "{{ ai_sdlc_allowlist_nodes.all_kind_addresses if ai_sdlc_allowlist_discover | bool else [] }}"
+    prune: "{{ ai_sdlc_allowlist_prune | bool }}"
+    prune_network: "{{ ai_sdlc_allowlist_prune_network or omit }}"
+    backup: "{{ ai_sdlc_allowlist_backup | bool }}"
+    backup_keep: "{{ ai_sdlc_allowlist_backup_keep | int }}"
+  register: ai_sdlc_allowlist_result
+
+- name: Report the allowlist change
+  ansible.builtin.debug:
+    msg: >-
+      added {{ ai_sdlc_allowlist_result.added }}, removed {{ ai_sdlc_allowlist_result.removed }}{{
+      ('; stopped kind nodes (re-allowlist them after a restart): ' + ai_sdlc_allowlist_nodes.stopped_nodes | join(', '))
+      if ai_sdlc_allowlist_discover | bool and ai_sdlc_allowlist_nodes.stopped_nodes | length > 0 else '' }}
+
+# The service reads allowedClients at start. Restart after a change, and also
+# when the unit is not active or did not start after the configuration's last
+# change, so a restart that failed earlier is retried. systemd reports whole
+# seconds, so a start in the same second as the change counts as before it.
+- name: Restart the model service when needed
+  when: ai_sdlc_maas_restart | bool
+  block:
+    - name: Read the unit state
+      ansible.builtin.command:
+        argv: ["{{ ai_sdlc_systemctl }}", show, "{{ ai_sdlc_maas_unit }}", --timestamp=unix,
+               --property=ActiveState, --property=ActiveEnterTimestamp]
+      register: ai_sdlc_maas_unit_state
+      changed_when: false
+      check_mode: false
+
+    - name: Read the configuration time
+      ansible.builtin.stat:
+        path: "{{ ai_sdlc_maas_config }}"
+      register: ai_sdlc_maas_config_stat
+
+    - name: Decide the restart
+      ansible.builtin.set_fact:
+        ai_sdlc_maas_needs_restart: >-
+          {{ ai_sdlc_allowlist_result.changed
+             or 'ActiveState=active' not in ai_sdlc_maas_unit_state.stdout_lines
+             or (ai_sdlc_maas_unit_state.stdout_lines | select('match', '^ActiveEnterTimestamp=@[0-9]+$')
+                 | map('regex_replace', '^ActiveEnterTimestamp=@', '') | map('int') | first | default(0))
+                <= (ai_sdlc_maas_config_stat.stat.mtime | default(0) | int) }}
+
+    - name: Restart the model service
+      ansible.builtin.command:
+        argv: ["{{ ai_sdlc_systemctl }}", restart, "{{ ai_sdlc_maas_unit }}"]
+      changed_when: true
+      when: ai_sdlc_maas_needs_restart | bool

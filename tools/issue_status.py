@@ -2,8 +2,6 @@
 """Trace one issue through the delivery chain. Read-only; never advances work."""
 import argparse
 import json
-import os
-from pathlib import Path
 import re
 import subprocess
 import sys
@@ -401,14 +399,6 @@ def interpret(observed, repository, issue):
     return report
 
 
-def kubectl_base(cluster, context=None):
-    cache = Path(os.environ.get('XDG_CACHE_HOME', Path.home() / '.cache')) / 'ai-sdlc/tools'
-    clients = install.tools(cache)
-    state = Path(os.environ.get('XDG_STATE_HOME', Path.home() / '.local/state')) / 'ai-sdlc' / cluster
-    return [clients['kubectl'], '--kubeconfig', str(state / 'kubeconfig'),
-            '--context', context or 'kind-' + cluster, '-n', install.NAMESPACE]
-
-
 def query_read_only(kubectl, sql, timeout=20):
     if not sql.lstrip().startswith('BEGIN READ ONLY'):
         raise ValueError('Issue status executes only read-only transactions')
@@ -442,17 +432,22 @@ def observe(kubectl, repository, issue):
 
 
 def main(argv=None):
+    """./install.sh issue-status: status --issue with the same scope binding.
+
+    The observation runs through install.py's status path so the installed
+    authority scope binds it exactly the way status --issue does.
+    """
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--cluster', default='ai-sdlc')
-    parser.add_argument('--provider', choices=['docker', 'podman'], required=True)
-    parser.add_argument('--context', help='Kubeconfig context; defaults to kind-<cluster>')
+    parser.add_argument('--provider', choices=['auto', 'docker', 'podman'])
     parser.add_argument('--repository', default='os-santiago/ai-sdlc')
     parser.add_argument('--issue', required=True, type=int)
     args = parser.parse_args(argv)
-    install.main(['status', '--cluster', args.cluster, '--provider', args.provider])
-    report = observe(kubectl_base(args.cluster, args.context), args.repository, args.issue)
-    print(json.dumps(report, indent=2, sort_keys=True))
-    return 0
+    forwarded = ['status', '--cluster', args.cluster, '--issue', str(args.issue),
+                 '--repository', args.repository]
+    if args.provider is not None:
+        forwarded += ['--provider', args.provider]
+    return install.main(forwarded)
 
 
 if __name__ == '__main__':

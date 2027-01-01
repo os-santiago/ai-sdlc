@@ -1,0 +1,16 @@
+---
+# Shared inputs of corpus.yml, run.yml and report.yml (./install.sh eval sets
+# them from its configuration). Every value is a name or a path.
+
+# Run identifier: names the per-run repository
+# <owner>/ai-sdlc-eval-<role>-<run id> (tools/evaluation/eval_repos.py).
+ai_sdlc_eval_run_id: ""
+# Corpus repository role of this cell: go, python or java.
+ai_sdlc_eval_role: ""
+ai_sdlc_eval_owner: os-santiago
+ai_sdlc_eval_corpus_version: v1
+# Directory of this cell's records: repository.json, seed.jsonl,
+# battery.json, measure/ and report/.
+ai_sdlc_eval_cell_dir: "{{ ai_sdlc_work_dir }}/evaluation/{{ ai_sdlc_eval_run_id }}/{{ ai_sdlc_eval_role }}"
+# eval_repos.py --work-dir: the clones and the filled manifests.
+ai_sdlc_eval_repos_dir: "{{ ai_sdlc_work_dir }}/evaluation/{{ ai_sdlc_eval_run_id }}/repositories"

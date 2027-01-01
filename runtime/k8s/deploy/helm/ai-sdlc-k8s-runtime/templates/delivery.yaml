@@ -1,0 +1,608 @@
+{{- if .Values.delivery.enabled }}
+{{- /* Delivery controller (docs/operations/delivery-controller.md): builds,
+releases, deploys and verifies in production each merged change of the
+project manifest's delivery section. publication.yaml already refuses
+delivery without merge, without a manifest delivery section, or with a
+delivery.namespace other than the authority policy environment. The
+controller reads the journal as the dedicated aisdlc_delivery_controller role
+(URL from delivery.databaseSecret), creates only ai-sdlc-maven-image
+PipelineRuns in ai-sdlc-ci (and, with delivery.dependencyRefresh, the
+maven-dependencies refresh of a merged revision; RBAC plus the admission
+policy below), reads only
+the pinned delivery registry, and patches only the manifest's Deployments in
+the production namespace. It holds no signing identity, no push credential
+and no forge credential. */}}
+{{- $manifest := .Values.project.manifestJSON | default "{}" | fromJson }}
+{{- $policy := .Values.authority.policyJSON | default "{}" | fromJson }}
+{{- /* Scope refusals are publication.yaml's; render only within scope. */}}
+{{- if and .Values.merge.enabled (kindIs "map" $manifest.delivery) $policy.environment (eq (toString $manifest.delivery.namespace) (toString $policy.environment)) }}
+{{- $delivery := $manifest.delivery }}
+{{- $namespace := toString $delivery.namespace }}
+{{- if not .Values.networkPolicy.enabled }}
+{{- fail "delivery.enabled requires networkPolicy.enabled" }}
+{{- end }}
+{{- /* The catalog admission rule (tekton-ci/ci/admission-policy.yaml) and the
+delivery registry's ingress (production Ansible role) admit the controller's
+identity in ai-sdlc-runtime only. */}}
+{{- if ne (include "ai-sdlc-k8s-runtime.namespace" .) "ai-sdlc-runtime" }}
+{{- fail "delivery requires the runtime namespace ai-sdlc-runtime (the CI admission rule and the registry ingress admit the controller there)" }}
+{{- end }}
+{{- $apiServerCIDRs := .Values.delivery.apiServerCIDRs | default .Values.candidate.apiServerCIDRs }}
+{{- if lt (len $apiServerCIDRs) 1 }}
+{{- fail "delivery requires candidate.apiServerCIDRs (or delivery.apiServerCIDRs) for the controller's Kubernetes API egress" }}
+{{- end }}
+{{- /* The delivery registry (docs/operations/openshift.md#delivery-registry,
+tools/delivery_registry.py): zot renders exactly as before; internal and
+external add only their references, RoleBindings and egress. */}}
+{{- $registryMode := .Values.delivery.registryMode | default "zot" }}
+{{- $registryHost := first (splitList "/" .Values.delivery.registry) }}
+{{- $registryPort := 443 }}
+{{- if contains ":" $registryHost }}{{- $registryPort = (splitList ":" $registryHost) | last | int }}{{- end }}
+{{- $registryExtras := or .Values.delivery.registryPushSecret .Values.delivery.registryInsecure .Values.delivery.registryEgressCIDRs }}
+{{- if eq $registryMode "zot" }}
+{{- if not (regexMatch "^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?:[1-9][0-9]{0,4}$" .Values.delivery.registry) }}
+{{- fail "delivery.registry must be the pinned delivery registry as host:port" }}
+{{- end }}
+{{- if $registryExtras }}
+{{- fail "delivery.registryPushSecret, registryInsecure and registryEgressCIDRs require delivery.registryMode external" }}
+{{- end }}
+{{- else if eq $registryMode "internal" }}
+{{- if not .Values.openshift.enabled }}
+{{- fail "delivery.registryMode internal (the OpenShift integrated registry) requires openshift.enabled" }}
+{{- end }}
+{{- if ne .Values.delivery.registry (printf "image-registry.openshift-image-registry.svc:5000/%s" $namespace) }}
+{{- fail (printf "delivery.registryMode internal requires delivery.registry image-registry.openshift-image-registry.svc:5000/%s" $namespace) }}
+{{- end }}
+{{- if or $registryExtras .Values.delivery.registryAddress }}
+{{- fail "delivery.registryMode internal takes no registryAddress, registryPushSecret, registryInsecure or registryEgressCIDRs" }}
+{{- end }}
+{{- else if eq $registryMode "external" }}
+{{- if not (regexMatch "^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?([.][a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)*(:[1-9][0-9]{0,4})?(/[a-z0-9]+([._-][a-z0-9]+)*)*$" .Values.delivery.registry) }}
+{{- fail "delivery.registryMode external requires delivery.registry as host[:port][/path]" }}
+{{- end }}
+{{- $registryName := first (splitList ":" $registryHost) }}
+{{- range list "registry.ai-sdlc-delivery" "image-registry.openshift-image-registry" }}
+{{- if or (eq $registryName .) (hasPrefix (printf "%s." .) $registryName) }}
+{{- fail "delivery.registryMode external must not name the zot or the OpenShift integrated registry" }}
+{{- end }}
+{{- end }}
+{{- if or (eq $registryName "localhost") (hasSuffix ".localhost" $registryName) }}
+{{- fail "delivery.registryMode external must not name localhost" }}
+{{- end }}
+{{- /* A numeric last label is an address (project.ValidRegistry): a
+dotted-decimal IPv4 address, not loopback, unspecified, link-local or
+multicast. */}}
+{{- if regexMatch "^[0-9]+$" (last (splitList "." $registryName)) }}
+{{- if not (regexMatch "^((25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])[.]){3}(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])$" $registryName) }}
+{{- fail "delivery.registryMode external: a numeric registry host must be an IPv4 address in dotted decimal" }}
+{{- end }}
+{{- $octets := splitList "." $registryName }}
+{{- if or (has (index $octets 0) (list "0" "127")) (and (eq (index $octets 0) "169") (eq (index $octets 1) "254")) (ge (atoi (index $octets 0)) 224) }}
+{{- fail "delivery.registryMode external: the registry address must be routable (not loopback, unspecified, link-local or multicast)" }}
+{{- end }}
+{{- end }}
+{{- if gt $registryPort 65535 }}
+{{- fail "delivery.registryMode external: the registry port must be 1 to 65535" }}
+{{- end }}
+{{- if and .Values.delivery.registryInsecure (not (contains ":" $registryHost)) }}
+{{- fail "delivery.registryInsecure requires an explicit port in delivery.registry" }}
+{{- end }}
+{{- if not (regexMatch "^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$" .Values.delivery.registryPushSecret) }}
+{{- fail "delivery.registryMode external requires delivery.registryPushSecret, the name of the operator's push Secret in ai-sdlc-ci" }}
+{{- end }}
+{{- if lt (len .Values.delivery.registryEgressCIDRs) 1 }}
+{{- fail "delivery.registryMode external requires delivery.registryEgressCIDRs" }}
+{{- end }}
+{{- if .Values.delivery.registryAddress }}
+{{- fail "delivery.registryMode external takes no registryAddress" }}
+{{- end }}
+{{- else }}
+{{- fail "delivery.registryMode must be zot, internal or external" }}
+{{- end }}
+{{- if ne (toString $delivery.registry) .Values.delivery.registry }}
+{{- fail "the project manifest's delivery.registry must equal the pinned delivery.registry" }}
+{{- end }}
+{{- if and (ne $registryMode "zot") (not (hasPrefix (printf "%s/" .Values.delivery.registry) (toString $delivery.baseImage))) }}
+{{- fail "the project manifest's delivery.baseImage must be an image of the selected delivery.registry" }}
+{{- end }}
+{{- if not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$" .Values.delivery.databaseSecret) }}
+{{- fail "delivery.databaseSecret must name the Secret holding the delivery controller's database URL" }}
+{{- end }}
+{{- $deployments := list }}
+{{- $ports := list }}
+{{- $modules := list }}
+{{- $deploymentModules := list }}
+{{- /* Each module's directory (project.DeliveryModule.Source): its path, or
+its name. The image run names the module (the image repository) and builds
+its directory; a refresh fills the directory. */}}
+{{- $imagePaths := list }}
+{{- range $delivery.modules }}
+{{- $source := toString (.path | default .name) }}
+{{- $deploymentModules = append $deploymentModules (printf "'%s': '%s'" (toString .deployment) (toString .name)) }}
+{{- $deployments = append $deployments (toString .deployment) }}
+{{- $ports = append $ports (int .port) }}
+{{- $modules = append $modules (toString .name) }}
+{{- if ne $source (toString .name) }}{{- $modules = append $modules $source }}{{- end }}
+{{- $imagePaths = append $imagePaths (printf "'%s': '%s'" (toString .name) $source) }}
+{{- end }}
+{{- if not $deployments }}
+{{- fail "delivery requires at least one manifest delivery module" }}
+{{- end }}
+{{- /* The dependency refresh fills these modules with their reviewed
+tekton.modules entries (services, Maven arguments, browser variant). */}}
+{{- $refreshServices := list }}
+{{- $refreshArgs := list }}
+{{- $browserModules := list }}
+{{- $tektonModules := dict }}
+{{- if kindIs "map" $manifest.tekton }}{{- if kindIs "map" $manifest.tekton.modules }}{{- $tektonModules = $manifest.tekton.modules }}{{- end }}{{- end }}
+{{- range $delivery.modules }}
+{{- $source := toString (.path | default .name) }}
+{{- $entry := get $tektonModules $source | default dict }}
+{{- $refreshServices = append $refreshServices (printf "'%s': '%s'" $source (join "," ($entry.services | default list))) }}
+{{- $refreshArgs = append $refreshArgs (printf "'%s': %s" $source (toJson ($entry.mavenArgs | default list))) }}
+{{- if eq (toString $entry.browser) "true" }}{{- $browserModules = append $browserModules $source }}{{- end }}
+{{- end }}
+{{- $cacheClaim := printf "ai-sdlc-ci-maven-cache-%s" (trunc 16 (sha256sum (lower (toString $policy.repository)))) }}
+{{- $pipelines := list "ai-sdlc-maven-image" }}
+{{- if .Values.delivery.dependencyRefresh }}
+{{- $pipelines = list "ai-sdlc-maven-image" "ai-sdlc-maven-dependencies" "ai-sdlc-maven-dependencies-browser" }}
+{{- end }}
+{{- $sa := "ai-sdlc-delivery-controller" }}
+{{- $runtimeNamespace := include "ai-sdlc-k8s-runtime.namespace" . }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $sa }}
+  namespace: {{ $runtimeNamespace }}
+  labels:
+    {{- include "ai-sdlc-k8s-runtime.labels" . | nindent 4 }}
+automountServiceAccountToken: false
+---
+# Production: observe the rollout (Deployments, ReplicaSets, Pods) and patch
+# only the manifest's Deployments. Nothing else in the namespace.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $sa }}
+  namespace: {{ $namespace }}
+  labels:
+    {{- include "ai-sdlc-k8s-runtime.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [apps]
+    resources: [deployments, replicasets]
+    verbs: [get, list, watch]
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [get, list, watch]
+  - apiGroups: [apps]
+    resources: [deployments]
+    resourceNames: {{ toJson $deployments }}
+    verbs: [patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $sa }}
+  namespace: {{ $namespace }}
+  labels:
+    {{- include "ai-sdlc-k8s-runtime.labels" . | nindent 4 }}
+subjects:
+  - {kind: ServiceAccount, name: {{ $sa }}, namespace: {{ $runtimeNamespace }}}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ $sa }}}
+---
+{{- if eq $registryMode "internal" }}
+# The OpenShift integrated registry authorizes pushes and pulls as
+# imagestream permissions of the production namespace. Only the dedicated
+# pusher builds images there: the push Task alone mounts its token (the
+# ai-sdlc-delivery-pusher-token service-account-token Secret below); the CI
+# runner, which runs candidate code, holds no registry grant. The
+# namespace's ServiceAccounts and the controller (image facts) pull them.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: ai-sdlc-delivery-pusher
+  namespace: ai-sdlc-ci
+  labels:
+    {{- include "ai-sdlc-k8s-runtime.labels" . | nindent 4 }}
+automountServiceAccountToken: false
+---
+# The pusher's token Secret (#1207). The chart renders the request only: no
+# data, no stringData. The cluster's token controller fills token, ca.crt and
+# namespace and adds the service-account.uid annotation. A Helm upgrade
+# leaves those alone: the client-side three-way merge patches only fields
+# that the previous or the new manifest sets, and server-side apply only the
+# fields Helm's field manager owns (data belongs to the controller). A
+# replace (--force-replace; Helm 3: --force) or a recreated ServiceAccount empties or deletes it, and
+# the controller fills a new token, which the next push mounts. Deleting
+# the Secret rotates the token; the next helm upgrade recreates it.
+apiVersion: v1
+kind: Secret
+type: kubernetes.io/service-account-token
+metadata:
+  name: ai-sdlc-delivery-pusher-token
+  namespace: ai-sdlc-ci
+  labels:
+    {{- include "ai-sdlc-k8s-runtime.labels" . | nindent 4 }}
+  annotations:
+    kubernetes.io/service-account.name: ai-sdlc-delivery-pusher
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ai-sdlc-delivery-image-builder
+  namespace: {{ $namespace }}
+  labels:
+    {{- include "ai-sdlc-k8s-runtime.labels" . | nindent 4 }}
+subjects:
+  - {kind: ServiceAccount, name: ai-sdlc-delivery-pusher, namespace: ai-sdlc-ci}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: "system:image-builder"}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ai-sdlc-delivery-image-puller
+  namespace: {{ $namespace }}
+  labels:
+    {{- include "ai-sdlc-k8s-runtime.labels" . | nindent 4 }}
+subjects:
+  - {apiGroup: rbac.authorization.k8s.io, kind: Group, name: {{ printf "system:serviceaccounts:%s" $namespace | quote }}}
+  - {kind: ServiceAccount, name: {{ $sa }}, namespace: {{ $runtimeNamespace }}}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: "system:image-puller"}
+---
+{{- end }}
+# CI: create and read PipelineRuns only (no list, watch, update, patch, delete or cancel,
+# no TaskRuns or Pods), and with the dependency refresh a get of the
+# maven-dependencies Task. The admission policy below limits what it creates.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $sa }}
+  namespace: ai-sdlc-ci
+  labels:
+    {{- include "ai-sdlc-k8s-runtime.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [tekton.dev]
+    resources: [pipelineruns]
+    verbs: [create, get]
+  {{- if .Values.delivery.dependencyRefresh }}
+  # The refresh reads the installed fill Task's egress label first and
+  # refuses unless it is in repository-manager mode.
+  - apiGroups: [tekton.dev]
+    resources: [tasks]
+    resourceNames: [maven-dependencies]
+    verbs: [get]
+  # ... and that the repository manager's consumer settings are published
+  # before it claims a run.
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames: [ai-sdlc-maven-settings]
+    verbs: [get]
+  {{- end }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $sa }}
+  namespace: ai-sdlc-ci
+  labels:
+    {{- include "ai-sdlc-k8s-runtime.labels" . | nindent 4 }}
+subjects:
+  - {kind: ServiceAccount, name: {{ $sa }}, namespace: {{ $runtimeNamespace }}}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ $sa }}}
+---
+# The controller's PipelineRuns: only the reviewed image pipeline, for the
+# policy's repository, a manifest module, the manifest's base image and the
+# pinned registry, on the repository's own Maven cache. With
+# delivery.dependencyRefresh, also the reviewed maven-dependencies pipelines
+# (plain, and -browser for a browser module) with the module's reviewed
+# tekton.modules services and Maven arguments and no mirror URL: the only
+# writer of that cache besides cluster administrators. The catalog policy
+# (ai-sdlc-ci-pipelineruns) still applies every other rule (fields, runner
+# account, sandbox, workspaces).
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: ai-sdlc-delivery-controller-pipelineruns
+  labels:
+    {{- include "ai-sdlc-k8s-runtime.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  # The wildcard version keeps status.typeChecking empty (the API server
+  # type-checks no wildcard rule). Narrowing it to tekton.dev/v1 waits on
+  # evidence that the installed Tekton converts v1beta1 requests so the
+  # default matchPolicy Equivalent still matches them (#1429 follow-up).
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [tekton.dev]
+        apiVersions: ["*"]
+        operations: [CREATE]
+        resources: [pipelineruns]
+  matchConditions:
+    - name: delivery-controller
+      expression: request.userInfo.username == {{ printf "system:serviceaccount:%s:%s" $runtimeNamespace $sa | quote }}
+  variables:
+    - name: params
+      expression: "has(object.spec.params) ? object.spec.params : []"
+    - name: pipeline
+      expression: "has(object.spec.pipelineRef) && has(object.spec.pipelineRef.name) ? object.spec.pipelineRef.name : ''"
+  validations:
+    - expression: variables.pipeline in {{ toJson $pipelines | replace "\"" "'" }}
+      message: {{ if .Values.delivery.dependencyRefresh }}the delivery controller runs only the ai-sdlc-maven-image and ai-sdlc-maven-dependencies pipelines{{ else }}the delivery controller runs only the ai-sdlc-maven-image pipeline{{ end }}
+    - expression: >-
+        variables.params.exists(p, p.name == 'repository' && p.value == {{ toString $policy.repository | quote }}) &&
+        variables.params.exists(p, p.name == 'module' && p.value in {{ toJson $modules }}) &&
+        variables.params.exists(p, p.name == 'revision' && string(p.value).matches('^[0-9a-f]{40}$'))
+      message: the delivery controller runs only a full commit of the policy repository's manifest modules
+    # Its own repository's cache, never another repository's (or a deps-*
+    # verifier work claim): writable for a refresh, read-only for the image.
+    - expression: >-
+        has(object.spec.workspaces) && object.spec.workspaces.exists(w, w.name == 'maven-cache' &&
+        has(w.persistentVolumeClaim) && w.persistentVolumeClaim.claimName == {{ $cacheClaim | quote }})
+      message: the delivery controller uses only the policy repository's Maven cache
+    - expression: >-
+        variables.pipeline != 'ai-sdlc-maven-image' ||
+        variables.params.exists(p, p.name == 'base-image' && p.value == {{ toString $delivery.baseImage | quote }})
+      message: the delivery controller builds only on the manifest base image
+    {{- .Files.Get "files/delivery-image-validations.yaml" | replace "__IMAGE_PATHS__" (printf "{%s}" (join ", " $imagePaths)) | nindent 4 }}
+    # The push task dials this address with the registry credential: only the
+    # pinned registry's Service address (the chart value, or an IPv4 address
+    # on the pinned registry's port when the controller resolves it).
+    - expression: >-
+        variables.pipeline != 'ai-sdlc-maven-image' ||
+        variables.params.exists(p, p.name == 'registry-address' &&
+        {{- if ne $registryMode "zot" }}
+          p.value == {{ $registryHost | quote }})
+        {{- else if .Values.delivery.registryAddress }}
+          p.value == {{ .Values.delivery.registryAddress | quote }})
+        {{- else }}
+          string(p.value).matches({{ printf "^(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])([.](25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])){3}:%s$" ((splitList ":" .Values.delivery.registry) | last) | squote }}))
+        {{- end }}
+      message: the delivery controller pushes only to the pinned registry's address
+    {{- if .Values.delivery.dependencyRefresh }}
+    {{- .Files.Get "files/delivery-dependency-validations.yaml" | replace "__SERVICES__" (printf "{%s}" (join ", " $refreshServices)) | replace "__MAVEN_ARGS__" (printf "{%s}" (join ", " $refreshArgs)) | replace "__BROWSER_MODULES__" (toJson $browserModules) | nindent 4 }}
+    {{- end }}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: ai-sdlc-delivery-controller-pipelineruns
+  labels:
+    {{- include "ai-sdlc-k8s-runtime.labels" . | nindent 4 }}
+spec:
+  policyName: ai-sdlc-delivery-controller-pipelineruns
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: ai-sdlc-ci
+---
+# The controller's Deployment updates in production: RBAC patch allows any
+# change of the named Deployments, so this policy admits only a change of a
+# container's image, to the Deployment's own manifest module in the pinned
+# registry, by digest
+# (files/delivery-deployment-validations.yaml, generated and tested in
+# internal/tektontasks/delivery_deployment_cel_test.go).
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: ai-sdlc-delivery-controller-deployments
+  labels:
+    {{- include "ai-sdlc-k8s-runtime.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  # Deployments are served only as apps/v1, so the default matchPolicy
+  # Equivalent keeps the match identical; a wildcard version would keep
+  # status.typeChecking empty (the API server type-checks no wildcard rule,
+  # #1429).
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [apps]
+        apiVersions: ["v1"]
+        operations: [UPDATE]
+        resources: [deployments]
+  matchConditions:
+    - name: delivery-controller
+      expression: request.userInfo.username == {{ printf "system:serviceaccount:%s:%s" $runtimeNamespace $sa | quote }}
+  validations:
+    {{- .Files.Get "files/delivery-deployment-validations.yaml" | replace "__REGISTRY_PREFIX__" (printf "'%s/'" .Values.delivery.registry) | replace "__DEPLOYMENT_MODULES__" (printf "{%s}" (join ", " $deploymentModules)) | nindent 4 }}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: ai-sdlc-delivery-controller-deployments
+  labels:
+    {{- include "ai-sdlc-k8s-runtime.labels" . | nindent 4 }}
+spec:
+  policyName: ai-sdlc-delivery-controller-deployments
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: {{ $namespace }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "ai-sdlc-k8s-runtime.fullname" . }}-delivery-controller
+  namespace: {{ $runtimeNamespace }}
+  labels:
+    {{- include "ai-sdlc-k8s-runtime.labels" . | nindent 4 }}
+    app.kubernetes.io/component: delivery-controller
+spec:
+  # One delivery at a time: the journal's claims are exclusive anyway. An
+  # unbound installation (runtime.unbound) delivers nothing.
+  replicas: {{ if .Values.runtime.unbound }}{{ include "ai-sdlc-k8s-runtime.replicas" . }}{{ else }}1{{ end }}
+  strategy: {type: Recreate}
+  selector:
+    matchLabels:
+      {{- include "ai-sdlc-k8s-runtime.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: delivery-controller
+  template:
+    metadata:
+      labels:
+        {{- include "ai-sdlc-k8s-runtime.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: delivery-controller
+      annotations:
+        checksum/config: {{ include (print .Template.BasePath "/configmap.yaml") . | sha256sum }}
+        checksum/project: {{ .Values.project.manifestJSON | sha256sum }}
+    spec:
+      serviceAccountName: {{ $sa }}
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets: {{ toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        {{- if not .Values.openshift.enabled }}
+        runAsUser: 65532
+        runAsGroup: 65532
+        {{- end }}
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: delivery-controller
+          image: "{{ .Values.image.repository }}{{ if .Values.delivery.digest }}@{{ .Values.delivery.digest }}{{ else }}:delivery-controller-{{ .Values.image.tag }}{{ end }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          envFrom:
+            - configMapRef: {name: {{ include "ai-sdlc-k8s-runtime.fullname" . }}-config}
+          env:
+            - {name: AI_SDLC_HTTP_ADDRESS, value: ":8092"}
+            - {name: AI_SDLC_DELIVERY_REGISTRY, value: {{ .Values.delivery.registry | quote }}}
+            {{- if ne $registryMode "zot" }}
+            - {name: AI_SDLC_DELIVERY_REGISTRY_MODE, value: {{ $registryMode | quote }}}
+            {{- if .Values.delivery.registryInsecure }}
+            - {name: AI_SDLC_DELIVERY_REGISTRY_INSECURE, value: "true"}
+            {{- end }}
+            {{- end }}
+            {{- with .Values.delivery.registryAddress }}
+            - {name: AI_SDLC_DELIVERY_REGISTRY_ADDRESS, value: {{ . | quote }}}
+            {{- end }}
+            - {name: AI_SDLC_DELIVERY_RUNTIME_CLASS, value: {{ .Values.delivery.runtimeClass | quote }}}
+            - {name: AI_SDLC_DELIVERY_WINDOW, value: {{ printf "%dh" (int .Values.delivery.windowHours) | quote }}}
+            {{- if .Values.delivery.dependencyRefresh }}
+            - {name: AI_SDLC_DELIVERY_DEPENDENCY_REFRESH, value: "true"}
+            {{- end }}
+            {{- with .Values.delivery.approval }}
+            {{- if .required }}
+            - {name: AI_SDLC_DELIVERY_APPROVAL, value: "true"}
+            - {name: AI_SDLC_DELIVERY_APPROVAL_TIMEOUT, value: {{ printf "%dh" (int (default 24 .timeoutHours)) | quote }}}
+            {{- end }}
+            {{- end }}
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef: {name: {{ .Values.delivery.databaseSecret }}, key: uri}
+          ports:
+            - {name: http, containerPort: 8092}
+          readinessProbe: {httpGet: {path: /readyz, port: http}, periodSeconds: 10, timeoutSeconds: 3}
+          livenessProbe: {httpGet: {path: /healthz, port: http}, initialDelaySeconds: 10, periodSeconds: 20}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: {drop: [ALL]}
+            readOnlyRootFilesystem: true
+          resources:
+            {{- toYaml .Values.delivery.resources | nindent 12 }}
+          volumeMounts:
+            - {name: authority, mountPath: /etc/ai-sdlc/authority, readOnly: true}
+            - {name: project, mountPath: /etc/ai-sdlc/project, readOnly: true}
+            - {name: kubernetes, mountPath: /var/run/secrets/kubernetes.io/serviceaccount, readOnly: true}
+            {{- if eq $registryMode "internal" }}
+            # The integrated registry's TLS trust: the service CA bundle
+            # OpenShift publishes in every namespace. The controller reads
+            # image facts with its own projected token (image-puller).
+            - {name: registry-ca, mountPath: /etc/ai-sdlc/registry-ca, readOnly: true}
+            {{- end }}
+      volumes:
+        - name: authority
+          configMap: {name: {{ .Values.authority.policyConfigMap }}}
+        - name: project
+          configMap: {name: {{ include "ai-sdlc-k8s-runtime.projectConfigName" . }}}
+        {{- if eq $registryMode "internal" }}
+        - name: registry-ca
+          configMap:
+            name: openshift-service-ca.crt
+            items: [{key: service-ca.crt, path: ca.crt, mode: 0444}]
+        {{- end }}
+        - name: kubernetes
+          projected:
+            defaultMode: 0440
+            sources:
+              - serviceAccountToken: {path: token, expirationSeconds: 3600}
+              - configMap:
+                  name: kube-root-ca.crt
+                  # The token is 0440; the public CA must be readable by the
+                  # nonroot user (no fsGroup is set).
+                  items: [{key: ca.crt, path: ca.crt, mode: 0444}]
+---
+# No ingress (probes come from the kubelet). Egress: DNS, the database, the
+# Kubernetes API, the pinned delivery registry (read only: no push
+# credential is mounted here) and the manifest modules' ports in the
+# production namespace for the smoke checks.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $sa }}
+  namespace: {{ $runtimeNamespace }}
+  labels:
+    {{- include "ai-sdlc-k8s-runtime.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "ai-sdlc-k8s-runtime.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: delivery-controller
+  policyTypes: [Ingress, Egress]
+  ingress: []
+  egress:
+{{- if .Values.openshift.enabled }}
+    {{- include "ai-sdlc-k8s-runtime.openshiftDNSEgress" . | nindent 4 }}
+{{- else }}
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: kube-system}
+      ports: [{protocol: UDP, port: 53}, {protocol: TCP, port: 53}]
+{{- end }}
+    {{- if .Values.postgres.local.enabled }}
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "ai-sdlc-k8s-runtime.selectorLabels" . | nindent 14 }}
+              app.kubernetes.io/component: postgres
+      ports: [{protocol: TCP, port: 5432}]
+    {{- end }}
+    {{- range .Values.networkPolicy.databaseEgressCIDRs }}
+    - to: [{ipBlock: {cidr: {{ . | quote }}}}]
+      ports: [{protocol: TCP, port: 5432}]
+    {{- end }}
+    {{- range $apiServerCIDRs }}
+    - to: [{ipBlock: {cidr: {{ . | quote }}}}]
+      ports: [{protocol: TCP, port: 443}, {protocol: TCP, port: 6443}]
+    {{- end }}
+    {{- if eq $registryMode "internal" }}
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: openshift-image-registry}
+          podSelector:
+            matchLabels: {docker-registry: default}
+      ports: [{protocol: TCP, port: {{ $registryPort }}}]
+    {{- else if eq $registryMode "external" }}
+    - to:
+        {{- range .Values.delivery.registryEgressCIDRs }}
+        - ipBlock: {cidr: {{ . | quote }}}
+        {{- end }}
+      ports: [{protocol: TCP, port: {{ $registryPort }}}]
+    {{- else }}
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: {{ .Values.delivery.registryNamespace }}}
+          podSelector:
+            matchLabels: {app.kubernetes.io/component: delivery-registry}
+      ports: [{protocol: TCP, port: {{ (splitList ":" .Values.delivery.registry) | last | int }}}]
+    {{- end }}
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: {{ $namespace }}}
+      ports:
+        {{- range ($ports | uniq) }}
+        - {protocol: TCP, port: {{ . }}}
+        {{- end }}
+{{- end }}
+{{- end }}

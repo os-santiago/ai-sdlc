@@ -154,6 +154,13 @@
       "operation": "stop-rejected-work",
       "minimumLevel": "auto-pr",
       "eventType": "RejectedWorkStopped"
+    },
+    {
+      "caller": "release-manager",
+      "target": "orchestrator",
+      "operation": "repair-external-review",
+      "minimumLevel": "auto-merge-low",
+      "eventType": "ExternalReviewRepairRequested"
     }
   ]
 }

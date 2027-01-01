@@ -1,0 +1,9 @@
+---
+profile: production
+# Every input shares the ai_sdlc_ prefix on purpose: the roles form one
+# operator interface (an environment file sets them all), so a per-role
+# prefix would split the same variable across names.
+skip_list:
+  - var-naming[no-role-prefix]
+exclude_paths:
+  - tests/

@@ -1,0 +1,1166 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "AI-SDLC OpenShift beta v1 (./install.sh openshift up|down|status --config FILE)",
+  "description": "Credential-free: credential files are named by path only. tools/openshift_up.py validates the same rules plus cross-field rules (docs/operations/openshift.md#quick-start-one-command).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "apiVersion",
+    "kind",
+    "cluster",
+    "kubeconfig",
+    "context",
+    "install"
+  ],
+  "properties": {
+    "apiVersion": {
+      "const": "ai-sdlc.io/openshift-beta/v1"
+    },
+    "kind": {
+      "const": "OpenShiftBeta"
+    },
+    "cluster": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]{0,35}$",
+      "description": "Installer state name (./install.sh --cluster)"
+    },
+    "kubeconfig": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096,
+      "description": "Kubeconfig path, relative to this file or ~-prefixed; never read by up beyond passing it to kubectl, helm and the installer"
+    },
+    "context": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 253
+    },
+    "operators": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "pipelines": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "install": {
+              "type": "boolean",
+              "description": "Subscribe to OpenShift Pipelines when no installation exists. Defaults to true only when install.tektonCI is set; without Tekton CI the Pipelines step runs only when this is explicitly true"
+            },
+            "channel": {
+              "type": "string",
+              "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$",
+              "maxLength": 63,
+              "description": "Default latest"
+            },
+            "source": {
+              "type": "string",
+              "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$",
+              "maxLength": 63,
+              "description": "Default redhat-operators"
+            },
+            "installPlanApproval": {
+              "enum": ["Manual", "Automatic"],
+              "description": "default Automatic. Manual: openshift up approves only the first InstallPlan of a Subscription it created, when it installs exactly the expected CSV (startingCSV, or the channel head at install time); later upgrades wait for an operator to approve them. Manual is namespace-wide in OLM: every InstallPlan of the Subscription's namespace (openshift-operators for Pipelines) becomes Manual, also for operators up does not own. When set, an owned Subscription with another value is patched to this one"
+            },
+            "startingCSV": {
+              "type": "string",
+              "pattern": "^openshift-pipelines-operator-rh\\.[a-z0-9]([-a-z0-9.+]*[a-z0-9])?$",
+              "maxLength": 253,
+              "description": "optional: the reviewed ClusterServiceVersion to install first, such as openshift-pipelines-operator-rh.v1.2.3 (spec.startingCSV of a Subscription up creates)"
+            }
+          }
+        },
+        "sandbox": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "mode"
+          ],
+          "properties": {
+            "mode": {
+              "enum": [
+                "kata",
+                "crun",
+                "existing"
+              ],
+              "description": "kata: OpenShift sandboxed containers + KataConfig; crun: evaluation-only RuntimeClass without a kernel sandbox; existing: the RuntimeClass is provided (default)"
+            },
+            "channel": {
+              "type": "string",
+              "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$",
+              "maxLength": 63,
+              "description": "kata only; default stable"
+            },
+            "source": {
+              "type": "string",
+              "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$",
+              "maxLength": 63,
+              "description": "kata only; default redhat-operators"
+            },
+            "installPlanApproval": {
+              "enum": ["Manual", "Automatic"],
+              "description": "kata only; default Automatic. Manual: openshift up approves only the first InstallPlan of a Subscription it created, when it installs exactly the expected CSV (startingCSV, or the channel head at install time); later upgrades wait for an operator to approve them. Manual is namespace-wide in OLM: every InstallPlan of the Subscription's namespace (openshift-operators for Pipelines) becomes Manual, also for operators up does not own. When set, an owned Subscription with another value is patched to this one"
+            },
+            "startingCSV": {
+              "type": "string",
+              "pattern": "^sandboxed-containers-operator\\.[a-z0-9]([-a-z0-9.+]*[a-z0-9])?$",
+              "maxLength": 253,
+              "description": "kata only; optional: the reviewed ClusterServiceVersion to install first, such as sandboxed-containers-operator.v1.2.3 (spec.startingCSV of a Subscription up creates)"
+            },
+            "acknowledgeNoKernelSandbox": {
+              "type": "boolean",
+              "description": "crun only; must be true"
+            },
+            "poolSelector": {
+              "type": "object",
+              "additionalProperties": false,
+              "minProperties": 1,
+              "description": "kata only: the KataConfig spec.kataConfigPoolSelector (a Kubernetes LabelSelector over worker nodes). Default: matchExpressions node-role.kubernetes.io/master DoesNotExist and node-role.kubernetes.io/control-plane DoesNotExist, so schedulable control-plane nodes, which never install the runtime, are not labelled for RuntimeClass kata",
+              "properties": {
+                "matchLabels": {
+                  "type": "object",
+                  "propertyNames": {
+                    "pattern": "^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?[A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?$",
+                    "maxLength": 317
+                  },
+                  "additionalProperties": {
+                    "type": "string",
+                    "pattern": "^([A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?)?$"
+                  }
+                },
+                "matchExpressions": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "key",
+                      "operator"
+                    ],
+                    "properties": {
+                      "key": {
+                        "type": "string",
+                        "pattern": "^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?[A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?$",
+                        "maxLength": 317
+                      },
+                      "operator": {
+                        "enum": [
+                          "In",
+                          "NotIn",
+                          "Exists",
+                          "DoesNotExist"
+                        ]
+                      },
+                      "values": {
+                        "type": "array",
+                        "items": {
+                          "type": "string",
+                          "pattern": "^([A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?)?$"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "configureImageRegistry": {
+      "type": "boolean",
+      "description": "Opt-in, cluster-wide: set the integrated registry's spec.disableRedirect when its storage redirects (internal delivery registry only)"
+    },
+    "timeouts": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "operatorSeconds": {
+          "type": "integer",
+          "minimum": 30,
+          "maximum": 14400
+        },
+        "kataSeconds": {
+          "type": "integer",
+          "minimum": 30,
+          "maximum": 14400
+        },
+        "deleteSeconds": {
+          "type": "integer",
+          "minimum": 30,
+          "maximum": 14400
+        }
+      }
+    },
+    "admins": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "With install.tektonCI: the OpenShift Group the CI admission policies exempt as administrator besides system:masters, kubeadm:cluster-admins and system:cluster-admins (#1170). up creates it (owned) with the installing identity (kubectl auth whoami) and users, passes it to the installer as --admin-group, and down removes it when up created it. Every member, and whoever can write the Group, is a CI administrator. Two configurations on one cluster need distinct group names.",
+      "properties": {
+        "group": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?$",
+          "default": "ai-sdlc-admins"
+        },
+        "users": {
+          "type": "array",
+          "maxItems": 32,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "maxLength": 253,
+            "pattern": "^[A-Za-z0-9]([-A-Za-z0-9@._+]{0,251}[A-Za-z0-9])?$"
+          }
+        },
+        "adoptExisting": {
+          "type": "boolean",
+          "default": false,
+          "description": "Select an existing Group that up did not create, unchanged (its members are printed); without it up refuses such a Group."
+        }
+      }
+    },
+    "installerIdentity": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Which identity installs (#1205). serviceaccount (default): up creates, as the configured administrator, the installation's namespaces and the ServiceAccount ai-sdlc-system/ai-sdlc-installer with its least-privilege roles, then runs the installer, Helm, the production role and down's removal of the installation with a short-lived TokenRequest token of it, kept in a private temporary kubeconfig removed on exit. kubeconfig: everything runs with the configured kubeconfig, as before.",
+      "properties": {
+        "mode": {
+          "enum": [
+            "serviceaccount",
+            "kubeconfig"
+          ],
+          "default": "serviceaccount"
+        },
+        "tokenSeconds": {
+          "type": "integer",
+          "minimum": 600,
+          "maximum": 86400,
+          "default": 3600,
+          "description": "Lifetime of each installer token (mode serviceaccount); up refreshes it before it expires."
+        }
+      },
+      "if": {
+        "properties": {
+          "mode": {
+            "const": "kubeconfig"
+          }
+        },
+        "required": [
+          "mode"
+        ]
+      },
+      "then": {
+        "not": {
+          "required": [
+            "tokenSeconds"
+          ]
+        }
+      }
+    },
+    "operatorCredential": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "The installer-managed operator credential. It creates a standing cluster-admin ServiceAccount by default (docs/operations/openshift-operator-credential.md). When present, a cluster administrator bootstraps once (./install.sh openshift credentials bootstrap, or the first up): the ServiceAccount ai-sdlc-operator/ai-sdlc-operator, bound to clusterRole and allowed to create only its own token, and a private kubeconfig (0600) that authenticates as it with a bounded TokenRequest token. Every later up, down, status and bridge-sync uses that kubeconfig and renews the token before it expires, so no interactive login is needed again. Requires installerIdentity.mode serviceaccount.",
+      "properties": {
+        "kubeconfig": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096,
+          "description": "Where the operator kubeconfig is written (its token file and metadata sit beside it, in a 0700 directory). Default ~/.config/ai-sdlc/operator/<cluster>/kubeconfig; the bootstrap records the path here."
+        },
+        "tokenSeconds": {
+          "type": "integer",
+          "minimum": 3600,
+          "maximum": 2592000,
+          "default": 604800,
+          "description": "Requested lifetime of each operator token (default 7 days, 1 hour to 30 days). Commands renew it once half the lifetime the server granted has passed; the API server may grant less."
+        },
+        "clusterRole": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 253,
+          "pattern": "^[a-z0-9]([-a-z0-9.:]{0,251}[a-z0-9])?$",
+          "default": "cluster-admin",
+          "description": "The ClusterRole bound to the operator service account. up's bootstrap tier needs cluster-admin-equivalent rights (it creates ClusterRoles, bindings, OLM Subscriptions and admission policies); a narrower role makes the steps it lacks fail."
+        },
+        "longLivedToken": {
+          "type": "boolean",
+          "default": false,
+          "description": "Opt-in, not recommended: store the token of a kubernetes.io/service-account-token Secret, which never expires and stays valid until the Secret or the service account is deleted. A copy of the file is then a permanent credential of the operator identity."
+        }
+      },
+      "if": {
+        "properties": {
+          "longLivedToken": {
+            "const": true
+          }
+        },
+        "required": [
+          "longLivedToken"
+        ]
+      },
+      "then": {
+        "not": {
+          "required": [
+            "tokenSeconds"
+          ]
+        }
+      }
+    },
+    "install": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "repository",
+        "profile"
+      ],
+      "properties": {
+        "repository": {
+          "type": "string",
+          "pattern": "^(?!\\.{1,2}/)(?![^/]+/\\.{1,2}$)[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$",
+          "maxLength": 201
+        },
+        "environment": {
+          "type": "string",
+          "default": "ai-sdlc-production",
+          "pattern": "^[a-z0-9][a-z0-9-]{0,62}$"
+        },
+        "profile": {
+          "enum": [
+            "maintenance",
+            "shadow",
+            "candidate",
+            "verification"
+          ]
+        },
+        "images": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096,
+          "description": "Image lock path, or auto: the verified signed lock of this checkout's commit, with the console and delivery pins that install.flowConsole and install.delivery need (docs/installation.md#automatic-image-lock)"
+        },
+        "runtimeClass": {
+          "type": "string",
+          "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$",
+          "maxLength": 253
+        },
+        "independentReview": {
+          "type": "boolean"
+        },
+        "publication": {
+          "type": "boolean"
+        },
+        "merge": {
+          "type": "boolean"
+        },
+        "reviewRepair": {
+          "type": "boolean"
+        },
+        "reviewVerdictReask": {
+          "type": "boolean"
+        },
+        "verificationRepair": {
+          "type": "boolean"
+        },
+        "repairBudget": {
+          "type": "string",
+          "pattern": "^(shared|per-kind)$",
+          "maxLength": 8,
+          "description": "--repair-budget: per-kind allows one verification repair and one review repair per issue, shared one repair of either kind (docs/operations/verification-repair.md#repair-budgets); requires verificationRepair; omitted: per-kind on a first installation, and an existing installation keeps its recorded budget"
+        },
+        "admissionFeedback": {
+          "type": "boolean",
+          "description": "Post one fixed-template comment on an issue that admission did not start (for example a missing ## Acceptance criteria section), naming the fix (docs/operations/admission-feedback.md). Defaults to true when install.publication is true; set false to opt out. Requires publication: the comment is written with the publication credential, which must report the repo (or public_repo) scope."
+        },
+        "ciFailureRepair": {
+          "type": "boolean",
+          "description": "Decide a bounded CI-failure repair round when a required check fails on a published pull request (docs/operations/ci-failure-repair.md); off by default. Requires publication, merge and independentReview."
+        },
+        "skipModelProbe": {
+          "type": "boolean"
+        },
+        "githubAuth": {
+          "default": "none",
+          "enum": [
+            "none",
+            "gh-cli"
+          ]
+        },
+        "codexAuthFile": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        },
+        "modelUpstream": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096,
+          "description": "Path to your team's model endpoint document (docs/operations/bring-your-own-model.md), relative to this file. up requires it for the candidate and verification profiles unless install.codexAuthFile (a development login) is set"
+        },
+        "modelCredentialFile": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096,
+          "description": "Path to a file holding the model endpoint's bearer token (one line, never in this file); stored in the installer-owned Secret ai-sdlc-model-upstream-credential"
+        },
+        "modelUpstreamCaFile": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096,
+          "description": "Path to a PEM file of the CA certificates (basicConstraints CA:TRUE, no private keys, at most 16 and 64 KiB) that issued the model endpoint's certificate when it comes from a private (internal) CA, relative to this file. It becomes the only trust pool of the model gateways' upstream connection and of the installer's probe, delivered as the ConfigMap ai-sdlc-model-upstream-ca. Requires install.modelUpstream with an https:// URL (docs/operations/bring-your-own-model.md#private-ca-internal-endpoints)"
+        },
+        "projectManifest": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        },
+        "generationSeconds": {
+          "type": "integer",
+          "default": 600,
+          "minimum": 600,
+          "maximum": 1800
+        },
+        "generationSteps": {
+          "type": "integer",
+          "default": 24,
+          "minimum": 24,
+          "maximum": 64
+        },
+        "generationAnswerTokens": {
+          "type": "integer",
+          "default": 4096,
+          "minimum": 4096,
+          "maximum": 8192
+        },
+        "generationToolCalls": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 8,
+          "description": "--generation-tool-calls; requires tektonCI and projectManifest with tekton.tools"
+        },
+        "generationToolSeconds": {
+          "type": "integer",
+          "default": 300,
+          "minimum": 120,
+          "maximum": 900,
+          "description": "--generation-tool-seconds; requires generationToolCalls. When omitted the installer defaults to 300, or to 600 (within the generation budget) with runtimeClass kata"
+        },
+        "tektonCI": {
+          "type": "boolean"
+        },
+        "configureOpenShiftPipelines": {
+          "type": "boolean"
+        },
+        "tektonCINodeSelector": {
+          "type": "object",
+          "propertyNames": {
+            "minLength": 1,
+            "pattern": "^[^=]+$"
+          },
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "tektonCIPipelinesOperatorUser": {
+          "type": "string",
+          "default": "system:serviceaccount:openshift-operators:openshift-pipelines-operator",
+          "pattern": "^system:serviceaccount:[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?:[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$",
+          "maxLength": 339,
+          "description": "--tekton-ci-pipelines-operator-user: the OpenShift Pipelines operator service account user the CI admission policies exempt (default system:serviceaccount:openshift-operators:openshift-pipelines-operator); requires tektonCI"
+        },
+        "tektonCIRepositories": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 32,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9._-]{0,99}/[a-z0-9][a-z0-9._-]{0,99}$",
+            "maxLength": 201
+          },
+          "description": "--tekton-ci-repository: the repositories (lowercase owner/name, the installer's grammar) that get their own Tekton CI Maven cache (default: repository); with generationToolCalls it must include repository. Requires tektonCI"
+        },
+        "tektonCICandidatePods": {
+          "type": "integer",
+          "default": 1,
+          "minimum": 1,
+          "maximum": 32,
+          "description": "--tekton-ci-candidate-pods: Tekton CI candidate-code (build-test) pods that may run at once (default 1); requires tektonCI"
+        },
+        "tektonCIFetchPods": {
+          "type": "integer",
+          "default": 1,
+          "minimum": 1,
+          "maximum": 32,
+          "description": "--tekton-ci-fetch-pods: Tekton CI fetch pods that may run at once (default 1); requires tektonCI"
+        },
+        "delivery": {
+          "type": "boolean"
+        },
+        "deliveryApproval": {
+          "type": "boolean"
+        },
+        "deliveryApprovalTimeoutHours": {
+          "type": "integer",
+          "default": 24,
+          "minimum": 1,
+          "maximum": 168,
+          "description": "--delivery-approval-timeout-hours: hours a delivery waits for its approval before it is stopped safely without a production patch (default 24); requires deliveryApproval"
+        },
+        "deliveryImages": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096,
+          "description": "--delivery-images: path, relative to this file, of a reviewed delivery-images.json (tools/install_images.py --include-delivery); default: beside the image lock. Requires delivery"
+        },
+        "deliveryRegistry": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "mode"
+          ],
+          "properties": {
+            "mode": {
+              "enum": [
+                "zot",
+                "internal",
+                "external"
+              ]
+            },
+            "host": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 255
+            },
+            "pushSecret": {
+              "type": "string",
+              "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$",
+              "maxLength": 253
+            },
+            "egressCIDRs": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "type": "string",
+                "pattern": "^([0-9]{1,3}\\.){3}[0-9]{1,3}/[0-9]{1,2}$"
+              }
+            },
+            "insecure": {
+              "type": "boolean"
+            }
+          }
+        },
+        "vulnerabilityIntake": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "login"
+          ],
+          "properties": {
+            "login": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?(?:\\[bot\\])?$"
+            },
+            "policy": {
+              "description": "Path, relative to this file, of an ai-sdlc.vulnerability-intake-policy/v1 JSON file for the installed pipeline. Validated offline before any change; its intakeLogin must be unset or equal login.",
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 4096
+            }
+          }
+        },
+        "repositoryManager": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "mode"
+          ],
+          "description": "The Maven repository manager the dependency stations resolve through (docs/operations/repository-manager.md): mode nexus deploys the in-cluster manager (--repository-manager nexus), the single controlled egress to Maven Central; mode external uses an existing Nexus or Artifactory Maven group (--repository-manager-url)",
+          "properties": {
+            "mode": {
+              "enum": [
+                "nexus",
+                "external"
+              ]
+            },
+            "acceptTerms": {
+              "const": true,
+              "description": "mode nexus (required): --repository-manager-accept-terms, accept the Sonatype Nexus Repository Community Edition EULA and its mandatory usage telemetry on the operator's behalf"
+            },
+            "url": {
+              "type": "string",
+              "maxLength": 512,
+              "pattern": "^https://[^/?#@]+(/[A-Za-z0-9._~-]+)*/$",
+              "description": "mode external (required): --repository-manager-url, the https:// URL of the Maven group, without credentials, query or fragment, ending in / (for example https://nexus.example.com/repository/maven-public/)"
+            },
+            "credentialFile": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 4096,
+              "description": "mode external: --repository-manager-credential-file, path, relative to this file, of a file with one username:password line (never in this file); stored in the installer-owned Secret ai-sdlc-repository-manager-credential. Requires egressCIDRs, and is not supported with dependencyOverlay yet"
+            },
+            "egressCIDRs": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 32,
+              "uniqueItems": true,
+              "items": {
+                "type": "string",
+                "pattern": "^([0-9]{1,3}\\.){3}[0-9]{1,3}/[0-9]{1,2}$"
+              },
+              "description": "--repository-manager-egress-cidr: with mode nexus, the upstream's public networks on TCP 443 (default any public address); with mode external, the manager's networks on its port (private networks allowed; required with credentialFile and with dependencyCacheAuto)"
+            }
+          },
+          "allOf": [
+            {
+              "if": {
+                "properties": {
+                  "mode": {
+                    "const": "nexus"
+                  }
+                }
+              },
+              "then": {
+                "required": [
+                  "acceptTerms"
+                ],
+                "not": {
+                  "anyOf": [
+                    {
+                      "required": [
+                        "url"
+                      ]
+                    },
+                    {
+                      "required": [
+                        "credentialFile"
+                      ]
+                    }
+                  ]
+                }
+              }
+            },
+            {
+              "if": {
+                "properties": {
+                  "mode": {
+                    "const": "external"
+                  }
+                }
+              },
+              "then": {
+                "required": [
+                  "url"
+                ],
+                "not": {
+                  "required": [
+                    "acceptTerms"
+                  ]
+                }
+              }
+            },
+            {
+              "if": {
+                "required": [
+                  "credentialFile"
+                ]
+              },
+              "then": {
+                "required": [
+                  "egressCIDRs"
+                ]
+              }
+            }
+          ]
+        },
+        "dependencyProxy": {
+          "enum": [
+            "maven",
+            "npm",
+            "maven,npm"
+          ],
+          "description": "--dependency-proxy (docs/operations/dependency-cache.md)"
+        },
+        "dependencyOverlay": {
+          "type": "boolean",
+          "description": "--dependency-overlay; requires profile verification, tektonCI, projectManifest (with verification.dependencies.overlayPath) and repositoryManager"
+        },
+        "dependencyOverlaySize": {
+          "type": "string",
+          "default": "2Gi",
+          "pattern": "^[1-9][0-9]{0,2}Gi$",
+          "maxLength": 5,
+          "description": "--dependency-overlay-size: size of each overlay claim, 1Gi to 999Gi (default 2Gi); requires dependencyOverlay"
+        },
+        "dependencyOverlayWait": {
+          "type": "integer",
+          "default": 1200,
+          "minimum": 60,
+          "maximum": 1800,
+          "description": "--dependency-overlay-wait: seconds a verification waits for its sealed overlay (default 1200); requires dependencyOverlay"
+        },
+        "dependencyCacheAuto": {
+          "type": "boolean",
+          "description": "--dependency-cache-auto; requires profile verification, tektonCI, projectManifest (with verification.dependencies and 1-8 tekton.modules) and repositoryManager (with mode external, its egressCIDRs)"
+        },
+        "dependencyCacheAutoSize": {
+          "type": "string",
+          "default": "8Gi",
+          "pattern": "^[1-9][0-9]{0,2}Gi$",
+          "maxLength": 5,
+          "description": "--dependency-cache-auto-size: size of each automated cache claim, 1Gi to 999Gi (default 8Gi); requires dependencyCacheAuto"
+        },
+        "dependencyCacheAutoWait": {
+          "type": "integer",
+          "default": 1200,
+          "minimum": 60,
+          "maximum": 3600,
+          "description": "--dependency-cache-auto-wait: seconds a verification waits for its sealed cache (default 1200); requires dependencyCacheAuto"
+        },
+        "dependencyCacheWarm": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "With dependencyCacheAuto, up warms the base dependency cache after the install unless enabled is false (--dependency-cache-warm-seconds, docs/operations/dependency-cache.md#warm-at-install); requires dependencyCacheAuto",
+          "properties": {
+            "enabled": {
+              "type": "boolean",
+              "description": "Default true with dependencyCacheAuto; false skips the warm fill (the first verification requests it)"
+            },
+            "seconds": {
+              "type": "integer",
+              "default": 1800,
+              "minimum": 60,
+              "maximum": 3600,
+              "description": "--dependency-cache-warm-seconds: how long the install waits for the seal (default 1800); a slower fill continues in background"
+            },
+            "required": {
+              "type": "boolean",
+              "description": "--dependency-cache-warm-required: fail up when the cache is not sealed within seconds (default false)"
+            },
+            "ciSeconds": {
+              "type": "integer",
+              "default": 3600,
+              "minimum": 0,
+              "maximum": 3600,
+              "description": "--dependency-cache-warm-ci-seconds: how long the install then waits for the fill of the repository's Tekton CI cache that generator build_test runs read (default 3600); runs still unrequested then are requested without waiting (#1192)"
+            }
+          }
+        },
+        "verificationDependencyMaintenance": {
+          "type": "boolean",
+          "description": "--verification-dependency-maintenance; requires profile verification and independentReview"
+        },
+        "externalReviewRepair": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "actors"
+          ],
+          "description": "--external-review-repair (docs/operations/external-review-repair.md); requires publication, merge and independentReview",
+          "properties": {
+            "actors": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 8,
+              "uniqueItems": true,
+              "items": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(?:\\[bot\\])?$"
+              },
+              "description": "--external-review-actor: reviewer logins whose threads repair may address, for example coderabbitai"
+            },
+            "resolveNotApplicable": {
+              "type": "boolean",
+              "description": "--external-review-resolve-not-applicable"
+            }
+          }
+        },
+        "flowConsole": {
+          "type": "boolean"
+        },
+        "consoleImages": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096,
+          "description": "--console-images: path, relative to this file, of a reviewed console-images.json (tools/install_images.py --include-console); default: beside the image lock. Requires flowConsole"
+        },
+        "productionUrl": {
+          "type": "string",
+          "pattern": "^https?://\\S+$",
+          "maxLength": 2048
+        },
+        "timeout": {
+          "type": "string",
+          "default": "10m",
+          "pattern": "^[1-9][0-9]{0,4}[sm]$",
+          "description": "The installer's --timeout: seconds or minutes, such as 20m"
+        }
+      }
+    },
+    "console": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "route"
+      ],
+      "description": "The flow console's authenticated OpenShift Route (oauth-proxy, OpenShift login) as the installer's --console-route flags; requires install.flowConsole (docs/operations/openshift.md#flow-console-route). Patterns are the chart schema's.",
+      "properties": {
+        "route": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "group",
+            "proxyImage",
+            "oauthCIDRs"
+          ],
+          "properties": {
+            "group": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 253,
+              "pattern": "^([A-Za-z0-9]([A-Za-z0-9._@-]{0,251}[A-Za-z0-9])?)?$",
+              "description": "OpenShift group granted the console"
+            },
+            "proxyImage": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512,
+              "pattern": "^([a-z0-9.-]+(:[0-9]+)?/[a-z0-9._/-]+(:[A-Za-z0-9._-]+)?@sha256:[a-f0-9]{64})?$",
+              "description": "oauth-proxy image pinned by digest"
+            },
+            "cookieSecret": {
+              "type": "string",
+              "maxLength": 63,
+              "pattern": "^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$",
+              "description": "Name of the cookie Secret (key session_secret) in ai-sdlc-runtime, which the chart references by name only. up creates it once when absent, with a random value it never prints or reads back, unless prepare is false; an existing one is never replaced. Default ai-sdlc-flow-console-proxy"
+            },
+            "host": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 253,
+              "pattern": "^([a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)+)?$",
+              "description": "Route host; default router-assigned"
+            },
+            "oauthCIDRs": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 8,
+              "uniqueItems": true,
+              "items": {
+                "type": "string",
+                "pattern": "^((25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\\.){3}(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])/([1-9]|[12][0-9]|3[0-2])$"
+              },
+              "description": "Networks of the addresses the OAuth token endpoint's host (oauth-openshift.apps.<domain>) resolves to from INSIDE the cluster, where the proxy redeems the login code (egress on 443). Under split-horizon DNS this is an internal ingress VIP, not the public address a workstation resolves; a missing address makes logins end in 504. Check with a one-shot pod running getent ahostsv4 <host>; up runs that check and warns (docs/operations/openshift.md#oauth-host-addresses)."
+            },
+            "apiServerCIDRs": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 8,
+              "uniqueItems": true,
+              "items": {
+                "type": "string",
+                "pattern": "^((25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\\.){3}(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])/([1-9]|[12][0-9]|3[0-2])$"
+              },
+              "description": "Kubernetes API endpoint addresses (policy matches after DNAT, so the Service IP alone never matches); default candidate.apiServerCIDRs, or the kubernetes Service IP and endpoint addresses that the installer reads"
+            },
+            "cookieExpireHours": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 24,
+              "description": "Session lifetime, default 8"
+            },
+            "prepare": {
+              "type": "boolean",
+              "default": true,
+              "description": "Whether up's administrator tier creates the cookie Secret and the group when absent (#1351). With false, up only checks them and refuses an absent one before any change with console-route-prerequisite-missing: cookie-secret or group (docs/operations/openshift.md#flow-console-route)."
+            },
+            "members": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 32,
+              "uniqueItems": true,
+              "items": {
+                "type": "string",
+                "maxLength": 253,
+                "pattern": "^[A-Za-z0-9]([-A-Za-z0-9@._+]{0,251}[A-Za-z0-9])?$"
+              },
+              "description": "The users up puts in the group when it creates it; without members the group is created empty. An existing group is never changed. Requires prepare; not allowed when group is admins.group."
+            }
+          }
+        }
+      }
+    },
+    "production": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "exposure"
+      ],
+      "description": "How the production role (deploy/ansible/local-evaluation/roles/production) exposes each module: ai_sdlc_production_exposure and ai_sdlc_production_apps_domain. The installer does not run that role; up prints its variables, and with route derives the console's --production-url from the admitted production Route (docs/operations/openshift.md#production-routes).",
+      "properties": {
+        "exposure": {
+          "enum": [
+            "route",
+            "nodeport"
+          ]
+        },
+        "appsDomain": {
+          "type": "string",
+          "maxLength": 200,
+          "pattern": "^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)+$",
+          "description": "route only: the cluster's apps domain; default router-assigned hosts"
+        },
+        "linkModule": {
+          "type": "string",
+          "maxLength": 63,
+          "pattern": "^[a-z0-9]+([._-][a-z0-9]+)*$",
+          "description": "route only, with install.flowConsole: the module whose admitted Route the console links; required when several module Routes exist"
+        },
+        "bootstrap": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "route only, with install.tektonCI, install.delivery and install.deliveryRegistry.mode internal: before the installer, up seeds the base image into the integrated registry as a short-lived seeder ServiceAccount and writes the project manifest variant that names it, which the installer installs on the same run; after the installer it runs the production role on OpenShift, which deploys and smoke-checks each module through its Route (docs/operations/openshift.md#production-bootstrap)",
+          "properties": {
+            "imageRegistryEndpoint": {
+              "type": "string",
+              "maxLength": 253,
+              "pattern": "^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)+(:[1-9][0-9]{0,4})?$",
+              "description": "The integrated registry's exposed route host[:port] this host seeds through; default a kubectl port-forward to the registry Service"
+            },
+            "routeCAFile": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 4096,
+              "description": "A PEM bundle that verifies the router's certificate (smoke checks, registry route), by path; default the host's trust store"
+            },
+            "revision": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{40}$",
+              "description": "The source commit to bootstrap from; default the base-branch head"
+            },
+            "manifestOutput": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 4096,
+              "description": "Where up writes the project manifest variant it installs, by path (resolved against the file; never inside the state directory, which down deletes); default <file stem>.project-manifest.openshift.json beside the file"
+            }
+          }
+        },
+        "repository": {
+          "type": "string",
+          "maxLength": 201,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}/[A-Za-z0-9_.-]{1,100}$",
+          "description": "With catalog and modules: the source repository of the production modules (ai_sdlc_production_repository); default the role's quarkus-super-heroes"
+        },
+        "catalog": {
+          "type": "string",
+          "maxLength": 200,
+          "pattern": "^runtime/k8s/deploy/tekton-ci/projects/[a-z0-9][a-z0-9._-]{0,99}\\.json$",
+          "description": "With repository and modules: the committed Tekton CI catalog of that repository (ai_sdlc_production_project)"
+        },
+        "modules": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 8,
+          "description": "With repository and catalog: the modules the production role deploys (ai_sdlc_production_modules), without a database (docs/operations/production-delivery.md#another-repository)",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "name",
+              "port",
+              "smoke"
+            ],
+            "properties": {
+              "name": {
+                "type": "string",
+                "maxLength": 63,
+                "pattern": "^[a-z][a-z0-9]*(-[a-z0-9]+)*$",
+                "not": {"pattern": "\\n"},
+                "description": "The image repository, Deployment and Service name (an RFC 1035 label without consecutive hyphens)"
+              },
+              "path": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 200,
+                "description": "The module directory, a supported module of the catalog: \".\" for a root module; default the name"
+              },
+              "port": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 65535
+              },
+              "smoke": {
+                "type": "string",
+                "maxLength": 256,
+                "pattern": "^/[A-Za-z0-9/_.-]*$",
+                "description": "The API path the role and the liveness probe check"
+              },
+              "page": {
+                "type": "string",
+                "maxLength": 256,
+                "pattern": "^(/[A-Za-z0-9/_.-]*)?$",
+                "description": "A path whose answer contains <html; default /; empty: no page check"
+              },
+              "nodePort": {
+                "type": "integer",
+                "minimum": 30000,
+                "maximum": 32767,
+                "description": "nodeport exposure only (required there)"
+              }
+            }
+          }
+        }
+      },
+      "dependentRequired": {
+        "repository": ["catalog", "modules"],
+        "catalog": ["repository", "modules"],
+        "modules": ["repository", "catalog"]
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "exposure": {
+                "const": "nodeport"
+              }
+            }
+          },
+          "then": {
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "appsDomain"
+                  ]
+                },
+                {
+                  "required": [
+                    "linkModule"
+                  ]
+                },
+                {
+                  "required": [
+                    "bootstrap"
+                  ]
+                }
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "storage": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "The installer's --storage-class and --shared-storage-class (docs/operations/storage.md); set at first install",
+      "properties": {
+        "storageClass": {
+          "type": "string",
+          "pattern": "^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$",
+          "description": "StorageClass of every claim the platform creates; default the cluster default class"
+        },
+        "sharedStorageClass": {
+          "type": "string",
+          "pattern": "^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$",
+          "description": "ReadWriteMany StorageClass for the claims several nodes mount (for example ODF CephFS)"
+        }
+      }
+    },
+    "modelBridge": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "mode"
+      ],
+      "description": "Opt-in (#1191), for a model upstream (install.modelUpstream, HTTPS) served by the remote model bridge kit on the installer host itself (docs/operations/remote-model-bridge.md). Before the installer, up measures every schedulable node's public egress with one short-lived pod per node in a temporary namespace of its own (ai-sdlc-egress-probe-<id>, created and deleted by up, as the configured administrator), sets this cluster's CLUSTER_EGRESS entries in envFile to those addresses (a cordoned, tainted or NotReady node keeps its last measured one), additionalCIDRs and (while it installs) the installer host, keeping the entries it did not add unless allowlist is exact, restarts service when the set changed, and checks from every node that GET /v1/models answers 401. A partial measurement never becomes the allowlist; releasing the installer host afterwards is best effort. status reports model-bridge-egress-drift. Requires root on the installer host (the environment file and systemctl); refused when the cluster has an EgressIP.",
+      "properties": {
+        "mode": {
+          "enum": [
+            "local-caddy"
+          ],
+          "description": "local-caddy: the kit's Caddy unit on this host, configured through its environment file"
+        },
+        "envFile": {
+          "type": "string",
+          "pattern": "^/",
+          "maxLength": 4096,
+          "default": "/etc/ai-sdlc-remote-caddy/caddy.env",
+          "description": "Caddy's environment file; only its CLUSTER_EGRESS line and up's state comment above it are read and rewritten, under a lock (other lines, mode, owner and SELinux label kept; the previous file, the lock and the pending marker sit beside the resolved file: <file>.ai-sdlc-up.bak)"
+        },
+        "service": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_][A-Za-z0-9:_.@-]{0,250}$",
+          "default": "ai-sdlc-remote-caddy",
+          "description": "The systemd unit restarted after a change"
+        },
+        "admitInstallerHost": {
+          "type": "boolean",
+          "default": true,
+          "description": "Also admit the installer host's public address (read from egressEchoURL) while up installs: ./install.sh local probes the upstream from this host"
+        },
+        "releaseInstallerHost": {
+          "type": "boolean",
+          "default": true,
+          "description": "Remove the installer host address again after a successful installer run, unless a node or additionalCIDRs uses it"
+        },
+        "additionalCIDRs": {
+          "type": "array",
+          "maxItems": 32,
+          "uniqueItems": true,
+          "default": [],
+          "description": "Networks always kept in CLUSTER_EGRESS (another client, a test address), recorded as up's own",
+          "items": {
+            "type": "string",
+            "pattern": "^[0-9a-fA-F:.]+/[0-9]{1,3}$"
+          }
+        },
+        "allowlist": {
+          "enum": [
+            "merge",
+            "exact"
+          ],
+          "default": "merge",
+          "description": "merge: replace only the entries up added for this cluster (recorded in a comment line of envFile) and keep every other entry (another cluster's, an operator's); exact: CLUSTER_EGRESS becomes exactly this cluster's entries"
+        },
+        "egressEchoURL": {
+          "type": "string",
+          "pattern": "^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]*)?$",
+          "maxLength": 512,
+          "default": "https://api.ipify.org",
+          "description": "A public endpoint that answers with the caller's IP address, read by the probe pods and the installer host"
+        },
+        "probeImage": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9._/:@-]{0,511}$",
+          "default": "registry.access.redhat.com/ubi9/ubi-minimal@sha256:969c614c9128a36df6652a1b2a4e8cd20f3bb8ee0e95b4a2942389d374e82d74",
+          "description": "Image of the probe pods (default: ubi9/ubi-minimal 9.9, pinned by digest); it needs /bin/sh and curl"
+        },
+        "probeSeconds": {
+          "type": "integer",
+          "minimum": 30,
+          "maximum": 900,
+          "default": 180,
+          "description": "How long a probe round waits for every pod to finish"
+        }
+      }
+    }
+  },
+  "if": {
+    "required": [
+      "operatorCredential"
+    ]
+  },
+  "then": {
+    "properties": {
+      "installerIdentity": {
+        "properties": {
+          "mode": {
+            "const": "serviceaccount"
+          }
+        }
+      }
+    }
+  }
+}

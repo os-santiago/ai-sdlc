@@ -1,0 +1,20 @@
+# Optional Ortelius login, as a best effort for attribution (it is not a security boundary).
+# Prerequisite in the namespace: Secret remediation-trigger-ortelius with key "password", created
+# from a file; the user name is the ortelius-user parameter (default remediation-trigger, set in
+# the base so that an overlay's value wins).
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+patches:
+  - target:
+      group: batch
+      version: v1
+      kind: CronJob
+      name: remediation-trigger
+    patch: |-
+      - {"op": "add", "path": "/spec/jobTemplate/spec/template/spec/containers/0/args/-", "value": "--ortelius-user"}
+      - {"op": "add", "path": "/spec/jobTemplate/spec/template/spec/containers/0/args/-", "value": "$(ORTELIUS_USER)"}
+      - {"op": "add", "path": "/spec/jobTemplate/spec/template/spec/containers/0/args/-", "value": "--ortelius-password-file"}
+      - {"op": "add", "path": "/spec/jobTemplate/spec/template/spec/containers/0/args/-", "value": "/var/run/remediation-trigger/ortelius/password"}
+      - {"op": "add", "path": "/spec/jobTemplate/spec/template/spec/containers/0/env/-", "value": {"name": "ORTELIUS_USER", "valueFrom": {"configMapKeyRef": {"name": "remediation-trigger-params", "key": "ortelius-user"}}}}
+      - {"op": "add", "path": "/spec/jobTemplate/spec/template/spec/containers/0/volumeMounts/-", "value": {"name": "ortelius", "mountPath": "/var/run/remediation-trigger/ortelius", "readOnly": true}}
+      - {"op": "add", "path": "/spec/jobTemplate/spec/template/spec/volumes/-", "value": {"name": "ortelius", "secret": {"secretName": "remediation-trigger-ortelius", "defaultMode": 288}}}

@@ -1,0 +1,33 @@
+[
+  {"op": "test", "path": "/spec/jobTemplate/spec/template/spec/containers/0/name", "value": "trigger"},
+  {"op": "test", "path": "/spec/jobTemplate/spec/template/spec/containers/0/args", "value": [
+    "--feed-url", "https://lightwell-sim.apps.example.invalid/csaf/v2/vex/feed.json",
+    "--lightwell-token-file", "/var/run/remediation-trigger/lightwell/token",
+    "--ortelius-url", "http://ortelius.ortelius.svc:8080",
+    "--ortelius-user", "remediation-trigger",
+    "--ortelius-password-file", "/var/run/remediation-trigger/ortelius/password",
+    "--mapping", "/etc/remediation-trigger/mapping.json",
+    "--token-file", "/var/run/remediation-trigger/github/credential.json",
+    "--intake-login", "INTAKE_ACCOUNT",
+    "--mode", "plan"]},
+  {"op": "replace", "path": "/spec/jobTemplate/spec/template/spec/containers/0/args", "value": [
+    "--feed-url", "$(FEED_URL)",
+    "--lightwell-token-file", "/var/run/remediation-trigger/lightwell/token",
+    "--ortelius-url", "$(ORTELIUS_URL)",
+    "--mapping", "/etc/remediation-trigger/mapping.json",
+    "--token-file", "/var/run/remediation-trigger/github/credential.json",
+    "--intake-login", "$(INTAKE_LOGIN)",
+    "--mode", "$(MODE)"]},
+  {"op": "add", "path": "/spec/jobTemplate/spec/template/spec/containers/0/env/-", "value":
+    {"name": "FEED_URL", "valueFrom": {"configMapKeyRef": {"name": "remediation-trigger-params", "key": "feed-url"}}}},
+  {"op": "add", "path": "/spec/jobTemplate/spec/template/spec/containers/0/env/-", "value":
+    {"name": "ORTELIUS_URL", "valueFrom": {"configMapKeyRef": {"name": "remediation-trigger-params", "key": "ortelius-url"}}}},
+  {"op": "add", "path": "/spec/jobTemplate/spec/template/spec/containers/0/env/-", "value":
+    {"name": "INTAKE_LOGIN", "valueFrom": {"configMapKeyRef": {"name": "remediation-trigger-params", "key": "intake-login"}}}},
+  {"op": "add", "path": "/spec/jobTemplate/spec/template/spec/containers/0/env/-", "value":
+    {"name": "MODE", "valueFrom": {"configMapKeyRef": {"name": "remediation-trigger-params", "key": "mode"}}}},
+  {"op": "test", "path": "/spec/jobTemplate/spec/template/spec/containers/0/volumeMounts/3/name", "value": "ortelius"},
+  {"op": "remove", "path": "/spec/jobTemplate/spec/template/spec/containers/0/volumeMounts/3"},
+  {"op": "test", "path": "/spec/jobTemplate/spec/template/spec/volumes/3/name", "value": "ortelius"},
+  {"op": "remove", "path": "/spec/jobTemplate/spec/template/spec/volumes/3"}
+]

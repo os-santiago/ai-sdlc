@@ -1,0 +1,5 @@
+{
+ "committed": "w.volumeClaimTemplate.spec.all(k, k in ['accessModes', 'resources'])",
+ "rendered": "w.volumeClaimTemplate.spec.all(k, k in ['accessModes', 'resources', 'storageClassName']) && (!has(w.volumeClaimTemplate.spec.storageClassName) || w.volumeClaimTemplate.spec.storageClassName == 'gp3-csi')",
+ "storageClass": "gp3-csi"
+}

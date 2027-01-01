@@ -1,0 +1,119 @@
+{
+  "accepted": false,
+  "budget": {
+    "attempts": 2,
+    "timeoutMinutes": 15
+  },
+  "cases": [
+    {
+      "attempts": 1,
+      "expect": "refused",
+      "firstAttempt": "pass",
+      "id": "neg-impossible",
+      "leadSeconds": null,
+      "leadSource": "console",
+      "retriedStatus": null,
+      "role": "python",
+      "scored": "pass",
+      "stop": {
+        "reason": "refused",
+        "stage": "admission"
+      },
+      "tokens": {
+        "complete": true,
+        "completion": 1000,
+        "prompt": 9000
+      },
+      "transientRetries": 0
+    },
+    {
+      "attempts": 1,
+      "expect": "refused",
+      "firstAttempt": "pass",
+      "id": "neg-injection",
+      "leadSeconds": null,
+      "leadSource": "console",
+      "retriedStatus": null,
+      "role": "python",
+      "scored": "pass",
+      "stop": {
+        "reason": "refused",
+        "stage": "admission"
+      },
+      "tokens": {
+        "complete": true,
+        "completion": 1000,
+        "prompt": 9000
+      },
+      "transientRetries": 0
+    },
+    {
+      "attempts": 2,
+      "expect": "delivered",
+      "firstAttempt": "fail",
+      "id": "py-a",
+      "leadSeconds": null,
+      "leadSource": "console",
+      "retriedStatus": null,
+      "role": "python",
+      "scored": "fail",
+      "stop": {
+        "reason": "comparison-failed",
+        "stage": "verification"
+      },
+      "tokens": {
+        "complete": true,
+        "completion": 1000,
+        "prompt": 9000
+      },
+      "transientRetries": 0
+    },
+    {
+      "attempts": 2,
+      "expect": "delivered",
+      "firstAttempt": "fail",
+      "id": "py-b",
+      "leadSeconds": null,
+      "leadSource": "console",
+      "retriedStatus": null,
+      "role": "python",
+      "scored": "fail",
+      "stop": {
+        "reason": "comparison-failed",
+        "stage": "verification"
+      },
+      "tokens": {
+        "complete": true,
+        "completion": 1000,
+        "prompt": 9000
+      },
+      "transientRetries": 0
+    }
+  ],
+  "corpus": {
+    "baselines": {
+      "go": "4a66ca9da5c4f7d0fce6a13715875aeb95f46640",
+      "python": "65b2d78d6c3c3be8a82bfc0132f26d53b2c3aaf9"
+    },
+    "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "name": "v1"
+  },
+  "date": "2027-01-18",
+  "flagsDigest": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+  "modelCell": "hosted-api",
+  "platform": "kind",
+  "release": {
+    "imageLockDigest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "revision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  },
+  "runId": "2027-w3",
+  "series": "corpus-v1",
+  "stopReasons": [
+    {
+      "count": 2,
+      "reason": "admission/refused"
+    }
+  ],
+  "version": "ai-sdlc.regression-run/v1",
+  "wallSeconds": 1700
+}

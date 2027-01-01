@@ -1,0 +1,166 @@
+{
+  "version": "1",
+  "repository": "os-santiago/quarkus-super-heroes",
+  "environment": "ai-sdlc-production",
+  "autonomy": "shadow",
+  "freeze": true,
+  "keys": {
+    "admission-controller-1": {
+      "role": "admission-controller",
+      "value": "Y3cvGByupGhr7UZLRJdGXpsJMX8Acl6v2yFjQF29PzM="
+    },
+    "build-controller-1": {
+      "role": "build-controller",
+      "value": "+rCXKvh13SWLI4KvxXURJ0XIxecDMvOdnTqC4RpL9K4="
+    },
+    "deployer-1": {
+      "role": "deployer",
+      "value": "cj/X7sW9lh0xrZyQbGr06ob4utGOT9uxU+o/ueUJK80="
+    },
+    "intake-1": {
+      "role": "intake",
+      "value": "Kv7zq249xq5drnyBOZqjjBVBMb+UqxyZ3B2KZlKYx88="
+    },
+    "orchestrator-1": {
+      "role": "orchestrator",
+      "value": "aRFBp+vLnbz2uSVogM3daPGF4wA9UZJQ04EfXUSLsIY="
+    },
+    "relay-1": {
+      "role": "relay",
+      "value": "XrAw5qlLhrjdnsUK7IuKg6NoaUsc0Q2IusUAWfQ8IXM="
+    },
+    "release-manager-1": {
+      "role": "release-manager",
+      "value": "p/ksQoMHfp1hiPEKNiUmcOiQm11MlGaYeEGuM5UvKTM="
+    },
+    "verifier-1": {
+      "role": "verifier",
+      "value": "OtQgimvciz+KXvoOUVCaXuXawvp6jt3adGloAbP8kUw="
+    },
+    "worker-1": {
+      "role": "worker",
+      "value": "9ycqxHt/6VWWrhmR5JMWw2iWW7ooWLuU6VmDHi0R/qI="
+    }
+  },
+  "grants": [
+    {
+      "caller": "intake",
+      "target": "admission-controller",
+      "operation": "admit-issue",
+      "minimumLevel": "shadow",
+      "eventType": "IssueObserved"
+    },
+    {
+      "caller": "release-manager",
+      "target": "build-controller",
+      "operation": "build-merged",
+      "minimumLevel": "auto-deploy",
+      "eventType": "MergedBuildRequested"
+    },
+    {
+      "caller": "release-manager",
+      "target": "deployer",
+      "operation": "deploy-release",
+      "minimumLevel": "auto-deploy",
+      "eventType": "ReleaseReady"
+    },
+    {
+      "caller": "orchestrator",
+      "target": "worker",
+      "operation": "execute-work",
+      "minimumLevel": "auto-pr",
+      "eventType": "WorkItemReady"
+    },
+    {
+      "caller": "release-manager",
+      "target": "release-manager",
+      "operation": "merge-publication",
+      "minimumLevel": "auto-merge-low",
+      "eventType": "PublicationMergeRequested"
+    },
+    {
+      "caller": "admission-controller",
+      "target": "orchestrator",
+      "operation": "plan-admission",
+      "minimumLevel": "shadow",
+      "eventType": "IssueAdmissionDecided"
+    },
+    {
+      "caller": "verifier",
+      "target": "release-manager",
+      "operation": "promote-artifact",
+      "minimumLevel": "auto-deploy",
+      "eventType": "ArtifactProvenanceVerified"
+    },
+    {
+      "caller": "verifier",
+      "target": "release-manager",
+      "operation": "publish-candidate",
+      "minimumLevel": "auto-pr",
+      "eventType": "CandidateVerified"
+    },
+    {
+      "caller": "worker",
+      "target": "orchestrator",
+      "operation": "record-attempt",
+      "minimumLevel": "auto-pr",
+      "eventType": "ImplementationAttemptDecided"
+    },
+    {
+      "caller": "deployer",
+      "target": "release-manager",
+      "operation": "record-deployment",
+      "minimumLevel": "auto-deploy",
+      "eventType": "DeploymentVerified"
+    },
+    {
+      "caller": "release-manager",
+      "target": "orchestrator",
+      "operation": "record-production",
+      "minimumLevel": "auto-deploy",
+      "eventType": "ProductionCompleted"
+    },
+    {
+      "caller": "release-manager",
+      "target": "orchestrator",
+      "operation": "record-release",
+      "minimumLevel": "auto-pr",
+      "eventType": "ReleaseGateDecided"
+    },
+    {
+      "caller": "verifier",
+      "target": "orchestrator",
+      "operation": "repair-candidate",
+      "minimumLevel": "auto-pr",
+      "eventType": "CandidateRepairRequested"
+    },
+    {
+      "caller": "release-manager",
+      "target": "orchestrator",
+      "operation": "repair-external-review",
+      "minimumLevel": "auto-merge-low",
+      "eventType": "ExternalReviewRepairRequested"
+    },
+    {
+      "caller": "verifier",
+      "target": "orchestrator",
+      "operation": "stop-rejected-work",
+      "minimumLevel": "auto-pr",
+      "eventType": "RejectedWorkStopped"
+    },
+    {
+      "caller": "worker",
+      "target": "verifier",
+      "operation": "verify-artifact",
+      "minimumLevel": "auto-pr",
+      "eventType": "CandidateProduced"
+    },
+    {
+      "caller": "build-controller",
+      "target": "verifier",
+      "operation": "verify-built",
+      "minimumLevel": "auto-deploy",
+      "eventType": "ArtifactBuildCompleted"
+    }
+  ]
+}

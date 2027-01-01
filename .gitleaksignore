@@ -27,3 +27,35 @@ e230101d596e7639432a8198639f74cc6dd656f0:tools/verify_build_admission.py:generic
 04fa20fa984c945ee24b7e950a2305cdc815fc41:runtime/k8s/internal/modelbroker/provider_timeout_test.go:generic-api-key:16
 75b6e27e830c43483889832b94980bff76196355:runtime/k8s/internal/modelbroker/provider_timeout_test.go:generic-api-key:43
 75b6e27e830c43483889832b94980bff76196355:runtime/k8s/internal/execution/gateway_profile_test.go:generic-api-key:15
+
+# AWS's published documentation example secret key, split across literals,
+# in the candidate secret scanner's false-positive test (B8); current
+# sources split it further so no detector matches.
+164eb32bcc20bf646df36dd679bdebac09e5875f:runtime/k8s/internal/secretscan/scan_test.go:generic-api-key:103
+
+# Synthetic URL marker in the backup script tests (PR #798, B10); current
+# sources build it from parts so no detector matches.
+7efa63c7a5e57844134903ea369d93bc87e98093:tools/test_helm_chart_backup.py:generic-api-key:404
+7efa63c7a5e57844134903ea369d93bc87e98093:tools/test_helm_chart_backup.py:generic-api-key:429
+# Dependency-key test vector (a sha256 of synthetic files) in a constant once
+# named GO_KEY (PR #847); current sources name it GO_VECTOR.
+61e3fef0c5ca4fce603b390611492de124fa7a4a:tools/test_dependency_cache_install.py:generic-api-key:19
+# Dependency-overlay-key test vector (a sha256 of two synthetic keys) inline in
+# an assertion on `key` (PR #1039); current sources name it GO_OVERLAY_VECTOR.
+67558915e74494ca0c043b9701b86fb91f77dffc:tools/test_dependency_cache_install.py:generic-api-key:72
+# Synthetic JWT and Stripe-shaped strings in the model probe redaction tests
+# (PR #1105); current sources build them from parts so no detector matches.
+e543fb990be01544d281d420bb776230acbc115e:tools/test_install_model_probe.py:jwt:186
+e543fb990be01544d281d420bb776230acbc115e:tools/test_install_model_probe.py:stripe-access-token:190
+# Synthetic JWT in the CI-failure evidence secret tests (PR #1301);
+# current sources build it from parts so no detector matches.
+1dc3225d9c717b285942519dedcab690eb75ad8b:runtime/k8s/internal/cifailure/evidence_test.go:jwt:157
+# Pinned OAuthAccessToken name (the SHA-256 of a dummy token) in the
+# operator credential known-answer test (PR #1320); current sources split it.
+fc08a21d6f92ee39bdbca13cd5e0c50150ae50d2:tools/test_openshift_operator_credential_install.py:openshift-user-token:1033
+# Synthetic base64 marker for an existing cookie Secret's data in the console
+# route prerequisites test (PR #1352); current sources build it at run time.
+fb0185a7dc66272136521e7a5368791c59d435ef:tools/test_openshift_console_route_prerequisites_install.py:generic-api-key:28
+# Comment naming an opt-in environment variable (AI_SDLC_..._FLOOR=1) in the
+# apifloor regeneration check (PR #1428); renamed so no detector matches.
+7e54da1a2261fc8fcc9324ec56658fdd972afb04:runtime/k8s/internal/apifloor/generate_test.go:generic-api-key:38

@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"time"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/authority"
@@ -62,7 +63,11 @@ func Claim(ctx context.Context, db *store.DB, load ReadinessLoader, id string) (
 		c.AuthorityRevision != r.AuthorityRevision || !time.UnixMilli(c.ExpiresAt).Equal(r.ExpiresAt) {
 		return store.ExecutionClaim{}, ErrAuthority
 	}
-	if readiness(ctx, db, p, config, c) != nil {
+	if err := readiness(ctx, db, p, config, c); err != nil {
+		if RetainQueued(err) {
+			// Still a refusal (ErrAuthority), but one the caller retains.
+			return store.ExecutionClaim{}, errors.Join(ErrAuthority, err)
+		}
 		return store.ExecutionClaim{}, ErrAuthority
 	}
 	claim, err := db.ClaimExecution(ctx, id, r.PayloadDigest)

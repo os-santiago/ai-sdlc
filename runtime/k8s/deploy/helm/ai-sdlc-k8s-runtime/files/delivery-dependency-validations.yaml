@@ -1,0 +1,31 @@
+# The delivery controller's dependency refresh PipelineRuns
+# (delivery.dependencyRefresh, docs/operations/delivery-controller.md#dependency-refresh),
+# rendered into templates/delivery.yaml's ai-sdlc-delivery-controller-pipelineruns
+# policy and evaluated with CEL in
+# internal/tektontasks/delivery_dependency_cel_test.go. From each manifest
+# delivery module's reviewed tekton.modules entry: __SERVICES__ maps the module
+# to its comma-joined services, __MAVEN_ARGS__ to its Maven argument list, and
+# __BROWSER_MODULES__ lists the modules with browser UI tests. The API server's
+# CEL environment requires homogeneous literals, hence three literals.
+# The catalog policy ai-sdlc-ci-pipelineruns still applies every other rule
+# (fields, the token-free runner account, no egress label, a fresh source
+# claim, the repository cache as the only writable workspace).
+- expression: >-
+    !(variables.pipeline in ['ai-sdlc-maven-dependencies', 'ai-sdlc-maven-dependencies-browser']) ||
+    variables.params.all(p, p.name in ['repository', 'revision', 'module', 'services', 'maven-args', 'maven-mirror-url', 'resolution'])
+  message: a dependency refresh sets only the reviewed parameters
+- expression: >-
+    !(variables.pipeline in ['ai-sdlc-maven-dependencies', 'ai-sdlc-maven-dependencies-browser']) ||
+    variables.params.exists(p, p.name == 'resolution' && p.value == 'no-tests')
+  message: a dependency refresh resolves without executing tests (resolution no-tests)
+- expression: >-
+    !(variables.pipeline in ['ai-sdlc-maven-dependencies', 'ai-sdlc-maven-dependencies-browser']) ||
+    variables.params.exists(p, p.name == 'maven-mirror-url' && p.value == '')
+  message: a dependency refresh resolves through the installed repository manager settings, never a run-chosen mirror
+- expression: >-
+    !(variables.pipeline in ['ai-sdlc-maven-dependencies', 'ai-sdlc-maven-dependencies-browser']) ||
+    variables.params.exists(m, m.name == 'module' && m.value in __SERVICES__ &&
+      variables.params.exists(s, s.name == 'services' && s.value == __SERVICES__[m.value]) &&
+      variables.params.exists(a, a.name == 'maven-args' && a.value == __MAVEN_ARGS__[m.value]) &&
+      (variables.pipeline != 'ai-sdlc-maven-dependencies-browser' || m.value in __BROWSER_MODULES__))
+  message: a dependency refresh fills a manifest delivery module with its reviewed services and Maven arguments, in the browser variant only for a browser module

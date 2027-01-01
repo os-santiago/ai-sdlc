@@ -1,0 +1,18 @@
+---
+# The seeded issues of this cell, in corpus order, from the record corpus.yml
+# wrote (seed.py's JSON lines). Every definition must have its issue number in
+# the per-run repository.
+- name: Read the seeded issues in corpus order
+  ansible.builtin.set_fact:
+    ai_sdlc_eval_issues: >-
+      {{ ai_sdlc_eval_definitions
+         | ai_sdlc_seeded_issues(lookup('ansible.builtin.file', ai_sdlc_eval_seed_record), ai_sdlc_eval_repository) }}
+
+- name: Require every definition seeded
+  ansible.builtin.assert:
+    that: ai_sdlc_eval_issues | length == ai_sdlc_eval_definitions | length
+    fail_msg: >-
+      {{ ai_sdlc_eval_seed_record }} lacks issue numbers for
+      {{ ai_sdlc_eval_definitions | map(attribute='id') | difference(ai_sdlc_eval_issues | map(attribute='id')) | join(', ') }}
+      in {{ ai_sdlc_eval_repository }}; run corpus.yml first.
+    quiet: true
