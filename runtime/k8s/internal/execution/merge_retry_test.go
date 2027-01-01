@@ -29,6 +29,17 @@ type retryHarness struct {
 	// beforeQueue, when set, runs during each queue-time gate observation:
 	// after the publication was selected and before QueueMerge.
 	beforeQueue func()
+	// failedAt, when set, is the failure time (mergegate.Observation.FailedAt)
+	// of the harness's failed gates; otherwise two minutes ago.
+	failedAt func() time.Time
+}
+
+// failureTime is the FailedAt of a failed gate observation of the harness.
+func (h *retryHarness) failureTime() time.Time {
+	if h.failedAt != nil {
+		return h.failedAt()
+	}
+	return time.Now().Add(-2 * time.Minute)
 }
 
 func newRetryHarness(t *testing.T) *retryHarness {

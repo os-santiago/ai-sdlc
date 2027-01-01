@@ -31,6 +31,11 @@ import (
 // the rules in place, so removing an ignored .gitignore does not change what
 // is removed. Every removal goes through an os.Root on the repository and
 // never follows a link; a link the rules ignore is removed as a link.
+//
+// Since issue #1831 the launcher aligns the export in every mode, with or
+// without generator tools: the syntax gate lists the candidate with the same
+// ignore rules, so an ignored new file (a virtualenv, a type checker's cache)
+// is neither parsed by the gate nor exported unparsed.
 
 // pruneBound bounds the listing and the removals. They run after the
 // generation, inside the command's own deadline.
@@ -40,13 +45,14 @@ const pruneBound = 15 * time.Second
 var errPrune = errors.New("ignored files not pruned")
 
 // pruneIgnored removes the repository's ignored files that the baseline
-// lacks and returns how many paths it removed. Directories left empty by a
-// removal are removed too (the export lists them as nodes; Git never stages
-// a directory). An error leaves the files removed so far removed.
-func pruneIgnored(ctx context.Context, parent string) (int, error) {
+// commit baseline lacks and returns how many paths it removed. Directories
+// left empty by a removal are removed too (the export lists them as nodes;
+// Git never stages a directory). An error leaves the files removed so far
+// removed.
+func pruneIgnored(ctx context.Context, parent, baseline string) (int, error) {
 	ctx, cancel := context.WithTimeout(ctx, pruneBound)
 	defer cancel()
-	ignored, err := ignoredPaths(ctx, parent)
+	ignored, err := ignoredPaths(ctx, parent, baseline)
 	if err != nil {
 		return 0, errPrune
 	}
@@ -111,16 +117,17 @@ func exportedLauncherExit(code int) bool {
 	return code == 0 || candidate.ExportedExitCode(int32(code)) || code == ModelFailureExitCode
 }
 
-// alignExport prunes the ignored files of a generation with generator tools
-// before an exported exit (pruneIgnored). A clean exit whose prune failed is
-// labeled unbuilt-final-edit (exit 28), as the build check labels a
-// candidate it cannot read: the export may then still hold a file no tool
-// run saw. Every other exit code is kept; its prune is best effort.
-func alignExport(ctx context.Context, parent string, code int) int {
+// alignExport prunes the ignored files of a generation (with or without
+// generator tools) before an exported exit (pruneIgnored), against the baseline commit
+// baseline. A clean exit whose prune failed is labeled unbuilt-final-edit
+// (exit 28), as the build check labels a candidate it cannot read: the
+// export may then still hold a file no tool run saw. Every other exit code
+// is kept; its prune is best effort.
+func alignExport(ctx context.Context, parent string, code int, baseline string) int {
 	if !exportedLauncherExit(code) {
 		return code
 	}
-	if _, err := pruneIgnored(ctx, parent); err != nil && code == 0 {
+	if _, err := pruneIgnored(ctx, parent, baseline); err != nil && code == 0 {
 		return UnbuiltFinalEditExitCode
 	}
 	return code

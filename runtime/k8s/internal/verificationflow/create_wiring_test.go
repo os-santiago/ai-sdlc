@@ -89,19 +89,41 @@ func TestRepositoryTestsCreatesRenewTheClaimFirst(t *testing.T) {
 			if i < 2 || !assignsString(block.List[i-1], "stage", "config") {
 				t.Fatal("the repository-tests config create must follow `stage = \"config\"`")
 			}
+			// if renewed := renew(); renewed != nil { stage = renewalStage("runs-renew", renewed); return ... }
+			// (the stop names the renewal's cause, issue #1861).
 			renew, ok := block.List[i-2].(*ast.IfStmt)
-			if !ok || renew.Init != nil {
+			if !ok || renew.Init == nil {
 				t.Fatal("the repository-tests creates must renew the claim first")
 			}
+			renewInit, ok := renew.Init.(*ast.AssignStmt)
+			if !ok || len(renewInit.Lhs) != 1 || len(renewInit.Rhs) != 1 {
+				t.Fatal("the repository-tests creates must renew the claim first")
+			}
+			if _, ok := calls(renewInit.Rhs[0], "renew"); !ok {
+				t.Fatal("the repository-tests creates must renew the claim first")
+			}
+			renewed, _ := renewInit.Lhs[0].(*ast.Ident)
 			cond, ok := renew.Cond.(*ast.BinaryExpr)
-			if !ok || cond.Op != token.NEQ {
+			if !ok || cond.Op != token.NEQ || renewed == nil {
 				t.Fatal("renew guard")
 			}
-			if _, ok := calls(cond.X, "renew"); !ok {
-				t.Fatal("the repository-tests creates must renew the claim first")
+			if x, ok := cond.X.(*ast.Ident); !ok || x.Name != renewed.Name {
+				t.Fatal("renew guard")
 			}
-			if len(renew.Body.List) != 2 || !assignsString(renew.Body.List[0], "stage", "runs-renew") {
-				t.Fatal("a failed renewal must stop as runs-renew")
+			named := false
+			if len(renew.Body.List) == 2 {
+				if set, ok := renew.Body.List[0].(*ast.AssignStmt); ok && len(set.Lhs) == 1 && len(set.Rhs) == 1 {
+					if id, ok := set.Lhs[0].(*ast.Ident); ok && id.Name == "stage" {
+						if c, ok := calls(set.Rhs[0], "renewalStage"); ok && len(c.Args) == 2 {
+							lit, okLit := c.Args[0].(*ast.BasicLit)
+							arg, okArg := c.Args[1].(*ast.Ident)
+							named = okLit && lit.Value == strconv.Quote("runs-renew") && okArg && arg.Name == renewed.Name
+						}
+					}
+				}
+			}
+			if !named {
+				t.Fatal("a failed renewal must stop as runs-renew with its cause")
 			}
 			if _, ok := renew.Body.List[1].(*ast.ReturnStmt); !ok {
 				t.Fatal("a failed renewal must stop")

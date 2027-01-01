@@ -51,13 +51,17 @@ CI_FILES = ('namespace.yaml', 'serviceaccount.yaml', 'admission-policy.yaml', 'n
             'pipeline-maven-dependencies.yaml', 'pipeline-npm-lock-update.yaml', 'pipeline-dependency-audit.yaml',
             'pipeline-maven-image.yaml', 'pipeline-maven-build-test-browser.yaml', 'pipeline-maven-dependencies-browser.yaml',
             'task-maven-dependency-overlay.yaml', 'task-dependency-overlay-claim.yaml', 'pipeline-maven-dependency-overlay.yaml',
-            'pipeline-maven-dependency-cache.yaml')
+            'pipeline-maven-dependency-cache.yaml', 'task-maven-update.yaml', 'pipeline-maven-update.yaml',
+            'pipeline-maven-update-browser.yaml', 'task-maven-dependency-disposition.yaml',
+            'pipeline-maven-dependency-disposition.yaml')
 TASKS = ('source-checkout', 'apply-candidate', 'maven-build-test', 'maven-dependencies', 'npm-lock-update', 'dependency-audit',
-         'oci-image-append', 'maven-dependency-overlay', 'dependency-overlay-claim')
+         'oci-image-append', 'maven-dependency-overlay', 'dependency-overlay-claim', 'maven-update',
+         'maven-dependency-disposition')
 # The reviewed catalog pipelines.
 PIPELINES = ('ai-sdlc-maven-build-test', 'ai-sdlc-maven-dependencies', 'ai-sdlc-npm-lock-update', 'ai-sdlc-dependency-audit',
              'ai-sdlc-maven-image', 'ai-sdlc-maven-build-test-browser', 'ai-sdlc-maven-dependencies-browser',
-             'ai-sdlc-maven-dependency-overlay', 'ai-sdlc-maven-dependency-cache')
+             'ai-sdlc-maven-dependency-overlay', 'ai-sdlc-maven-dependency-cache', 'ai-sdlc-maven-update',
+             'ai-sdlc-maven-update-browser', 'ai-sdlc-maven-dependency-disposition')
 # The maven step of maven-build-test and maven-dependencies runs in the Task's
 # step-image parameter: the Maven image by default, or the factory's
 # playwright-java toolchain image (JDK 25, Maven and Chromium in
@@ -74,8 +78,9 @@ MAVEN_IMAGE = 'docker.io/library/maven@sha256:93b8a14ea2f412782e4e842651273b4d90
 BROWSER_IMAGE = 'quay.io/os-santiago/ai-sdlc@sha256:fe07d3e8cf9489245d02854c9830a8b9c5c688005669210512911ba37d2be849'
 STEP_IMAGES = (MAVEN_IMAGE, BROWSER_IMAGE)
 STEP_IMAGE_REFERENCE = '$(params.step-image)'
-STEP_IMAGE_TASKS = ('task-maven-build-test.yaml', 'task-maven-dependencies.yaml')
-BROWSER_PIPELINES = ('pipeline-maven-build-test-browser.yaml', 'pipeline-maven-dependencies-browser.yaml')
+STEP_IMAGE_TASKS = ('task-maven-build-test.yaml', 'task-maven-dependencies.yaml', 'task-maven-update.yaml')
+BROWSER_PIPELINES = ('pipeline-maven-build-test-browser.yaml', 'pipeline-maven-dependencies-browser.yaml',
+                     'pipeline-maven-update-browser.yaml')
 # The dependency cache pipeline (issue #1057) pins the browser image on the
 # browser fill of each of its module slots.
 CACHE_PIPELINE_FILE, CACHE_PIPELINE_SLOTS = 'pipeline-maven-dependency-cache.yaml', 8
@@ -94,6 +99,8 @@ CI_CLUSTER_PREFIX = 'ai-sdlc-ci-'
 CACHE_PREFIX = 'ai-sdlc-ci-maven-cache-'
 CACHE_SIZE = '8Gi'
 REPOSITORY = re.compile(r'[a-z0-9][a-z0-9._-]{0,99}/[a-z0-9][a-z0-9._-]{0,99}')
+# The longest repository REPOSITORY admits (owner and name of 100 each).
+REPOSITORY_LENGTH = 201
 # The candidate and fetch pod quotas of resourcequota.yaml, by object name.
 QUOTAS = {'candidate': 'ai-sdlc-ci-candidate-pods', 'fetch': 'ai-sdlc-ci-fetch-pods'}
 DEFAULT_PODS = {'candidate': 1, 'fetch': 1}
@@ -627,7 +634,7 @@ def workspace_storage_class(items, storage_class):
 PLATFORMS = ('kind', 'openshift')
 # The fixed runAsUser/runAsGroup lines the committed catalog sets (and the
 # OpenShift rendering removes): adding or removing one is a reviewed change.
-FIXED_IDENTITY_LINES = 26
+FIXED_IDENTITY_LINES = 34
 DEFAULT_RUNTIME_CLASS = 'ai-sdlc-offline'
 OPENSHIFT_PIPELINES_NAMESPACE = 'openshift-pipelines'
 OPENSHIFT_PIPELINES_DEPLOYMENTS = ('openshift-pipelines/tekton-pipelines-controller',
@@ -683,6 +690,10 @@ _LABEL_VALUE = re.compile(r'(?:[A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?)?')
 _RUNTIME_CLASS = re.compile(r'[a-z0-9]([-a-z0-9]*[a-z0-9])?(?:\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*')
 _SERVICE_ACCOUNT_USER = re.compile(r'system:serviceaccount:[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?:'
                                    r'[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?')
+# The OpenShift service account user grammar (system:serviceaccount:NAMESPACE:NAME).
+SERVICE_ACCOUNT_USER = _SERVICE_ACCOUNT_USER
+# The longest user it admits: a 63-character namespace and a 253-character name.
+SERVICE_ACCOUNT_USER_LENGTH = len('system:serviceaccount:') + 63 + 1 + 253
 
 
 def _replace(text, old, new, expected, what):
@@ -804,13 +815,13 @@ def openshift_ci_files(files, runtime_class=DEFAULT_RUNTIME_CLASS, node_selector
                       'in the run template ' + ('only the configured node selector' if selector else 'no node placement'),
                       1, 'placement message')
     groups = ' || '.join("g == '%s'" % g for g in administrators)
-    policy = _replace(policy, "g == 'system:masters' || g == 'kubeadm:cluster-admins'", groups, 5, 'administrator groups')
+    policy = _replace(policy, "g == 'system:masters' || g == 'kubeadm:cluster-admins'", groups, 7, 'administrator groups')
     policy = _replace(policy, 'g in ' + _cel_strings(KIND_ADMIN_GROUPS), 'g in ' + _cel_strings(administrators),
                       2, 'administrator groups')
     if users:
         named = 'request.userInfo.username in ' + _cel_strings(users)
         exempt = 'request.userInfo.groups.exists(g, ' + groups + ')'
-        policy = _replace(policy, exempt, '(' + exempt + ' || ' + named + ')', 5, 'administrator groups')
+        policy = _replace(policy, exempt, '(' + exempt + ' || ' + named + ')', 7, 'administrator groups')
         excluded = 'request.userInfo.groups.exists(g, g in ' + _cel_strings(administrators) + ')'
         policy = _replace(policy, '!' + excluded, '!(' + excluded + ' || ' + named + ')', 2, 'administrator groups')
     for subject, indent in (('object', '    '), ('oldObject', '    ')):
@@ -854,6 +865,17 @@ def tekton_version(text):
     return (int(match.group(1)), int(match.group(2))) if match else None
 
 
+def pipelines_version_gap(run, kubectl):
+    """Read-only: 'Tekton Pipelines version ...' when the operator's Tekton
+    is older than MINIMUM_TEKTON or unknown; None otherwise."""
+    result = run(kubectl + ['get', 'configmap', PIPELINES_INFO, '-n', OPENSHIFT_PIPELINES_NAMESPACE, '--ignore-not-found',
+                            '-o', 'json'], capture_output=True, check=False)
+    version = ((json.loads(result.stdout) if result.returncode == 0 and result.stdout.strip() else {}).get('data') or {}).get('version', '')
+    if tekton_version(version) is None or tekton_version(version) < MINIMUM_TEKTON:
+        return 'Tekton Pipelines version ' + (version or 'unknown') + ' (needs v%d.%d or later)' % MINIMUM_TEKTON
+    return None
+
+
 def openshift_pipelines_gaps(run, kubectl, lock=None, config=None):
     """Read-only: what the OpenShift Pipelines installation lacks, each gap
     named ('CRD ...', 'deployment ...' or 'configuration ...'); empty when it
@@ -861,7 +883,8 @@ def openshift_pipelines_gaps(run, kubectl, lock=None, config=None):
     for the kinds the catalog uses), its controller, webhook and resolvers
     are ready, and its configuration carries the reviewed hardening (inline
     specifications refused, remote resolvers off, hardened injected
-    containers)."""
+    containers), and the console pipeline templates addon does not block
+    TektonConfig (tekton_config_addon_gap)."""
     lock = lock or lockfile()[0]
     config = config or configuration()[0]
     gaps = []
@@ -885,11 +908,9 @@ def openshift_pipelines_gaps(run, kubectl, lock=None, config=None):
             gaps.append('deployment ' + name)
     # The operator writes any configuration key; only a Tekton that knows
     # set-security-context-read-only-root-filesystem honours it.
-    result = run(kubectl + ['get', 'configmap', PIPELINES_INFO, '-n', OPENSHIFT_PIPELINES_NAMESPACE, '--ignore-not-found',
-                            '-o', 'json'], capture_output=True, check=False)
-    version = ((json.loads(result.stdout) if result.returncode == 0 and result.stdout.strip() else {}).get('data') or {}).get('version', '')
-    if tekton_version(version) is None or tekton_version(version) < MINIMUM_TEKTON:
-        gaps.append('Tekton Pipelines version ' + (version or 'unknown') + ' (needs v%d.%d or later)' % MINIMUM_TEKTON)
+    version = pipelines_version_gap(run, kubectl)
+    if version:
+        gaps.append(version)
     for name, expected in openshift_configuration(config).items():
         namespace, configmap = name.split('/')
         result = run(kubectl + ['get', 'configmap', configmap, '-n', namespace, '--ignore-not-found', '-o', 'json'],
@@ -898,7 +919,87 @@ def openshift_pipelines_gaps(run, kubectl, lock=None, config=None):
         wrong = sorted(k for k, v in expected.items() if data.get(k) != v)
         if wrong:
             gaps.append('configuration ' + name + ' (' + ', '.join(wrong) + ')')
+    gap = tekton_config_addon_gap(run, kubectl)
+    if gap:
+        gaps.append(gap)
     return gaps
+
+
+def read_tekton_config(run, kubectl):
+    """TektonConfig config, or None when it is absent or cannot be read."""
+    result = run(kubectl + ['get', TEKTON_CONFIG, TEKTON_CONFIG_NAME, '--ignore-not-found', '-o', 'json'],
+                 capture_output=True, check=False)
+    if result.returncode != 0 or not (result.stdout or '').strip():
+        return None
+    try:
+        item = json.loads(result.stdout)
+    except ValueError:
+        return None
+    return item if isinstance(item, dict) else None
+
+
+def current_addon_params(tekton_config):
+    """spec.addon.params of a TektonConfig as the list it holds, or None."""
+    params = (((tekton_config or {}).get('spec') or {}).get('addon') or {}).get('params')
+    return params if isinstance(params, list) else None
+
+
+def addon_params(tekton_config):
+    """spec.addon.params of a TektonConfig as a name -> value mapping."""
+    return {p.get('name'): p.get('value') for p in current_addon_params(tekton_config) or []
+            if isinstance(p, dict) and isinstance(p.get('name'), str)}
+
+
+def _conditions(item):
+    return [c for c in ((item or {}).get('status') or {}).get('conditions') or [] if isinstance(c, dict)]
+
+
+def tekton_config_is_ready(tekton_config):
+    return any(c.get('type') == 'Ready' and c.get('status') == 'True' for c in _conditions(tekton_config))
+
+
+def templates_addon_failing(run, kubectl, tekton_config):
+    """Read-only: the deadlock of #1394. TektonConfig config is not Ready
+    and a pipelines template TektonInstallerSet (addon-*-pipelinestemplate-*)
+    has Ready False with a refusal (TEMPLATES_REFUSAL_MARKERS), such as the
+    webhook's "resolver params requires enable-api-fields ... but it is
+    stable". A templates installer set that is still installing is not
+    failing. TektonInstallerSets are read best effort: an identity that
+    cannot list them (the installer service account holds only get on
+    TektonConfig) never sees the deadlock."""
+    if tekton_config is None or tekton_config_is_ready(tekton_config):
+        return False
+    result = run(kubectl + ['get', TEKTON_INSTALLER_SET, '-o', 'json'], capture_output=True, check=False)
+    if result.returncode != 0 or not (result.stdout or '').strip():
+        return False
+    try:
+        items = json.loads(result.stdout).get('items') or []
+    except (ValueError, AttributeError):
+        return False
+    for item in items:
+        name = ((item or {}).get('metadata') or {}).get('name') or ''
+        if TEMPLATES_INSTALLER_SET not in name:
+            continue
+        for c in _conditions(item):
+            message = str(c.get('message') or '').lower()
+            if c.get('type') == 'Ready' and c.get('status') == 'False' and any(m in message for m in TEMPLATES_REFUSAL_MARKERS):
+                return True
+    return False
+
+
+def tekton_config_addon_gap(run, kubectl):
+    """Read-only: 'configuration TektonConfig config addon
+    (pipelineTemplates)' only when the templates addon is on and actually
+    blocks TektonConfig (templates_addon_failing); None otherwise, also when
+    TektonConfig cannot be read. An installation whose templates install
+    keeps its readiness: the addon is then informational (openshift up
+    status)."""
+    tekton_config = read_tekton_config(run, kubectl)
+    if tekton_config is None or addon_params(tekton_config).get('pipelineTemplates') == 'false':
+        return None
+    if templates_addon_failing(run, kubectl, tekton_config):
+        return 'configuration TektonConfig ' + TEKTON_CONFIG_NAME + ' addon (pipelineTemplates)'
+    return None
 
 
 def openshift_pipelines_preflight(run, kubectl, lock=None, config=None, kubeconfig=None, context=None):
@@ -911,7 +1012,8 @@ def openshift_pipelines_preflight(run, kubectl, lock=None, config=None, kubeconf
     if gaps:
         fix = ''
         if any(g.startswith('configuration ') for g in gaps):
-            fix = ('. Set the reviewed configuration with: ' + tekton_config_command(config, kubeconfig, context)
+            addon = current_addon_params(read_tekton_config(run, kubectl))
+            fix = ('. Set the reviewed configuration with: ' + tekton_config_command(config, kubeconfig, context, addon)
                    + ' (or rerun with --configure-openshift-pipelines). ' + TEKTON_CONFIG_WARNING)
         raise ValueError('OpenShift Pipelines is missing or not hardened; install the operator and set its '
                          'TektonConfig (docs/operations/openshift.md#tekton-ci-on-openshift): ' + '; '.join(gaps) + fix)
@@ -928,13 +1030,49 @@ def openshift_pipelines_preflight(run, kubectl, lock=None, config=None, kubeconf
 TEKTON_CONFIG = 'tektonconfig.operator.tekton.dev'
 TEKTON_CONFIG_NAME = 'config'
 CONFIGURE_ATTEMPTS = 30
+# spec.addon.params of the reviewed patch (#1394). ai-sdlc does not use the
+# console pipeline templates, and from OpenShift Pipelines 1.25 they use
+# resolver params, which the reviewed enable-api-fields stable refuses: the
+# templates addon then never installs and TektonConfig is never Ready.
+TEKTON_INSTALLER_SET = 'tektoninstallersets.operator.tekton.dev'
+# The pipelines templates installer set of the addon, and the messages that
+# mark it refused rather than still installing (templates_addon_failing).
+TEMPLATES_INSTALLER_SET = 'pipelinestemplate'
+TEMPLATES_REFUSAL_MARKERS = ('enable-api-fields', 'denied the request')
 
 
-def openshift_tekton_config_patch(config=None):
+def sanitized_line(text, limit=300):
+    """A kubectl message for an error: printable characters only, whitespace
+    collapsed, at most limit characters."""
+    text = ' '.join(''.join(ch if ch.isprintable() else ' ' for ch in str(text or '')).split())
+    return text if len(text) <= limit else text[:limit - 3] + '...'
+
+
+def openshift_addon_params(current=None):
+    """spec.addon.params for the reviewed patch, read-modify-write: the
+    TektonConfig's current list (a JSON merge patch replaces a list
+    wholesale) with pipelineTemplates set to "false", or appended, and every
+    other entry kept exactly as it is, so a release's own parameters (such
+    as clusterTasks on OpenShift Pipelines 1.17, whose webhook refuses
+    unknown names) stay valid. Without a current list (absent, or the
+    TektonConfig unknown or unreadable): only pipelineTemplates; the
+    operator defaults the rest."""
+    entries, found = copy.deepcopy(list(current or [])), False
+    for entry in entries:
+        if isinstance(entry, dict) and entry.get('name') == 'pipelineTemplates':
+            entry['value'], found = 'false', True
+    if not found:
+        entries.append({'name': 'pipelineTemplates', 'value': 'false'})
+    return entries
+
+
+def openshift_tekton_config_patch(config=None, addon=None):
     """The TektonConfig merge patch that sets exactly the reviewed Tekton
-    configuration (configuration.json) in the operator's ConfigMaps."""
+    configuration (configuration.json) in the operator's ConfigMaps, and
+    turns off the console pipeline templates addon: addon is the
+    TektonConfig's current spec.addon.params (openshift_addon_params)."""
     config = config or configuration()[0]
-    return {'spec': {'pipeline': {'options': {'configMaps': {
+    return {'spec': {'addon': {'params': openshift_addon_params(addon)}, 'pipeline': {'options': {'configMaps': {
         name.split('/', 1)[1]: {'data': dict(data)} for name, data in openshift_configuration(config).items()}}}}}
 
 
@@ -942,14 +1080,18 @@ def openshift_tekton_config_patch(config=None):
 TEKTON_CONFIG_WARNING = (
     'The TektonConfig patch is cluster-wide: it refuses inline specifications (Pipelines-as-Code and other inline '
     'PipelineRuns), disables the cluster, bundles, git, http and hub resolvers, disables credential initialization '
-    '(git and registry credentials from ServiceAccount-annotated Secrets) and makes the root filesystem of every '
-    'TaskRun container read-only. Apply it only on a cluster dedicated to ai-sdlc, such as a disposable beta cluster.')
+    '(git and registry credentials from ServiceAccount-annotated Secrets), makes the root filesystem of every '
+    'TaskRun container read-only and turns off the OpenShift console pipeline templates addon (addon.params '
+    'pipelineTemplates false; every other addon param is kept). Apply it only on a cluster dedicated to ai-sdlc, '
+    'such as a disposable beta cluster.')
 
 
-def tekton_config_command(config=None, kubeconfig=None, context=None):
+def tekton_config_command(config=None, kubeconfig=None, context=None, addon=None):
     """The exact command the administrator runs to apply the patch, against
-    the installation's kubeconfig and context (placeholders when unknown)."""
-    patch = json.dumps(openshift_tekton_config_patch(config), sort_keys=True, separators=(',', ':'))
+    the installation's kubeconfig and context (placeholders when unknown).
+    addon: the TektonConfig's current spec.addon.params (None offline, or
+    when it cannot be read: only pipelineTemplates is written)."""
+    patch = json.dumps(openshift_tekton_config_patch(config, addon), sort_keys=True, separators=(',', ':'))
     return ' '.join(['oc', '--kubeconfig', shlex.quote(str(kubeconfig)) if kubeconfig else 'KUBECONFIG',
                      '--context', shlex.quote(context) if context else 'CONTEXT',
                      'patch', TEKTON_CONFIG, TEKTON_CONFIG_NAME, '--type', 'merge', '-p', shlex.quote(patch)])
@@ -972,18 +1114,45 @@ def configure_openshift_pipelines(run, kubectl, lock=None, config=None, attempts
     if operator:
         raise ValueError('OpenShift Pipelines is not installed or not ready; install the operator first '
                          '(docs/operations/openshift.md#olm-prerequisites), nothing was changed: ' + '; '.join(operator))
-    found = run(kubectl + ['get', TEKTON_CONFIG, TEKTON_CONFIG_NAME, '--ignore-not-found', '-o', 'name'],
-                capture_output=True, check=False)
-    if found.returncode != 0 or not found.stdout.strip():
-        raise ValueError('The OpenShift Pipelines TektonConfig "' + TEKTON_CONFIG_NAME + '" does not exist; nothing was changed')
-    run(kubectl + ['patch', TEKTON_CONFIG, TEKTON_CONFIG_NAME, '--type', 'merge', '-p',
-                   json.dumps(openshift_tekton_config_patch(config), sort_keys=True, separators=(',', ':'))],
-        capture_output=True)
+    found = read_tekton_config(run, kubectl)
+    if found is None:
+        raise ValueError('The OpenShift Pipelines TektonConfig "' + TEKTON_CONFIG_NAME + '" does not exist or cannot be '
+                         'read; nothing was changed')
+    # The addon list is computed from this read: the read's resourceVersion
+    # makes a concurrent edit fail with 409 Conflict instead of being lost.
+    body = openshift_tekton_config_patch(config, current_addon_params(found))
+    version = (found.get('metadata') or {}).get('resourceVersion')
+    if version:
+        body['metadata'] = {'resourceVersion': version}
+    result = run(kubectl + ['patch', TEKTON_CONFIG, TEKTON_CONFIG_NAME, '--type', 'merge', '-p',
+                            json.dumps(body, sort_keys=True, separators=(',', ':'))], capture_output=True, check=False)
+    if result.returncode != 0:
+        error = (getattr(result, 'stderr', '') or '').strip()
+        lines = error.splitlines()
+        reason = sanitized_line(lines[-1] if lines else 'no detail')
+        if 'Conflict' in error or 'the object has been modified' in error:
+            raise ValueError('TektonConfig "' + TEKTON_CONFIG_NAME + '" changed after it was read (409 Conflict: '
+                             + reason + '); nothing was patched, rerun to patch the current object')
+        raise ValueError('Cannot patch TektonConfig "' + TEKTON_CONFIG_NAME + '" (kubectl exit %d): %s'
+                         % (result.returncode, reason))
+    # The addon gap clears as soon as spec holds pipelineTemplates false; the
+    # operator's reconcile shows in TektonConfig status, so an addon patch
+    # also waits for Ready, within the same attempts, and reports it.
+    addon = any(g.startswith('configuration TektonConfig ') for g in gaps)
     for attempt in range(attempts):
         sleep(4)
         gaps = openshift_pipelines_gaps(run, kubectl, lock, config)
-        if not gaps:
+        if gaps:
+            continue
+        if not addon:
             return {'patched': True, 'reconcileChecks': attempt + 1}
+        if tekton_config_is_ready(read_tekton_config(run, kubectl)):
+            return {'patched': True, 'reconcileChecks': attempt + 1, 'tektonConfigReady': True}
+    if not gaps and addon:
+        # spec is reconciled into the ConfigMaps, but TektonConfig is not
+        # Ready yet: reported, not claimed. openshift up's readiness wait
+        # (wait_tekton_config) and status verify it.
+        return {'patched': True, 'reconcileChecks': attempts, 'tektonConfigReady': False}
     raise ValueError('The OpenShift Pipelines operator did not reconcile the reviewed configuration: ' + '; '.join(gaps))
 
 
@@ -1375,6 +1544,10 @@ def oc_command(kubeconfig=None, context=None):
 # preflight retries this long, this often, until this many consecutive
 # reviews show an administrator group (a stale instance can answer next).
 ADMIN_IDENTITY_RETRY_SECONDS = 600  # as openshift up's wait (#1246)
+# No review has shown the Group after this long: the cluster does not
+# resolve Group objects (external OIDC), which never converges, so the
+# preflight refuses early, as openshift up does (#1245).
+ADMIN_IDENTITY_UNSEEN_SECONDS = 180
 ADMIN_IDENTITY_POLL_SECONDS = 5
 ADMIN_IDENTITY_CONFIRMATIONS = 3
 
@@ -1411,7 +1584,9 @@ def require_admin_identity(run, kubectl, admin_groups=None, kubeconfig=None, con
     When the review shows none but a selected --admin-group Group exists
     and lists the user (membership the API server does not report yet,
     #1195), the review is retried for a bounded window until
-    ADMIN_IDENTITY_CONFIRMATIONS consecutive reviews show it; otherwise the
+    ADMIN_IDENTITY_CONFIRMATIONS consecutive reviews show it; a review
+    that never shows it within ADMIN_IDENTITY_UNSEEN_SECONDS is refused
+    early (external OIDC, as openshift up's wait), and otherwise the
     refusal is immediate. A selected administrator service account user
     (--admin-user, #1205) is covered by its user name alone."""
     administrators = openshift_admin_groups(admin_groups)
@@ -1423,20 +1598,29 @@ def require_admin_identity(run, kubectl, admin_groups=None, kubeconfig=None, con
     listing = _groups_listing(run, kubectl, extra_admin_groups(admin_groups), username) if not covered else []
     if listing:
         sleep, clock = sleep or time.sleep, clock or time.monotonic
-        deadline, streak = clock() + ADMIN_IDENTITY_RETRY_SECONDS, 0
+        started = clock()
+        deadline = started + ADMIN_IDENTITY_RETRY_SECONDS
+        # As openshift up's wait: no review showing the Group at all within
+        # the unseen bound means the cluster does not resolve Group objects
+        # (external OIDC), which never converges, so refuse early.
+        unseen = started + min(ADMIN_IDENTITY_UNSEEN_SECONDS, ADMIN_IDENTITY_RETRY_SECONDS)
+        streak, seen = 0, False
         while streak < ADMIN_IDENTITY_CONFIRMATIONS:
-            if clock() >= deadline:
+            if clock() >= deadline or (not seen and clock() >= unseen):
                 break
             sleep(ADMIN_IDENTITY_POLL_SECONDS)
             username, groups = whoami(run, kubectl)
             covered = sorted(set(groups) & set(administrators))
+            seen = seen or bool(covered)
             streak = streak + 1 if covered else 0
         if streak < ADMIN_IDENTITY_CONFIRMATIONS:
             covered = []
+            window = ADMIN_IDENTITY_RETRY_SECONDS if seen else min(ADMIN_IDENTITY_UNSEEN_SECONDS,
+                                                                   ADMIN_IDENTITY_RETRY_SECONDS)
             pending = (' Group ' + ', '.join(listing) + ' lists ' + json.dumps(username) + ', but %d consecutive reviews '
                        'did not show it within %d s (the cluster may authenticate this identity without OpenShift Group '
                        'objects, such as external OIDC; select a group of its token).' % (
-                           ADMIN_IDENTITY_CONFIRMATIONS, ADMIN_IDENTITY_RETRY_SECONDS))
+                           ADMIN_IDENTITY_CONFIRMATIONS, window))
     if not covered:
         extra = extra_admin_groups(admin_groups)
         group = extra[0] if extra else UP_ADMIN_GROUP

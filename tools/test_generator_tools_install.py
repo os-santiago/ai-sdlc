@@ -163,6 +163,34 @@ class GeneratorToolsInstallTests(unittest.TestCase):
                 install.main(full + ['--generation-tool-calls', '4', '--generation-tool-seconds', '541'])
             self.assertEqual(rendered, [])
 
+    def test_a_rotation_run_repeats_the_installed_budget_for_a_manifest_without_tools(self):
+        """#1689: repository rotate's installer run (--rotation-intent)
+        repeats the installed budget for a target whose manifest offers no
+        tool; every other run still needs tekton.tools. The run reaches the
+        tool cache (the first step after option checks), and local_gate binds
+        --rotation-intent to the live intent before any cluster effect."""
+        with tempfile.TemporaryDirectory() as directory:
+            manifest = json.loads(MANIFEST.read_text())
+            without_tekton = Path(directory) / 'plain.json'
+            without_tekton.write_text(json.dumps({k: v for k, v in manifest.items() if k != 'tekton'}))
+            argv = ['plan', '--profile', 'verification', '--tekton-ci', '--project-manifest', str(without_tekton),
+                    '--repository', REPOSITORY, '--generation-tool-calls', '4', '--generation-tool-seconds', '600',
+                    '--generation-seconds', '900']
+
+            class Reached(Exception):
+                pass
+            with patch.object(install, 'tools', side_effect=Reached) as tools:
+                with self.assertRaisesRegex(ValueError, 'tekton.tools entry on maven-build-test'):
+                    install.main(argv)
+                tools.assert_not_called()
+                with self.assertRaises(Reached):
+                    install.main(argv + ['--rotation-intent', 'f' * 64])
+                # The other tool checks still apply under a rotation.
+                with self.assertRaisesRegex(ValueError, 'requires --tekton-ci'):
+                    install.main([a for a in argv if a != '--tekton-ci'] + ['--rotation-intent', 'f' * 64])
+                with self.assertRaisesRegex(ValueError, 'requires --project-manifest'):
+                    install.main(argv[:4] + argv[6:] + ['--rotation-intent', 'f' * 64])
+
     def test_reinstall_keeps_the_recorded_tool_budget(self):
         recorded = candidate_install.apply_generation_tools(self.values(), 4, 300)
         default = self.values()

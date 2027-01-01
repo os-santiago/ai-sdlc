@@ -15,8 +15,11 @@ import (
 	"time"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/engine"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/enginetelemetry"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/generatortools"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/modelmailbox"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/syntaxgate"
+	"golang.org/x/sys/unix"
 )
 
 const InputDirectory = "/var/run/ai-sdlc/assignment"
@@ -85,6 +88,18 @@ var gitDenyPaths = []string{"**/.git", "**/.git/**"}
 // clarity. A ShellOmitted generation also denies every command it is given.
 // Every generation denies the file tools Git metadata (gitDenyPaths).
 func SCCToolConfiguration(p Profile, toolchain *Toolchain, toolSpec *generatortools.Spec) []byte {
+	return sccRunConfiguration(p, toolchain, toolSpec, "")
+}
+
+// sccRunConfiguration is SCCToolConfiguration as SCC reads it for one run:
+// with a non-empty baseline, the tools server's entry also sets
+// generatortools.BaselineCommitEnv to the baseline commit the launcher
+// resolved before SCC started (issue #894). SCC spawns MCP servers with its
+// scrubbed base environment plus only the entry's env (sc-agent-cli
+// src/mcp/client.ts at the pinned revision), so a variable set in SCC's own
+// environment never reaches the server; run_shell children never see the
+// entry's env.
+func sccRunConfiguration(p Profile, toolchain *Toolchain, toolSpec *generatortools.Spec, baseline string) []byte {
 	tools := []string{"read_file", "list_dir", "search_text", "memory_read", "write_file", "edit_file", ShellTool, "git", "memory_write", "code_query", "repo_probe"}
 	if p.Version == ReviewProfileVersion {
 		tools = []string{"read_file", "list_dir", "search_text", "code_query"}
@@ -118,11 +133,15 @@ func SCCToolConfiguration(p Profile, toolchain *Toolchain, toolSpec *generatorto
 		spec, _ := json.Marshal(toolSpec)
 		// The server exits once SCC writes its summary (generatortools.WatchDone):
 		// SCC itself never stops it, and would not exit while it runs.
-		config["mcp"] = map[string]any{"servers": map[string]any{ToolServerName: map[string]any{
+		server := map[string]any{
 			"command":   "/executor",
 			"args":      []string{"tools-mcp", "--spec", string(spec), "--wait-seconds", fmt.Sprint(p.Tools.Seconds), "--done-file", SummaryFile(WorkspaceDirectory)},
 			"timeoutMs": (p.Tools.Seconds + 30) * 1000,
-		}}}
+		}
+		if baseline != "" {
+			server["env"] = map[string]string{generatortools.BaselineCommitEnv: baseline}
+		}
+		config["mcp"] = map[string]any{"servers": map[string]any{ToolServerName: server}}
 	}
 	if p.Version != ReviewProfileVersion {
 		// Toolchain variables reach run_shell children the same way; PATH,
@@ -249,9 +268,13 @@ func Run(ctx context.Context, assignmentDigest string) int {
 			return 1
 		}
 	}
+	// The baseline commit is resolved here, before SCC starts, and passed to
+	// every trusted git call: the generation's Git directory and its refs are
+	// generator-writable once the generation has a shell (issue #894).
+	baseline := ""
 	baselineCtx, stopBaseline := context.WithTimeout(ctx, BaselineBound)
 	if p.Version != ReviewProfileVersion {
-		err = InitializeBaseline(baselineCtx, WorkspaceDirectory, "/opt/ai-sdlc/empty-git-template")
+		baseline, err = InitializeBaseline(baselineCtx, WorkspaceDirectory, "/opt/ai-sdlc/empty-git-template")
 	}
 	stopBaseline()
 	if err != nil {
@@ -266,6 +289,18 @@ func Run(ctx context.Context, assignmentDigest string) int {
 	if os.WriteFile(prompt, []byte(launchPrompt(a, policy, p)), 0600) != nil {
 		return 1
 	}
+	// SCC reads the configuration verified above from a sealed anonymous
+	// file it inherits on a fixed descriptor (issue #1330): the projected
+	// ConfigMap file is world-readable, and any writable-directory copy a
+	// same-UID process could swap between verification and read. The
+	// descriptor is prepared now and re-sealed before every run
+	// (runGeneration), so a continuation never reads a changed copy. The
+	// copy is the verified configuration plus the resolved baseline commit
+	// for the tools server (sccRunConfiguration).
+	sccConfig := &configCopy{want: sccRunConfiguration(p, a.Toolchain, a.Tools, baseline)}
+	if sccConfig.refresh() != nil {
+		return 1
+	}
 	if a.Toolchain != nil && prepareToolchain(ToolchainDirectory, ScratchDirectory, a.Toolchain) != nil {
 		return 1
 	}
@@ -278,13 +313,35 @@ func Run(ctx context.Context, assignmentDigest string) int {
 	}
 	started := time.Now()
 	tail := &stderrTail{}
-	stop := Stop{StopVersion, start.PodUID, assignmentDigest}
+	stop := ends{stop: Stop{StopVersion, start.PodUID, assignmentDigest}, config: sccConfig}
+	if p.Version == ProfileVersion {
+		stop.telemetry = &telemetryRuns{}
+	}
+	if calls := CallLimit(a); calls > 0 {
+		stop.calls = CallBudget{CallBudgetVersion, start.PodUID, calls}
+	}
 	end := runGeneration(runCtx, p, stop, env, args, tail)
+	// The scope check (issue #1296): a clean exit whose candidate is
+	// outside the publication scope continues once while the generation's
+	// budgets allow. It runs before the build check, so the change it
+	// reverts or consolidates is built before handoff; the build check
+	// counts its steps and run (priorSteps, priorRuns).
+	priorSteps, priorRuns := 0, 0
+	if end.err == nil && !end.byCallBudget && scopeCheckApplies(a, p) {
+		end, priorSteps, priorRuns = scopeChecked(ctx, runCtx, a, p, stop, env, prompt, started, tail, end, baseline)
+	}
 	// The build check (issue #1097): a clean exit with an unbuilt final edit
 	// continues while the generation's budgets allow, and is labeled
 	// otherwise. Every other exit of the first run is returned as before.
-	if end.err == nil && p.Version == ProfileVersion && ToolsEnabled(p, a.Tools) {
-		end = buildChecked(ctx, runCtx, a, p, stop, env, prompt, started, tail, end)
+	if end.err == nil && !end.byCallBudget && p.Version == ProfileVersion && ToolsEnabled(p, a.Tools) {
+		end = buildChecked(ctx, runCtx, a, p, stop, env, prompt, started, tail, end, priorSteps, priorRuns, baseline)
+	}
+	// The syntax gate (issue #1831): a clean exit whose candidate holds a
+	// changed file that does not parse continues, at most MaxSyntaxNudges
+	// times, while the generation's budgets allow. It runs after the build
+	// check, on the generation's final edit; the final gate below decides.
+	if end.err == nil && !end.byCallBudget && !end.salvage && p.Version == ProfileVersion {
+		end = syntaxChecked(ctx, runCtx, a, p, stop, env, prompt, started, tail, end, baseline)
 	}
 	label, err := end.label, end.err
 	// SCC's original termination, for the operator log only (issue #1030):
@@ -299,13 +356,44 @@ func Run(ctx context.Context, assignmentDigest string) int {
 	// SCC measures its time budget on the wall clock; the monotonic reading
 	// stops during a host suspend, and the wall clock can be stepped. Both
 	// are kept and the classification uses the larger.
+	// A run whose configuration copy could not be rewritten never ran; the
+	// generation fails closed, never salvaged or exported.
+	if sccConfig.refused {
+		return 1
+	}
 	monotonic, wall := time.Since(started), time.Now().Round(0).Sub(started.Round(0))
 	code := launcherExit(a, p, end, runCtx.Err() != nil, monotonic, wall)
-	// The export holds only what build_test and the build check see (issue
-	// #1099): ignored files the baseline lacks are removed before an
-	// exported exit. Generations without tools keep their workspace as is.
-	if p.Version == ProfileVersion && ToolsEnabled(p, a.Tools) {
-		code = alignExport(ctx, WorkspaceDirectory, code)
+	// The export holds only what build_test, the build check and the
+	// syntax gate see (issues #1099 and #1831): ignored files the baseline
+	// lacks are removed before an exported exit, with or without generator
+	// tools, so the syntax gate's listing (which follows the ignore rules)
+	// is exactly the export.
+	if p.Version == ProfileVersion {
+		code = alignExport(ctx, WorkspaceDirectory, code, baseline)
+	}
+	// The final syntax gate (issue #1831), on the export as aligned: an
+	// exported exit whose candidate still holds an unparseable changed file
+	// exits SyntaxInvalidExitCode, or the budget's own syntax-refused code
+	// when a launcher budget ended the generation (issue #1865), which the
+	// controller never exports, so it never reaches verification. The
+	// termination message names the first such file and line for the
+	// operator.
+	if p.Version == ProfileVersion {
+		var finding *syntaxgate.Finding
+		if code, finding = syntaxGateExit(ctx, WorkspaceDirectory, code, baseline); finding != nil {
+			if ValidSyntaxLocation(finding.Path, finding.Line) {
+				termination.SyntaxPath, termination.SyntaxLine = finding.Path, finding.Line
+			}
+			writeSCCTermination(termination)
+		}
+	}
+	// Every run's engine self-report (issue #1670), for the controller to
+	// read after the worker terminated (workspace-transfer engine-telemetry).
+	// Collected only now, after the exit code was decided on the launcher's
+	// own clocks: the self-report's collection never delays a decision or
+	// enters a measurement. Best effort.
+	if stop.telemetry != nil {
+		_ = enginetelemetry.WriteRecord(stateDirectory, stop.telemetry.record())
 	}
 	return code
 }
@@ -315,7 +403,8 @@ func Run(ctx context.Context, assignmentDigest string) int {
 // the generation's elapsed time on both clocks.
 func launcherExit(a Assignment, p Profile, end sccRun, runEnded bool, monotonic, wall time.Duration) int {
 	err, byStop := end.err, end.byStop
-	if err == nil {
+	spent := end.byCallBudget && !byStop
+	if err == nil && !spent {
 		if p.Version == ReviewProfileVersion && VerifySource(WorkspaceDirectory, a) != nil {
 			return 1
 		}
@@ -328,6 +417,14 @@ func launcherExit(a Assignment, p Profile, end sccRun, runEnded bool, monotonic,
 	// generation ended on a failed model call, not on an error of its own.
 	if stoppedOnRequest(byStop, err, runEnded) {
 		return ModelFailureExitCode
+	}
+	// The mailbox refused a call beyond the generation's call allocation
+	// (CallBudget, #957): it ended between steps, like SCC's budget exit
+	// 22, and is exported and classified the same way (the step budget, or
+	// the time budget at or after its deadline). A controller's stop above
+	// takes precedence.
+	if spent {
+		return budgetExitCode(p, monotonic, wall)
 	}
 	// A continuation that failed on its own, or that the run's own time
 	// cut, exports the earlier run's finished change, restored from its
@@ -360,22 +457,138 @@ func launcherExit(a Assignment, p Profile, end sccRun, runEnded bool, monotonic,
 type sccRun struct {
 	label  string
 	byStop bool
-	err    error
+	// byCallBudget: the mailbox ended the run at its call allocation
+	// (CallBudget).
+	byCallBudget bool
+	err          error
 	// unbuilt: the generation ended cleanly with an unbuilt final edit.
 	unbuilt bool
 	// salvage: a continuation failed on its own (continuationExit).
 	salvage bool
 }
 
+// ends are the markers that end a running generation from outside SCC: the
+// controller's stop after a failed model call (#1054) and, for a generation
+// with a call limit (CallLimit), the mailbox's call budget marker (#957).
+type ends struct {
+	stop  Stop
+	calls CallBudget
+	// config is SCC's verified configuration, sealed and re-sealed before
+	// every run (issue #1330). It travels with the markers because every
+	// run of the generation, continuations included, receives them.
+	config *configCopy
+	// telemetry collects every run's engine self-report (issue #1670) when
+	// it is not nil: generations only. Evaluation data, never a decision.
+	telemetry *telemetryRuns
+}
+
+// telemetryRuns are a generation's engine self-reports in run order. Each
+// run's collection ends in the background (its grace after SCC exited), so
+// the launcher never waits on one before deciding how the generation ended;
+// record waits for them all.
+type telemetryRuns struct {
+	pending []chan enginetelemetry.Run
+}
+
+func (t *telemetryRuns) add(run enginetelemetry.Run) {
+	c := make(chan enginetelemetry.Run, 1)
+	c <- run
+	t.pending = append(t.pending, c)
+}
+
+func (t *telemetryRuns) later() chan<- enginetelemetry.Run {
+	c := make(chan enginetelemetry.Run, 1)
+	t.pending = append(t.pending, c)
+	return c
+}
+
+// record waits for every run's collection, each bounded by its grace, and
+// returns them in run order.
+func (t *telemetryRuns) record() enginetelemetry.Record {
+	r := enginetelemetry.Record{Version: enginetelemetry.RecordVersion}
+	for _, c := range t.pending {
+		r.Add(<-c)
+	}
+	return r
+}
+
 // runGeneration runs SCC once with args. A generation can be stopped by the
-// controller after a failed model call (#1054): the watch kills SCC's process
-// group.
-func runGeneration(runCtx context.Context, p Profile, stop Stop, env, args []string, tail *stderrTail) sccRun {
+// controller after a failed model call (#1054), or ended by the mailbox at
+// its call allocation (#957): each watch kills SCC's process group.
+func runGeneration(runCtx context.Context, p Profile, stop ends, env, args []string, tail *stderrTail) sccRun {
+	// A run starts only after the verified bytes are sealed into a fresh
+	// anonymous file, whose descriptor the child inherits: there is no
+	// configuration path a same-UID process could swap or rewrite.
+	if err := stop.config.refresh(); err != nil {
+		return sccRun{label: "config", err: err}
+	}
 	sccCtx, stopSCC := context.WithCancel(runCtx)
 	defer stopSCC()
-	stopped := watchStop(sccCtx, p, stop, stopSCC)
-	label, err := runObserved(sccCtx, "/usr/local/bin/scc", WorkspaceDirectory+"/repository", env, args, tail)
-	return sccRun{label: label, byStop: stopped(), err: err}
+	stopped := watchStop(sccCtx, p, stop.stop, stopSCC)
+	spent := watchCallBudget(sccCtx, p, stop.calls, stopSCC)
+	label, err := runTelemetered(sccCtx, "/usr/local/bin/scc", WorkspaceDirectory+"/repository", env, args, stop.config.file, tail, stop.telemetry)
+	byStop, byCallBudget := collectEnds(p, stop, stopped, spent)
+	return sccRun{label: label, byStop: byStop, byCallBudget: byCallBudget, err: err}
+}
+
+// TelemetryDescriptor is SCC's descriptor for the run summary v2 (issue
+// #1670): ExtraFiles' second entry, after the configuration on descriptor 3
+// (sccConfigEnvPath), which SCC refuses to share with telemetry.
+const TelemetryDescriptor = 4
+
+// runTelemetered runs SCC like runObserved with config as descriptor 3. When
+// record is not nil it also hands SCC the write end of a fresh pipe as
+// TelemetryDescriptor, named by --telemetry-fd, reads the pipe while SCC
+// runs and for at most enginetelemetry.DefaultGrace after it exits, and adds
+// the run's self-report, judged against the launcher's own observation of
+// the process (enginetelemetry.Evaluate), to record. The pipe's read end
+// never reaches SCC (os.Pipe descriptors are close-on-exec and only the
+// write end, which is write-only, is in ExtraFiles), and the launcher closes
+// its copy of the write end once SCC started, so SCC's exit ends every write
+// end the launcher granted. Nothing about the run's outcome depends on the
+// self-report: a pipe that cannot be created runs SCC without it.
+func runTelemetered(ctx context.Context, binary, dir string, env, args []string, config *os.File, tail io.Writer, runs *telemetryRuns) (string, error) {
+	if runs == nil {
+		return runObserved(ctx, binary, dir, env, args, []*os.File{config}, tail)
+	}
+	r, w, err := os.Pipe()
+	if err != nil {
+		end, err := runObservedEnd(ctx, binary, dir, env, args, []*os.File{config}, tail, nil)
+		runs.add(enginetelemetry.Evaluate(enginetelemetry.Read{Failed: true}, observation(end, 0)))
+		return end.label, err
+	}
+	collector := enginetelemetry.Collect(r)
+	args = append(slices.Clone(args), "--telemetry-fd", strconv.Itoa(TelemetryDescriptor))
+	begun := time.Now()
+	end, runErr := runObservedEnd(ctx, binary, dir, env, args, []*os.File{config, w}, tail, func() { _ = w.Close() })
+	elapsed := max(time.Since(begun), time.Now().Round(0).Sub(begun.Round(0)))
+	_ = w.Close() // SCC never started: close it here instead.
+	// The collection's grace runs in the background: SCC's end returns now.
+	result := runs.later()
+	go func() {
+		result <- enginetelemetry.Evaluate(collector.Finish(enginetelemetry.DefaultGrace), observation(end, elapsed))
+	}()
+	return end.label, runErr
+}
+
+// observation is the launcher's own observation of an SCC process for the
+// self-report's cross-check.
+func observation(end processEnd, elapsed time.Duration) enginetelemetry.Observation {
+	code, exited := end.exited()
+	return enginetelemetry.Observation{Started: end.started, Exited: exited, ExitCode: code, Elapsed: elapsed}
+}
+
+// collectEnds ends both watches once SCC has ended and reports which markers
+// ended the run. The controller's stop always wins: when the call budget
+// watch killed SCC, the stop marker may already be present while its own
+// watch, cancelled by that kill, never read it, so the exact stop marker is
+// checked again before the run is classified as a call budget end.
+func collectEnds(p Profile, stop ends, stopped, spent func() bool) (byStop, byCallBudget bool) {
+	byStop, byCallBudget = stopped(), spent()
+	if byCallBudget && !byStop && p.Version == ProfileVersion {
+		byStop = stopPresent(stopDirectory, stop.stop)
+	}
+	return byStop, byCallBudget
 }
 
 // buildChecked runs the build check after a clean SCC exit (build_check.go):
@@ -387,14 +600,25 @@ func runGeneration(runCtx context.Context, p Profile, stop Stop, env, args []str
 // the run's own time cuts (runCtx), gets that candidate restored, within the
 // launcher's own bound (ctx), and is salvaged. It returns the last run's end,
 // unbuilt when the generation still ends cleanly with such an edit.
-func buildChecked(ctx, runCtx context.Context, a Assignment, p Profile, stop Stop, env []string, prompt string, started time.Time, tail *stderrTail, end sccRun) sccRun {
-	diff := generatortools.GitCandidate("/usr/bin/git", WorkspaceDirectory+"/git", WorkspaceDirectory+"/repository", WorkspaceDirectory+"/tmp")
-	summary := SummaryFile(WorkspaceDirectory)
-	usedSteps, readable := 0, true
+// priorSteps and priorRuns are the steps and runs of a scope check
+// continuation before it (scopeChecked), 0 when none ran: the build check's
+// continuations stay within the steps the first run was given.
+func buildChecked(ctx, runCtx context.Context, a Assignment, p Profile, stop ends, env []string, prompt string, started time.Time, tail *stderrTail, end sccRun, priorSteps, priorRuns int, baseline string) sccRun {
+	run := func(args []string) sccRun { return runGeneration(runCtx, p, stop, env, args, tail) }
+	return buildCheck(ctx, runCtx, WorkspaceDirectory, a, p, prompt, started, end, priorSteps, priorRuns, run, baseline)
+}
+
+// buildCheck is buildChecked on the workspace under parent, with each
+// continuation started by run. baseline is the baseline commit's object id,
+// resolved before the generation ran.
+func buildCheck(ctx, runCtx context.Context, parent string, a Assignment, p Profile, prompt string, started time.Time, end sccRun, priorSteps, priorRuns int, run func(args []string) sccRun, baseline string) sccRun {
+	diff := generatortools.GitCandidate("/usr/bin/git", parent+"/git", parent+"/repository", parent+"/tmp", baseline)
+	summary := SummaryFile(parent)
+	usedSteps, readable := priorSteps, true
 	for n := 0; ; n++ {
 		steps, ok := summarySteps(summary)
 		usedSteps, readable = usedSteps+steps, readable && ok
-		records, _ := generatortools.ReadBuildRecords(generatortools.BuildRecordFile(WorkspaceDirectory))
+		records, _ := generatortools.ReadBuildRecords(generatortools.BuildRecordFile(parent))
 		current, diffErr := diff(runCtx)
 		if errors.Is(diffErr, generatortools.ErrGitAttributes) {
 			// The generation planted Git attributes the check cannot
@@ -406,26 +630,32 @@ func buildChecked(ctx, runCtx context.Context, a Assignment, p Profile, stop Sto
 		if err != nil || len(modules) == 0 {
 			return end
 		}
-		plan, fits := buildNudge(p, n, n+1, usedSteps, len(records), time.Since(started))
+		plan, fits := buildNudge(p, n, priorRuns+n+1, usedSteps, len(records), time.Since(started))
 		if !readable || !fits {
 			end.unbuilt = true
 			return end
 		}
 		original, err := os.ReadFile(prompt)
-		continued := fmt.Sprintf("%s/run/prompt-build-check-%d.md", WorkspaceDirectory, n+1)
+		continued := fmt.Sprintf("%s/run/prompt-build-check-%d.md", parent, n+1)
 		if err != nil || os.WriteFile(continued, append(original, BuildCheckNote(modules)...), 0600) != nil {
 			end.unbuilt = true
 			return end
 		}
-		finished, err := snapshotWorkspace(runCtx, WorkspaceDirectory)
+		finished, err := snapshotWorkspace(runCtx, parent, baseline)
 		// The snapshot takes time of its own: the continuation's budget is
 		// measured again after it.
-		plan, fits = buildNudge(p, n, n+1, usedSteps, len(records), time.Since(started))
-		if err != nil || !fits || os.Rename(summary, fmt.Sprintf("%s/run/summary-%d.json", WorkspaceDirectory, n)) != nil {
+		plan, fits = buildNudge(p, n, priorRuns+n+1, usedSteps, len(records), time.Since(started))
+		if err != nil || !fits || os.Rename(summary, fmt.Sprintf("%s/run/summary-%d.json", parent, n)) != nil {
 			end.unbuilt = true
 			return end
 		}
-		end = runGeneration(runCtx, p, stop, env, continuationArguments(p, continued, plan), tail)
+		end = run(continuationArgumentsAt(p, parent, continued, plan))
+		if end.byCallBudget && !end.byStop {
+			// The continuation spent the generation's call allocation:
+			// it ended between steps, like SCC's budget exit 22, and the
+			// workspace holds what its completed steps wrote.
+			return end
+		}
 		if end.err != nil {
 			code := -1
 			var exit *exec.ExitError
@@ -438,7 +668,7 @@ func buildChecked(ctx, runCtx context.Context, a Assignment, p Profile, stop Sto
 				if end.salvage {
 					// Best effort: a restore that fails exports the
 					// workspace as it is, which verification decides.
-					_ = restoreWorkspace(ctx, WorkspaceDirectory, finished)
+					_ = restoreWorkspace(ctx, parent, finished)
 				}
 				return end
 			}
@@ -450,7 +680,13 @@ func buildChecked(ctx, runCtx context.Context, a Assignment, p Profile, stop Sto
 // continuationArguments are sccArguments for a continuation: its prompt and
 // the step and time budget buildNudge allowed.
 func continuationArguments(p Profile, prompt string, plan nudgePlan) []string {
-	args := sccArguments(p, prompt, WorkspaceDirectory)
+	return continuationArgumentsAt(p, WorkspaceDirectory, prompt, plan)
+}
+
+// continuationArgumentsAt is continuationArguments for the generation whose
+// state directory is stateDirectory.
+func continuationArgumentsAt(p Profile, stateDirectory, prompt string, plan nudgePlan) []string {
+	args := sccArguments(p, prompt, stateDirectory)
 	for i := 0; i+1 < len(args); i++ {
 		switch args[i] {
 		case "--max-seconds":
@@ -522,15 +758,14 @@ func writeSCCTermination(t SCCTermination) {
 // external review child must be authorized for its profile, and its
 // generation is cut by RepairGenerationSeconds: it ends CaptureSeconds before
 // the command expires, so a child whose expiry was cut still has time to
-// export. The durable derived ledger enforces a repair child's
-// RemainingCalls, and its step budget is clamped by StepsForCalls to fit
-// them, as is a first attempt's with ModelCalls (a work item budget that
-// keeps a repair reserve): each generation ends on its step budget, and is
-// exported, before its call allocation runs out. An external review round
-// keeps the profile's steps. Any other generation keeps its profile.
+// export. Every generation keeps the profile's step budget: a repair
+// child's signed RemainingCalls and a first attempt's ModelCalls (a work item
+// budget that keeps a repair reserve) are enforced by the mailbox instead
+// (CallLimit, #957), which ends the generation on its step budget, exported,
+// before the controller's ledger would refuse a call. Any other generation
+// keeps its profile.
 func generationProfile(a Assignment, p Profile, now time.Time) (Profile, bool) {
 	if a.Repair == nil && a.ExternalReview == nil {
-		p.MaxSteps = StepsForCalls(p.MaxSteps, a.ModelCalls)
 		return p, true
 	}
 	if p.Version != ProfileVersion || (a.Repair != nil && !RepairAllowed(a, p)) {
@@ -541,10 +776,82 @@ func generationProfile(a Assignment, p Profile, now time.Time) (Profile, bool) {
 		return Profile{}, false
 	}
 	p.MaxSeconds = seconds
-	if a.Repair != nil {
-		p.MaxSteps = StepsForCalls(p.MaxSteps, a.Repair.RemainingCalls)
-	}
 	return p, true
+}
+
+// sccConfigEnvPath names, inside SCC, the descriptor carrying the verified
+// configuration: the child's descriptor 3 is ExtraFiles' first entry. The
+// file is an anonymous, sealed memfd — it never had a filesystem path, so
+// SC_CONFIG_PATH is a /proc/self/fd link. SCC's loader opens and stats it
+// like any path (the link resolves to a deleted name outside the workspace,
+// which keeps the configuration at global scope) (issue #1330).
+const sccConfigEnvPath = "/proc/self/fd/3"
+
+// configCopy is SCC's verified configuration: the bytes it must hold, an
+// open descriptor of a sealed anonymous file holding exactly them, and
+// whether preparing that file failed.
+type configCopy struct {
+	want    []byte
+	file    *os.File
+	refused bool
+}
+
+var errConfigCopy = errors.New("SCC configuration descriptor unavailable")
+
+// sealedConfig returns an open descriptor of an anonymous file (memfd)
+// holding config, mode 0400, sealed against every change: F_SEAL_WRITE,
+// F_SEAL_SHRINK and F_SEAL_GROW fix its contents and size, F_SEAL_SEAL fixes
+// the seals. Unlike an unlinked regular file — whose inode a same-UID
+// process can still chmod and rewrite through /proc/<pid>/fd — a sealed
+// memfd's contents and size cannot be altered by any process, whatever
+// descriptor or link it finds. Seals do not cover metadata: a same-UID
+// process could still chmod the inode, which can deny a run but never
+// substitute the configuration (issue #1330). memfd sealing is a new
+// runtime dependency (kernel 3.17+; supported by gVisor); when it is
+// absent the refresh fails closed and no run starts.
+func sealedConfig(config []byte) (*os.File, error) {
+	fd, err := unix.MemfdCreate("scc-config", unix.MFD_CLOEXEC|unix.MFD_ALLOW_SEALING)
+	if err != nil {
+		return nil, err
+	}
+	f := os.NewFile(uintptr(fd), "scc-config")
+	if _, err = f.Write(config); err != nil {
+		f.Close()
+		return nil, err
+	}
+	if err = f.Chmod(0400); err != nil {
+		f.Close()
+		return nil, err
+	}
+	seals := unix.F_SEAL_SEAL | unix.F_SEAL_SHRINK | unix.F_SEAL_GROW | unix.F_SEAL_WRITE
+	if _, err = unix.FcntlInt(f.Fd(), unix.F_ADD_SEALS, seals); err != nil {
+		f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+
+// refresh replaces the copy with a freshly sealed file holding the verified
+// bytes. Any failure, or a missing copy description, marks the copy refused
+// and fails closed.
+func (c *configCopy) refresh() error {
+	if c == nil {
+		return errConfigCopy
+	}
+	if len(c.want) == 0 {
+		c.refused = true
+		return errConfigCopy
+	}
+	f, err := sealedConfig(c.want)
+	if err != nil {
+		c.refused = true
+		return errConfigCopy
+	}
+	if c.file != nil {
+		_ = c.file.Close()
+	}
+	c.file = f
+	return nil
 }
 
 // launchEnvironment is SCC's complete, explicit environment. With a
@@ -558,7 +865,7 @@ func launchEnvironment(p Profile, toolchain *Toolchain, stateDirectory string) [
 	}
 	env := []string{
 		"PATH=" + toolchain.SearchPath(), "HOME=" + stateDirectory + "/home", "TMPDIR=" + temporary, "LC_ALL=C.UTF-8", "NO_COLOR=1", "CI=1",
-		"SC_CONFIG_PATH=" + InputDirectory + "/scc-config.json", "SC_BASE_URL=http://127.0.0.1:8091/v1", "SC_MODEL=" + p.Model,
+		"SC_CONFIG_PATH=" + sccConfigEnvPath, "SC_BASE_URL=http://127.0.0.1:8091/v1", "SC_MODEL=" + p.Model,
 		"NODE_OPTIONS=--max-old-space-size=256", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_TERMINAL_PROMPT=0",
 		noBytecodeName + "=" + noBytecodeValue,
 	}
@@ -654,7 +961,7 @@ func sccArguments(p Profile, prompt, stateDirectory string) []string {
 
 // launchProfile parses the projected profile for an assignment and refuses,
 // before any workspace effect, a repair the profile does not allow
-// (RepairAllowed: review repair's maxRepairs 1, and for a verification repair
+// (RepairAllowed: review repair's maxRepairs 1 or the per-kind 2, and for a verification repair
 // its own opt-in and a fenceable failure summary).
 func launchProfile(a Assignment, profileRaw []byte) (Profile, error) {
 	p, err := parseWorkloadProfile(profileRaw, a.ProfileSHA256)

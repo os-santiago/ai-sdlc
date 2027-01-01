@@ -3,6 +3,7 @@ package deliveryflow
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -235,18 +236,31 @@ func TestRefreshRequestRefusesShapesOutsideTheReview(t *testing.T) {
 	if _, err := good.PipelineRun(); err != nil {
 		t.Fatal(err)
 	}
+	// A root module fills ".", labeled with its name.
+	root := good
+	root.Module, root.Path = "otel-example-quarkus", "."
+	if run, err := root.PipelineRun(); err != nil || fmt.Sprint(run["spec"].(map[string]any)["params"].([]any)[2]) != "map[name:module value:.]" ||
+		run["metadata"].(map[string]any)["labels"].(map[string]any)["ai-sdlc.io/target"] != "otel-example-quarkus" {
+		t.Fatal("root module refresh", err, run)
+	}
+	if run, _ := good.PipelineRun(); fmt.Sprint(run["spec"].(map[string]any)["params"].([]any)[2]) != "map[name:module value:rest-villains]" {
+		t.Fatal("a module without a path fills another directory", run)
+	}
 	if RefreshRunName(runID, false) != "delivery-deps-"+strings.Repeat("c", 24) || RefreshRunName(runID, true) != "delivery-depsb-"+strings.Repeat("c", 24) {
 		t.Fatal("run names")
 	}
 	for name, change := range map[string]func(*RefreshRequest){
-		"name":     func(r *RefreshRequest) { r.Name = "Delivery" },
-		"long":     func(r *RefreshRequest) { r.Name = strings.Repeat("a", 41) },
-		"run":      func(r *RefreshRequest) { r.RunID = "x" },
-		"repo":     func(r *RefreshRequest) { r.Repository = "x" },
-		"revision": func(r *RefreshRequest) { r.Revision = "main" },
-		"module":   func(r *RefreshRequest) { r.Module = "../x" },
-		"services": func(r *RefreshRequest) { r.Services = []string{"redis"} },
-		"args":     func(r *RefreshRequest) { r.MavenArgs = []string{"verify"} },
+		"name":      func(r *RefreshRequest) { r.Name = "Delivery" },
+		"long":      func(r *RefreshRequest) { r.Name = strings.Repeat("a", 41) },
+		"run":       func(r *RefreshRequest) { r.RunID = "x" },
+		"repo":      func(r *RefreshRequest) { r.Repository = "x" },
+		"revision":  func(r *RefreshRequest) { r.Revision = "main" },
+		"module":    func(r *RefreshRequest) { r.Module = "../x" },
+		"root name": func(r *RefreshRequest) { r.Module = "." },
+		"path":      func(r *RefreshRequest) { r.Path = "../x" },
+		"path dot":  func(r *RefreshRequest) { r.Path = "./src" },
+		"services":  func(r *RefreshRequest) { r.Services = []string{"redis"} },
+		"args":      func(r *RefreshRequest) { r.MavenArgs = []string{"verify"} },
 	} {
 		bad := good
 		change(&bad)

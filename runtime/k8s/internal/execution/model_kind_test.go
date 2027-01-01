@@ -205,7 +205,7 @@ func TestRealLifecycleModelFixture(t *testing.T) {
 				t.Fatal("no-change exchange exceeded budget or left uncertain calls", "calls", expectedCalls, "handedOff", f.Count(t, `SELECT count(*) FROM model_calls WHERE state='completed' AND response_handed_off_at IS NOT NULL`), "stage", DiagnosticStage(err), "exit", code, "recorded", recorded)
 			}
 			var failure ControllerError
-			if !errors.As(err, &failure) || failure.Stage != "worker-exit" {
+			if !errors.As(err, &failure) || failure.Stage != GenerationNoChangeStage {
 				t.Fatal("unexpected no-change rejection", err)
 			}
 			code, recorded := WorkerFailureDiagnostic(err)

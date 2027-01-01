@@ -1,6 +1,7 @@
 package project
 
 import (
+	"fmt"
 	"net/netip"
 	"path"
 	"regexp"
@@ -46,9 +47,16 @@ type Delivery struct {
 // DeliveryModule is one deliverable module: a tekton.modules entry built
 // into an image and rolled out to one container of one Deployment.
 type DeliveryModule struct {
-	// Name is the module directory, a key of tekton.modules; it also names
-	// the module's image repository in the registry.
+	// Name is the module directory, a key of tekton.modules, unless Path
+	// names the directory; it also names the module's image repository in
+	// the registry, hence a DNS label.
 	Name string `json:"name"`
+	// Path is the module directory the image is built from when it differs
+	// from Name: another key of tekton.modules, for example "." for a
+	// single-module repository whose pom.xml is at the root, whose name
+	// cannot be a DNS label. Empty (the default, omitted so manifests
+	// without it keep their canonical form and digest): Name.
+	Path string `json:"path,omitempty"`
 	// Paths select the module for a merge: a change to a matching path
 	// delivers it. Each glob is within one publication allow pattern.
 	Paths      []string `json:"paths"`
@@ -136,7 +144,7 @@ func (m Manifest) DeliverySection() (Delivery, bool) {
 // policy's environment: the runtime delivers only to its bound environment.
 func (d Delivery) RequireEnvironment(environment string) error {
 	if environment == "" || d.Namespace != environment {
-		return ErrManifest
+		return invalid("delivery.namespace", "must equal the authority policy environment")
 	}
 	return nil
 }
@@ -149,6 +157,15 @@ func (d Delivery) Module(name string) (DeliveryModule, bool) {
 		}
 	}
 	return DeliveryModule{}, false
+}
+
+// Source is the module directory the reviewed Maven pipelines build: Path,
+// or Name when Path is empty.
+func (module DeliveryModule) Source() string {
+	if module.Path != "" {
+		return module.Path
+	}
+	return module.Name
 }
 
 // SelectModules returns the modules a merge that changed the given paths
@@ -230,22 +247,44 @@ func validNamespace(namespace string) bool {
 func (d Delivery) validate(m Manifest) error {
 	// The integrated registry's repositories are the delivery namespace's.
 	internalRegistry := strings.HasPrefix(d.Registry, OpenShiftRegistry+"/") && d.Registry != OpenShiftRegistry+"/"+d.Namespace
-	if !validNamespace(d.Namespace) || !validDeliveryRegistry(d.Registry) || internalRegistry ||
-		!pinnedImage.MatchString(d.BaseImage) || !strings.HasPrefix(d.BaseImage, d.Registry+"/") ||
-		!baseRepository.MatchString(strings.TrimPrefix(strings.SplitN(d.BaseImage, "@", 2)[0], d.Registry+"/")) ||
-		d.RolloutSeconds < MinDeliveryRolloutSeconds || d.RolloutSeconds > MaxDeliveryRolloutSeconds ||
-		d.SmokeSeconds < MinDeliverySmokeSeconds || d.SmokeSeconds > MaxDeliverySmokeSeconds ||
-		d.SoakSeconds < 0 || d.SoakSeconds > MaxDeliverySoakSeconds ||
-		len(d.Modules) == 0 || len(d.Modules) > MaxDeliveryModules {
-		return ErrManifest
+	switch {
+	case !validNamespace(d.Namespace):
+		return invalid("delivery.namespace", "must be a DNS label that is not a platform or runtime namespace")
+	case !validDeliveryRegistry(d.Registry):
+		return invalid("delivery.registry", "is not a registry address any delivery registry mode accepts")
+	case internalRegistry:
+		return invalid("delivery.registry", "names the integrated registry of a namespace other than delivery.namespace")
+	case !pinnedImage.MatchString(d.BaseImage) || !strings.HasPrefix(d.BaseImage, d.Registry+"/") ||
+		!baseRepository.MatchString(strings.TrimPrefix(strings.SplitN(d.BaseImage, "@", 2)[0], d.Registry+"/")):
+		return invalid("delivery.baseImage", "must be an image of delivery.registry pinned by @sha256 digest")
+	case d.RolloutSeconds < MinDeliveryRolloutSeconds || d.RolloutSeconds > MaxDeliveryRolloutSeconds:
+		return outside("delivery.rolloutSeconds", d.RolloutSeconds, MinDeliveryRolloutSeconds, MaxDeliveryRolloutSeconds)
+	case d.SmokeSeconds < MinDeliverySmokeSeconds || d.SmokeSeconds > MaxDeliverySmokeSeconds:
+		return outside("delivery.smokeSeconds", d.SmokeSeconds, MinDeliverySmokeSeconds, MaxDeliverySmokeSeconds)
+	case d.SoakSeconds < 0 || d.SoakSeconds > MaxDeliverySoakSeconds:
+		return outside("delivery.soakSeconds", d.SoakSeconds, 0, MaxDeliverySoakSeconds)
+	case len(d.Modules) == 0 || len(d.Modules) > MaxDeliveryModules:
+		return sizeErr("delivery.modules", len(d.Modules), 1, MaxDeliveryModules)
 	}
-	names, deployments, nodePorts := map[string]bool{}, map[string]bool{}, map[int]bool{}
-	for _, module := range d.Modules {
-		if err := module.validate(m); err != nil || names[module.Name] || deployments[module.Deployment] ||
-			(module.NodePort != 0 && nodePorts[module.NodePort]) {
-			return ErrManifest
+	names, sources, deployments, nodePorts := map[string]bool{}, map[string]bool{}, map[string]bool{}, map[int]bool{}
+	for i, module := range d.Modules {
+		field := fmt.Sprintf("delivery.modules[%d]", i)
+		if err := module.validate(m, field); err != nil {
+			return err
 		}
-		names[module.Name], deployments[module.Deployment] = true, true
+		// One image per module directory: two modules built from the same
+		// directory would release one build under two names.
+		switch {
+		case names[module.Name]:
+			return invalid(field+".name", "repeats an earlier module")
+		case sources[module.Source()]:
+			return invalid(field, "builds the same module directory as an earlier module")
+		case deployments[module.Deployment]:
+			return invalid(field+".deployment", "repeats an earlier module's deployment")
+		case module.NodePort != 0 && nodePorts[module.NodePort]:
+			return invalid(field+".nodePort", "%d repeats an earlier module's node port", module.NodePort)
+		}
+		names[module.Name], sources[module.Source()], deployments[module.Deployment] = true, true, true
 		if module.NodePort != 0 {
 			nodePorts[module.NodePort] = true
 		}
@@ -253,31 +292,58 @@ func (d Delivery) validate(m Manifest) error {
 	return nil
 }
 
-func (module DeliveryModule) validate(m Manifest) error {
+func (module DeliveryModule) validate(m Manifest, field string) error {
 	// The module is built by the reviewed Maven pipeline, so it must be a
 	// declared tekton.modules entry (with its reviewed services and
-	// switches); it also names an image repository, hence a DNS label.
-	if m.Tekton == nil || !dnsLabel.MatchString(module.Name) || !dnsLabel.MatchString(module.Deployment) ||
-		!dnsLabel.MatchString(module.Container) || module.Port < 1 || module.Port > 65535 ||
-		(module.NodePort != 0 && (module.NodePort < MinDeliveryNodePort || module.NodePort > MaxDeliveryNodePort)) ||
-		len(module.Paths) == 0 || len(module.Paths) > MaxDeliveryPaths ||
-		len(module.Smoke) == 0 || len(module.Smoke) > MaxDeliverySmoke {
-		return ErrManifest
+	// switches), by Name or, when set, by Path; Name also names an image
+	// repository, hence a DNS label. A Path is a different key (a Path equal
+	// to Name would be a second spelling of the same module) and, as every
+	// tekton.modules key, a relative directory without dot segments or ".".
+	switch {
+	case m.Tekton == nil:
+		return invalid("delivery", "requires a tekton section (modules are built by the reviewed Maven pipeline)")
+	case !dnsLabel.MatchString(module.Name):
+		return invalid(field+".name", "must be a DNS label")
+	case !dnsLabel.MatchString(module.Deployment):
+		return invalid(field+".deployment", "must be a DNS label")
+	case !dnsLabel.MatchString(module.Container):
+		return invalid(field+".container", "must be a DNS label")
+	case module.Port < 1 || module.Port > 65535:
+		return outside(field+".port", module.Port, 1, 65535)
+	case module.NodePort != 0 && (module.NodePort < MinDeliveryNodePort || module.NodePort > MaxDeliveryNodePort):
+		return invalid(field+".nodePort", "%d is outside %d..%d (or 0 for none)", module.NodePort, MinDeliveryNodePort, MaxDeliveryNodePort)
+	case len(module.Paths) == 0 || len(module.Paths) > MaxDeliveryPaths:
+		return sizeErr(field+".paths", len(module.Paths), 1, MaxDeliveryPaths)
+	case len(module.Smoke) == 0 || len(module.Smoke) > MaxDeliverySmoke:
+		return sizeErr(field+".smoke", len(module.Smoke), 1, MaxDeliverySmoke)
+	case module.Path != "" && (module.Path == module.Name || !TektonTargetPath(module.Path, true)):
+		return invalid(field+".path", "must be a relative directory (or .) other than name")
 	}
-	if _, ok := m.Tekton.Modules[module.Name]; !ok {
-		return ErrManifest
+	if _, ok := m.Tekton.Modules[module.Source()]; !ok {
+		return invalid(field, "builds a directory that is not a tekton.modules key")
 	}
 	seen := map[string]bool{}
-	for _, glob := range module.Paths {
-		if validGlob(glob) != nil || seen[glob] || !m.Publication.allowsGlob(glob) || m.Publication.deniesGlob(glob) {
-			return ErrManifest
+	for i, glob := range module.Paths {
+		entry := fmt.Sprintf("%s.paths[%d]", field, i)
+		if err := validGlob(glob); err != nil {
+			return asField(entry, err)
+		}
+		if seen[glob] {
+			return invalid(entry, "repeats an earlier pattern")
+		}
+		if !m.Publication.allowsGlob(glob) || m.Publication.deniesGlob(glob) {
+			return invalid(entry, "is not within one publication.allow pattern, or a deny pattern covers it")
 		}
 		seen[glob] = true
 	}
 	seen = map[string]bool{}
-	for _, p := range module.Smoke {
-		if !ValidSmokePath(p) || seen[p] {
-			return ErrManifest
+	for i, p := range module.Smoke {
+		entry := fmt.Sprintf("%s.smoke[%d]", field, i)
+		if !ValidSmokePath(p) {
+			return invalid(entry, "must be a clean absolute request path of at most %d bytes without query, fragment or percent-encoding", MaxDeliverySmokeBytes)
+		}
+		if seen[p] {
+			return invalid(entry, "repeats an earlier path")
 		}
 		seen[p] = true
 	}

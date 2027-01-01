@@ -95,9 +95,10 @@ func TestBuildSelectsNamedFilesSymbolsTestsAndModules(t *testing.T) {
 	if p.Files[0].Truncated || p.Files[0].Content != quarkusFile(javaDir+"HeroService.java") || p.Files[0].Bytes != len(p.Files[0].Content) {
 		t.Fatal("a small file is sent whole", p.Files[0])
 	}
-	if len(p.Modules) != 2 || p.Modules[0].Path != "rest-heroes" || p.Modules[1].Path != "rest-villains" ||
-		!slices.Equal(p.Modules[0].Tests, []string{testDir + "HeroIT.java", testDir + "HeroResourceTest.java", testDir + "HeroServiceTests.java"}) {
-		t.Fatal("modules and test inventory", p.Modules)
+	if len(p.Modules) != 2 || p.Modules[0].Path != "rest-heroes" || p.Modules[1].Path != "rest-villains" || p.Modules[0].Build != "rest-heroes/pom.xml" ||
+		!slices.Equal(listed(p.Modules[0]), []string{"rest-heroes/pom.xml", javaDir + "Hero.java", javaDir + "HeroResource.java", javaDir + "HeroService.java",
+			testDir + "HeroIT.java", testDir + "HeroResourceTest.java", testDir + "HeroServiceTests.java"}) || p.Modules[0].MoreFiles != 1 {
+		t.Fatal("modules and their listing", p.Modules)
 	}
 	if p.Valid() != nil {
 		t.Fatal("built pack invalid")
@@ -210,7 +211,7 @@ func TestBuildWithoutMatchesIsNil(t *testing.T) {
 
 func TestValidRejectsPacksOutsideTheirBounds(t *testing.T) {
 	good := func() Pack {
-		return Pack{Version: Version, Files: []File{{Path: "a/B.java", Reason: ReasonNamed, Bytes: 4, Content: "abc\n"}}, Modules: []Module{{Path: "a", Tests: []string{"a/BTest.java"}}}}
+		return Pack{Version: VersionLegacy, Files: []File{{Path: "a/B.java", Reason: ReasonNamed, Bytes: 4, Content: "abc\n"}}, Modules: []Module{{Path: "a", Tests: []string{"a/BTest.java"}}}}
 	}
 	if p := good(); p.Valid() != nil {
 		t.Fatal("valid pack refused")
@@ -244,6 +245,10 @@ func TestValidRejectsPacksOutsideTheirBounds(t *testing.T) {
 				p.Modules = append(p.Modules, Module{Path: "m" + string(rune('a'+i))})
 			}
 		},
+		"map module":  func(p *Pack) { p.Modules[0].Build = "a/pom.xml" },
+		"map layout":  func(p *Pack) { p.Layout = []LayoutModule{{Path: "b"}} },
+		"map analogs": func(p *Pack) { p.Analogs = []Analog{{Target: "a/B.java", Reference: "b/B.java"}} },
+		"map reason":  func(p *Pack) { p.Files[0].Reason = ReasonAnalog },
 		"encoded size": func(p *Pack) {
 			for i := range 4 {
 				p.Files = append(p.Files, File{Path: "f" + string(rune('a'+i)), Reason: ReasonNamed, Bytes: MaxExcerptBytes, Content: strings.Repeat("<", MaxExcerptBytes)})

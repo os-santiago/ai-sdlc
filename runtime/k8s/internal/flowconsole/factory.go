@@ -3,6 +3,7 @@ package flowconsole
 import (
 	"math"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -10,6 +11,8 @@ import (
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/candidate"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/flowevent"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/nochange"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/reviewresult"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/steptrace"
 )
 
@@ -36,6 +39,24 @@ const (
 	OutcomeDelivered  = "delivered"
 	OutcomeInProgress = "in-progress"
 	OutcomeFailed     = "failed"
+)
+
+// Production states of a delivered flow (FactoryFlow.Production, issue
+// #1580): where its merge stands in the outer loop. A delivered flow is
+// merged; only ProductionDelivered says the change reached production.
+const (
+	// ProductionDelivered: every planned module of the newest delivery run
+	// reached production-verified.
+	ProductionDelivered = "delivered-to-production"
+	// ProductionInProgress: the delivery has not reached production and has
+	// not stopped: no run shown yet, a run under way or blocked (a hold, an
+	// approval, a quarantine), a superseded run waiting for its carrier, or
+	// an unknown module plan.
+	ProductionInProgress = "delivery-in-progress"
+	// ProductionStopped: a module of the newest run stopped after the merge
+	// (a failed or stopped-safely verdict, or an ended rollback): the change
+	// is not in production, and the stop raises an andon incident.
+	ProductionStopped = "delivery-stopped"
 )
 
 // Categories besides <station>-refused and <station>-stopped.
@@ -76,6 +97,12 @@ type FactoryDocument struct {
 	// ProductionURL is the console's configured production address, shown
 	// as a link once a flow reaches production. Empty when not configured.
 	ProductionURL string `json:"productionUrl,omitempty"`
+	// Funnel is the delivery funnel of every retained flow, in total and per
+	// repository (issue #1341; see funnel.go).
+	Funnel FactoryFunnels `json:"funnel"`
+	// Engine totals every flow's attempt engine self-reports (issue
+	// #1670): unauthenticated, marked selfReported, never a decision input.
+	Engine FactoryEngineTotals `json:"engine"`
 }
 
 // FactoryFlowDocument is the /api/factory?lane=<lane> body: one flow, with
@@ -110,6 +137,11 @@ type FactoryWindow struct {
 //   - RepairRecovery = RepairedDelivered / RepairedTerminal, over terminal
 //     flows that had at least one repair child (verification, review or
 //     external review repair).
+//
+// Delivered counts merges. With the outer loop, InProduction,
+// DeliveryInProgress and DeliveryStopped split the delivered flows by
+// their production state (FactoryFlow.Production; they add up to
+// Delivered); without it they are zero.
 type FactoryYield struct {
 	Flows             int      `json:"flows"`
 	Delivered         int      `json:"delivered"`
@@ -123,6 +155,10 @@ type FactoryYield struct {
 	SuccessRate       *float64 `json:"successRate"`
 	FirstPassYield    *float64 `json:"firstPassYield"`
 	RepairRecovery    *float64 `json:"repairRecovery"`
+	// The delivered flows by production state (outer loop only).
+	InProduction       int `json:"inProduction"`
+	DeliveryInProgress int `json:"deliveryInProgress"`
+	DeliveryStopped    int `json:"deliveryStopped"`
 }
 
 // FactoryFailure is one group of failed flows: same category and cause.
@@ -131,6 +167,35 @@ type FactoryFailure struct {
 	Station  string `json:"station"`
 	Cause    string `json:"cause"`
 	Count    int    `json:"count"`
+}
+
+// FactoryNoChange is why an initial generation ended without proposing a
+// change: a cause from a fixed set (nochange.Causes), its bounded counts in
+// attribute form (nochange.Counts.Attribute) and their one-line reading. It
+// holds enumerated values and integers only, never model text.
+type FactoryNoChange struct {
+	Cause   string `json:"cause"`
+	Counts  string `json:"counts"`
+	Summary string `json:"summary"`
+}
+
+// FactoryReviewFindings is what a review's request for changes found, in
+// enumerated form only (issue #1504): the failed acceptance criterion
+// indexes (1 for the first criterion) and each distinct category and
+// severity, from the closed sets of reviewresult. The reviewer's text stays
+// in the verifier's private feedback; nothing here comes from it except
+// these values. More says the review recorded further pairs than the event
+// attribute could hold.
+type FactoryReviewFindings struct {
+	Criteria []int            `json:"criteria"`
+	Findings []FactoryFinding `json:"findings"`
+	More     bool             `json:"more,omitempty"`
+}
+
+// FactoryFinding is one category and severity of a review's findings.
+type FactoryFinding struct {
+	Category string `json:"category"`
+	Severity string `json:"severity"`
 }
 
 // FactoryCause is a station and the cause it recorded.
@@ -182,9 +247,29 @@ type FactoryFlow struct {
 	// production (see Milestones).
 	Milestones []FactoryMilestone `json:"milestones"`
 	Progress   FactoryProgress    `json:"progress"`
+	// Production is a delivered flow's production state with the outer
+	// loop: ProductionDelivered, ProductionInProgress or ProductionStopped.
+	// Absent for a flow not delivered (not merged) or without the outer
+	// loop. Outcome delivered keeps meaning merged.
+	Production string `json:"production,omitempty"`
 	// Modules is each module's state in the newest delivery run (outer
 	// loop only).
 	Modules []FactoryModule `json:"modules,omitempty"`
+	// Funnel is the flow seen by the delivery funnel: dispatch time,
+	// furthest stage reached, stop class, phase and time cost.
+	Funnel *FactoryFlowFunnel `json:"funnel,omitempty"`
+	// NoChange is the operator-only no-change diagnostic of a flow that
+	// failed as generation-no-change, when the stop recorded one (issue
+	// #1331).
+	NoChange *FactoryNoChange `json:"noChange,omitempty"`
+	// ReviewFindings is the enumerated findings of the request for changes
+	// that refused a flow at review, when the review recorded any (issue
+	// #1504).
+	ReviewFindings *FactoryReviewFindings `json:"reviewFindings,omitempty"`
+	// Engine is each attempt's engine self-report, in attempt order, when
+	// any carries one (issue #1670; engine.go). Every entry is marked
+	// selfReported: shown for evaluation, never a classification input.
+	Engine []FactoryEngine `json:"engine,omitempty"`
 
 	// block is the event that blocks a flow in progress (State blocked).
 	block *flowevent.Event
@@ -334,6 +419,14 @@ type FactoryIncident struct {
 	// as uncertain): a real production incident found by the drill, never
 	// labelled as injected.
 	DrillRollbackFailed bool `json:"drillRollbackFailed,omitempty"`
+	// DeliveryStop marks a delivery stopped after the merge (issue #1580):
+	// a module's failed or stopped-safely outer verdict other than
+	// superseded, one per attempt, so the merged change is not in
+	// production. It is resolved only by the contract retry that restarts it
+	// (retryAfter), a strictly later merge of the flow, or a passed
+	// production verification of the same module (on any flow) whose
+	// attempt started after the stop, which carries the change.
+	DeliveryStop bool `json:"deliveryStop,omitempty"`
 }
 
 // stationOf maps an event to its station. A child attempt's start
@@ -349,11 +442,13 @@ func stationOf(e flowevent.Event, repairChild bool) string {
 			return "repair"
 		}
 		return "generation"
-	case "verification":
+	case "verification", "review":
+		// A repair decision on a refusal (a review one names a spent repair
+		// budget, issue #1876) is the repair station's.
 		if e.Step == "repair" {
 			return "repair"
 		}
-		return "verification"
+		return e.Stage
 	}
 	return e.Stage
 }
@@ -369,7 +464,7 @@ var runStations = map[string]bool{"generation": true, "verification": true, "rev
 // terminalSteps are the steps whose failed or stopped-safely event ends a
 // station's unit of work. A failed or stopped-safely event of any other step
 // cannot be attributed to a known cause and classifies a flow unclassified.
-var terminalSteps = map[string]bool{"verdict": true, "stop": true, "round": true, "repair": true, "decision": true}
+var terminalSteps = map[string]bool{"verdict": true, "stop": true, "round": true, "repair": true, "decision": true, "superseded": true}
 
 // label reports admission steps that only label a rejection after the work
 // ended (see admissions in derive.go): never a stop or a start.
@@ -379,6 +474,19 @@ func label(e flowevent.Event) bool {
 
 func stopKind(kind string) bool {
 	return kind == flowevent.KindFailed || kind == flowevent.KindStoppedSafely
+}
+
+// awaitingAuthor reports an admission decision that waits for the issue's
+// author to edit it (FunnelAuthorDecisions, issue #1356): recorded blocked,
+// it ends a flow as a refusal (see classify), not as a block.
+func awaitingAuthor(e flowevent.Event) bool {
+	return e.Stage == "admission" && e.Step == "decision" && e.Kind == flowevent.KindBlocked && contains(FunnelAuthorDecisions, e.Diagnostic)
+}
+
+// workStop reports a stop of the flow's work (generation and later), not of
+// intake, admission or planning.
+func workStop(e *flowevent.Event) bool {
+	return e != nil && e.Stage != "intake" && e.Stage != "admission" && e.Stage != "planning"
 }
 
 // start reports an event that starts or resumes work of a flow: a queued,
@@ -459,6 +567,10 @@ func andon(e flowevent.Event) bool {
 	}
 	switch e.Kind {
 	case flowevent.KindQuarantined, flowevent.KindBlocked:
+		// A decision awaiting the author stays an incident too (issue
+		// #1356): the console cannot see whether admission feedback reached
+		// the author (it may be off, or its send uncertain), so the operator
+		// keeps the alert until work moves again.
 		return true
 	case flowevent.KindStoppedSafely:
 		return strings.Contains(d, "uncertain") || (e.Stage == "execution" && andonCaptureStops[d])
@@ -671,7 +783,14 @@ func classify(lane string, events []flowevent.Event) FactoryFlow {
 		case e.Stage == "merge" && e.Step == "verdict" && e.Kind == flowevent.KindCompleted:
 			delivered, stop, trigger = e, nil, nil
 			delete(open, e.WorkItem)
-		case stopKind(e.Kind):
+		case stopKind(e.Kind) || (awaitingAuthor(*e) && delivered == nil && !interrupts(e.WorkItem) && !workStop(stop)):
+			// A decision awaiting the author ends the flow like a refusal
+			// (issue #1356), unless work still runs (it then blocks the
+			// flow, below), the flow was delivered (a merged issue's later
+			// revision, as before) or a work stop already ended the cycle:
+			// that late stop keeps the flow, its class and its cost, as a
+			// rejection after stopped work does (after-work-stopped in
+			// derive.go), so a later edit never turns it into an early stop.
 			if delivered != nil && e.Stage == "admission" {
 				// A refused revision after a delivery (labels excepted
 				// above): the issue was reopened and its new work refused.
@@ -684,7 +803,7 @@ func classify(lane string, events []flowevent.Event) FactoryFlow {
 				f.Interruptions++
 				break
 			}
-			if e.Stage == "verification" && e.Step == "repair" && stop != nil && stop.Stage == "verification" && stop.Step == "verdict" {
+			if (e.Stage == "verification" || e.Stage == "review") && e.Step == "repair" && stop != nil && stop.Stage == e.Stage && stop.Step == "verdict" {
 				trigger = stop
 			} else if stop != nil {
 				f.Interruptions++
@@ -698,6 +817,13 @@ func classify(lane string, events []flowevent.Event) FactoryFlow {
 				quarantine = e
 			}
 		case e.Kind == flowevent.KindBlocked:
+			if stop != nil && awaitingAuthor(*stop) && e.Stage == "admission" && e.Step == "decision" {
+				// A newer revision's decision replaces the author stop it
+				// answers (for example needs-human after an edit): the flow
+				// now waits on that decision (issue #1356). Only an author
+				// stop: a work stop is never replaced by a block.
+				stop, trigger = nil, nil
+			}
 			laneBlock = e
 		}
 		// Where the work item is now.
@@ -746,7 +872,9 @@ func classify(lane string, events []flowevent.Event) FactoryFlow {
 		switch {
 		case !terminalSteps[stop.Step]:
 			f.Category, f.Cause = CategoryUnclassified, CauseUnknown
-		case stop.Kind == flowevent.KindFailed:
+		case stop.Kind == flowevent.KindFailed || awaitingAuthor(*stop):
+			// A decision awaiting the author is an admission refusal
+			// (admission-refused, cause the decision; issue #1356).
 			f.Category = f.Station + "-refused"
 		default:
 			f.Category = f.Station + "-stopped"
@@ -941,7 +1069,23 @@ func (r *moduleRun) position() int {
 
 // runModule follows one module's events of a run, in order.
 func runModule(name string, events []*flowevent.Event) *moduleRun {
-	r := &moduleRun{name: name, reached: map[int]*flowevent.Event{}}
+	r := newModuleRun(name)
+	for _, e := range events {
+		r.step(e)
+	}
+	return r
+}
+
+// newModuleRun is a module's run before any of its events.
+func newModuleRun(name string) *moduleRun {
+	return &moduleRun{name: name, reached: map[int]*flowevent.Event{}}
+}
+
+// step applies the module's next event of the run. The progress bar
+// (runModule) and the andon's delivery-stop resolution (retryAfter) both
+// read a module's stop through it, so the incident clears exactly when the
+// bar stops showing the stop.
+func (r *moduleRun) step(e *flowevent.Event) {
 	deploy := stageMilestone[StageDeploy]
 	clear := func(from int) {
 		for n := range r.reached {
@@ -954,79 +1098,76 @@ func runModule(name string, events []*flowevent.Event) *moduleRun {
 		clear(n)
 		r.state, r.pos, r.diag, r.at, r.attempt = state, n, diag, e.Time, e.Attempt
 	}
-	for _, e := range events {
-		n := stageMilestone[e.Stage]
+	n := stageMilestone[e.Stage]
+	switch {
+	case e.Step == OuterStepRollback:
+		// A rollback undoes the deploy: deployed (and anything after it)
+		// is not reached. A running rollback blocks it; an ended one
+		// stops there: rolled-back, or its own diagnostic (for example
+		// rollback-uncertain or recovery-failed) when it failed or was
+		// quarantined.
 		switch {
-		case e.Step == OuterStepRollback:
-			// A rollback undoes the deploy: deployed (and anything after it)
-			// is not reached. A running rollback blocks it; an ended one
-			// stops there: rolled-back, or its own diagnostic (for example
-			// rollback-uncertain or recovery-failed) when it failed or was
-			// quarantined.
-			switch {
-			case e.Kind == flowevent.KindFailed || e.Kind == flowevent.KindQuarantined || e.Diagnostic == DiagnosticRollbackUncertain:
-				diag := DiagnosticRollbackUncertain
-				if e.Diagnostic != "" && flowevent.IsName(e.Diagnostic) {
-					diag = e.Diagnostic
-				}
-				end(MilestoneStopped, deploy, diag, e)
-			case e.Diagnostic == DiagnosticRolledBack || e.Kind == flowevent.KindCompleted || e.Kind == flowevent.KindStoppedSafely:
-				end(MilestoneStopped, deploy, DiagnosticRolledBack, e)
-			default:
-				end(MilestoneBlocked, deploy, OuterStepRollback, e)
+		case e.Kind == flowevent.KindFailed || e.Kind == flowevent.KindQuarantined || e.Diagnostic == DiagnosticRollbackUncertain:
+			diag := DiagnosticRollbackUncertain
+			if e.Diagnostic != "" && flowevent.IsName(e.Diagnostic) {
+				diag = e.Diagnostic
 			}
-		case e.Kind == flowevent.KindStoppedSafely && e.Diagnostic == DiagnosticSuperseded:
-			// Neither a stop nor progress: the carrying run decides.
-			r.superseded = true
-		case e.Step == OuterStepVerdict && e.Kind == flowevent.KindCompleted:
-			// A stop or block holds until a named retry restarts its stage
-			// or an earlier one: a completed verdict alone (a later stage's,
-			// or a late one of an earlier stage) never clears it.
-			if r.state != "" {
-				break
-			}
-			clear(n)
-			r.reached[n] = e
-		case e.Step == OuterStepVerdict && stopKind(e.Kind):
-			state := MilestoneStopped
-			if e.Kind == flowevent.KindFailed {
-				state = MilestoneFailed
-			}
-			end(state, n, cause(*e), e)
-		case r.state == MilestoneBlocked && r.diag == DiagnosticModuleQuarantined && e.Stage == StageBuild && e.Step == OuterStepPipeline &&
-			e.Kind == flowevent.KindStarted && e.Time.After(r.at):
-			// The claim of a held run ends its hold (a consumer that kept
-			// the hold event after the console stopped deriving it, such as
-			// the hub, still sees the module move). No other block is
-			// cleared this way.
-			clear(n)
-			r.state = ""
-		case r.state == MilestoneBlocked && r.diag == DiagnosticAwaitingApproval && e.Step == OuterStepApproval && e.Kind == flowevent.KindProgressed &&
-			e.Diagnostic == DiagnosticApproved:
-			// An operator's approval ends the hold before the patch; an
-			// expired hold stays blocked until its stopped-safely verdict.
-			r.state = ""
-		case e.Kind == flowevent.KindBlocked || e.Kind == flowevent.KindQuarantined:
-			end(MilestoneBlocked, n, e.Diagnostic, e)
-		case retry(e, r.newest):
-			// A retry the contract names (kind retried, or a new attempt's
-			// pipeline at build) restarts its stage and the stages after
-			// it, and clears a stop or block at or after that stage. A retry
-			// at the same instant as the stage's verdict or stop belongs to
-			// that run and undoes nothing. No other start or wait (a smoke
-			// wait, a cleanup, a rollout during a rollback) clears anything.
-			if v := r.reached[n]; v != nil && !v.Time.Before(e.Time) {
-				break
-			}
-			if r.state != "" && (n > r.pos || !r.at.Before(e.Time)) {
-				break
-			}
-			clear(n)
-			r.state = ""
+			end(MilestoneStopped, deploy, diag, e)
+		case e.Diagnostic == DiagnosticRolledBack || e.Kind == flowevent.KindCompleted || e.Kind == flowevent.KindStoppedSafely:
+			end(MilestoneStopped, deploy, DiagnosticRolledBack, e)
+		default:
+			end(MilestoneBlocked, deploy, OuterStepRollback, e)
 		}
-		r.newest = max(r.newest, e.Attempt)
+	case e.Kind == flowevent.KindStoppedSafely && e.Diagnostic == DiagnosticSuperseded:
+		// Neither a stop nor progress: the carrying run decides.
+		r.superseded = true
+	case e.Step == OuterStepVerdict && e.Kind == flowevent.KindCompleted:
+		// A stop or block holds until a named retry restarts its stage
+		// or an earlier one: a completed verdict alone (a later stage's,
+		// or a late one of an earlier stage) never clears it.
+		if r.state != "" {
+			break
+		}
+		clear(n)
+		r.reached[n] = e
+	case e.Step == OuterStepVerdict && stopKind(e.Kind):
+		state := MilestoneStopped
+		if e.Kind == flowevent.KindFailed {
+			state = MilestoneFailed
+		}
+		end(state, n, cause(*e), e)
+	case r.state == MilestoneBlocked && r.diag == DiagnosticModuleQuarantined && e.Stage == StageBuild && e.Step == OuterStepPipeline &&
+		e.Kind == flowevent.KindStarted && e.Time.After(r.at):
+		// The claim of a held run ends its hold (a consumer that kept
+		// the hold event after the console stopped deriving it, such as
+		// the hub, still sees the module move). No other block is
+		// cleared this way.
+		clear(n)
+		r.state = ""
+	case r.state == MilestoneBlocked && r.diag == DiagnosticAwaitingApproval && e.Step == OuterStepApproval && e.Kind == flowevent.KindProgressed &&
+		e.Diagnostic == DiagnosticApproved:
+		// An operator's approval ends the hold before the patch; an
+		// expired hold stays blocked until its stopped-safely verdict.
+		r.state = ""
+	case e.Kind == flowevent.KindBlocked || e.Kind == flowevent.KindQuarantined:
+		end(MilestoneBlocked, n, e.Diagnostic, e)
+	case retry(e, r.newest):
+		// A retry the contract names (kind retried, or a new attempt's
+		// pipeline at build) restarts its stage and the stages after
+		// it, and clears a stop or block at or after that stage. A retry
+		// at the same instant as the stage's verdict or stop belongs to
+		// that run and undoes nothing. No other start or wait (a smoke
+		// wait, a cleanup, a rollout during a rollback) clears anything.
+		if v := r.reached[n]; v != nil && !v.Time.Before(e.Time) {
+			break
+		}
+		if r.state != "" && (n > r.pos || !r.at.Before(e.Time)) {
+			break
+		}
+		clear(n)
+		r.state = ""
 	}
-	return r
+	r.newest = max(r.newest, e.Attempt)
 }
 
 // retry reports a retry the contract names: kind retried at any stage, or
@@ -1564,6 +1705,26 @@ func progress(f FactoryFlow, events []flowevent.Event, outer bool) ([]FactoryMil
 	return ms, p, modules
 }
 
+// productionOf is a classified flow's production state from its progress
+// bar (issue #1580): "" unless the flow is delivered (merged) and the outer
+// loop is configured; delivered to production once production-verified is
+// reached, stopped once the outer loop stopped (only the outer loop can stop
+// a delivered flow's bar), otherwise in progress.
+func productionOf(f FactoryFlow, outer bool) string {
+	if !outer || f.Outcome != OutcomeDelivered {
+		return ""
+	}
+	for _, m := range f.Milestones {
+		if m.Name == MilestoneProductionVerified && m.State == MilestoneReached {
+			return ProductionDelivered
+		}
+	}
+	if f.Progress.StoppedAt != "" {
+		return ProductionStopped
+	}
+	return ProductionInProgress
+}
+
 // generationTrace is the step trace summary line of the lineage head's newest
 // captured candidate (its trace attribute), or "" when it has none.
 func generationTrace(cycle []flowevent.Event, inHead func(flowevent.Event) bool) string {
@@ -1577,6 +1738,100 @@ func generationTrace(cycle []flowevent.Event, inHead func(flowevent.Event) bool)
 		}
 	}
 	return line
+}
+
+// noChangeOf is the no-change diagnostic of a flow that failed as
+// generation-no-change: the noChange and noChangeCounts attributes of the
+// stop event that decided it, or nil when it carries none or they do not
+// parse.
+func noChangeOf(f FactoryFlow, lane []flowevent.Event) *FactoryNoChange {
+	if f.Outcome != OutcomeFailed || f.Cause != candidate.GenerationNoChangeStage {
+		return nil
+	}
+	for _, e := range lane {
+		if e.ID != f.Decided.ID || e.Stage != "execution" || e.Step != "stop" || e.Diagnostic != candidate.GenerationNoChangeStage {
+			continue
+		}
+		cause, raw := e.Attributes["noChange"], e.Attributes["noChangeCounts"]
+		counts, ok := nochange.ParseAttribute(raw)
+		if !ok || !nochange.KnownCause(cause) {
+			return nil
+		}
+		return &FactoryNoChange{Cause: cause, Counts: raw, Summary: nochange.Diagnostic{Cause: cause, Counts: counts}.Summary()}
+	}
+	return nil
+}
+
+// reviewFindingsOf is the enumerated findings of a flow refused at review:
+// the criteria and findings attributes of the review verdict that decided
+// it, or nil when it carries none or they do not parse.
+func reviewFindingsOf(f FactoryFlow, lane []flowevent.Event) *FactoryReviewFindings {
+	if f.Outcome != OutcomeFailed {
+		return nil
+	}
+	decided := f.Decided.ID
+	if f.Station == "repair" && f.Decided.Stage == "review" && f.Decided.Step == "repair" {
+		// A review refusal whose repair budget was spent (issue #1876)
+		// ends at its repair decision; the findings are the failed review
+		// verdict of the same work item and attempt it follows (another
+		// work item of the issue may share the attempt number).
+		decided = ""
+		item := ""
+		for _, e := range lane {
+			if e.ID == f.Decided.ID {
+				item = e.WorkItem
+			}
+		}
+		for _, e := range lane {
+			if item != "" && e.WorkItem == item && e.Stage == "review" && e.Step == "verdict" && e.Kind == flowevent.KindFailed &&
+				e.Attempt == f.Decided.Attempt && !e.Time.After(f.Decided.Time) {
+				decided = e.ID
+			}
+		}
+	} else if f.Station != "review" {
+		return nil
+	}
+	for _, e := range lane {
+		if decided == "" || e.ID != decided || e.Stage != "review" || e.Step != "verdict" || e.Kind != flowevent.KindFailed {
+			continue
+		}
+		return parseReviewFindings(e.Attributes["criteria"], e.Attributes["findings"])
+	}
+	return nil
+}
+
+// parseReviewFindings reads the criteria and findings attributes
+// (reviewFindingAttributes); any value outside their form or the closed
+// sets makes the whole reading nil.
+func parseReviewFindings(criteria, findings string) *FactoryReviewFindings {
+	if criteria == "" && findings == "" {
+		return nil
+	}
+	out := FactoryReviewFindings{Criteria: []int{}, Findings: []FactoryFinding{}}
+	if criteria != "" {
+		for _, part := range strings.Split(criteria, ":") {
+			n, err := strconv.Atoi(part)
+			if err != nil || n < 1 || n > reviewresult.MaxFindingCriterion || strconv.Itoa(n) != part {
+				return nil
+			}
+			out.Criteria = append(out.Criteria, n)
+		}
+	}
+	if findings != "" {
+		parts := strings.Split(findings, ":")
+		for i, part := range parts {
+			if part == "more" && i == len(parts)-1 && i > 0 {
+				out.More = true
+				continue
+			}
+			category, severity, ok := strings.Cut(part, ".")
+			if !ok || !slices.Contains(reviewresult.FindingCategories, category) || !slices.Contains(reviewresult.FindingSeverities, severity) {
+				return nil
+			}
+			out.Findings = append(out.Findings, FactoryFinding{Category: category, Severity: severity})
+		}
+	}
+	return &out
 }
 
 // Factory computes the factory document over events (any order), read at
@@ -1599,11 +1854,19 @@ func FactoryFor(events []flowevent.Event, status Status, now time.Time, options 
 		staleWait = DefaultStaleWait
 	}
 	now = now.UTC()
-	list := append([]flowevent.Event(nil), events...)
+	// The engine self-reports (issue #1670) are read per lane on their own:
+	// the flow is derived from every other event, exactly as without them.
+	engines := map[string][]flowevent.Event{}
+	for _, e := range events {
+		if engineEvent(e) {
+			engines[e.Lane()] = append(engines[e.Lane()], e)
+		}
+	}
+	list := withoutEngine(events)
 	flowevent.Sort(list)
 	doc := FactoryDocument{Version: FactoryVersion, Failures: []FactoryFailure{}, Flows: []FactoryFlow{}, OuterLoop: options.OuterLoop,
 		Window: FactoryWindow{Now: now, Events: len(list), Source: status.Source, Span: status.Window, Truncated: status.Truncated},
-		Lots:   FactoryLots{Buckets: []FactoryBucket{}, Deliveries: []FactoryDelivery{}}, Incidents: FactoryIncidents{Items: []FactoryIncident{}}}
+		Lots:   FactoryLots{Buckets: []FactoryBucket{}, Deliveries: []FactoryDelivery{}}, Incidents: FactoryIncidents{Items: []FactoryIncident{}}, Engine: newEngineTotals()}
 	if len(list) > 0 {
 		from, to := list[0].Time, list[len(list)-1].Time
 		doc.Window.From, doc.Window.To = &from, &to
@@ -1630,6 +1893,21 @@ func FactoryFor(events []flowevent.Event, status Status, now time.Time, options 
 		lane := byLane[k]
 		f := classify(k, lane)
 		f.Milestones, f.Progress, f.Modules = progress(f, lane, options.OuterLoop)
+		f.Production = productionOf(f, options.OuterLoop)
+		f.ReviewFindings = reviewFindingsOf(f, lane)
+		flowevent.Sort(engines[k])
+		f.Engine = enginesOf(engines[k])
+		for _, e := range f.Engine {
+			doc.Engine.add(e)
+		}
+		if f.NoChange = noChangeOf(f, lane); f.NoChange != nil {
+			// The generating milestone, where the flow stopped, reads why.
+			for i := range f.Milestones {
+				if f.Milestones[i].Name == MilestoneGenerating && f.Milestones[i].Trace == "" {
+					f.Milestones[i].Trace = "no change, " + f.NoChange.Summary
+				}
+			}
+		}
 		y := &doc.Yield
 		y.Flows++
 		switch f.Outcome {
@@ -1637,6 +1915,14 @@ func FactoryFor(events []flowevent.Event, status Status, now time.Time, options 
 			y.Delivered++
 			if !f.Repaired {
 				y.FirstPass++
+			}
+			switch f.Production {
+			case ProductionDelivered:
+				y.InProduction++
+			case ProductionInProgress:
+				y.DeliveryInProgress++
+			case ProductionStopped:
+				y.DeliveryStopped++
 			}
 		case OutcomeFailed:
 			y.Failed++
@@ -1703,7 +1989,13 @@ func FactoryFor(events []flowevent.Event, status Status, now time.Time, options 
 		if a.Category != b.Category {
 			return a.Category < b.Category
 		}
-		return a.Cause < b.Cause
+		if a.Cause != b.Cause {
+			return a.Cause < b.Cause
+		}
+		// The same category and cause can come from different stations (an
+		// unclassified stop, a quarantine): the station decides, so the
+		// document's bytes never depend on map order.
+		return a.Station < b.Station
 	})
 
 	sort.SliceStable(flows, func(i, j int) bool {
@@ -1721,6 +2013,13 @@ func FactoryFor(events []flowevent.Event, status Status, now time.Time, options 
 	doc.Lots = lots(doc.Lots.Deliveries, leads, doc.Window)
 	doc.Incidents = incidents(byLane, lanes)
 	doc.DORA = dora(list, byLane, lanes, doc.Window)
+	// The engine efficiency panel, like the funnel, reads every flow before
+	// the list is bounded; it reads the flows' engine blocks and outcomes and
+	// nothing reads it back.
+	doc.Engine.Efficiency = engineEfficiency(flows)
+	// The funnel counts every flow, before the list is bounded.
+	withFunnel(flows, byLane)
+	doc.Funnel = funnels(flows)
 	if len(flows) > MaxFactoryFlows {
 		flows = flows[:MaxFactoryFlows]
 	}
@@ -1730,18 +2029,25 @@ func FactoryFor(events []flowevent.Event, status Status, now time.Time, options 
 
 // FactoryLane is the factory flow of one lane (flowevent.Event.Lane) over
 // events, with the window of that lane's events, or false when no retained
-// event belongs to it.
+// event other than an engine self-report belongs to it: a lane whose only
+// retained events are engine self-reports (the hub evicted the rest) has no
+// flow, as FactoryFor derives none from them.
 func FactoryLane(events []flowevent.Event, lane string, status Status, now time.Time, options DeriveOptions) (FactoryFlowDocument, bool) {
 	var own []flowevent.Event
+	flow := false
 	for _, e := range events {
 		if e.Lane() == lane {
 			own = append(own, e)
+			flow = flow || !engineEvent(e)
 		}
 	}
-	if len(own) == 0 {
+	if !flow {
 		return FactoryFlowDocument{}, false
 	}
 	doc := FactoryFor(own, status, now, options)
+	if len(doc.Flows) == 0 {
+		return FactoryFlowDocument{}, false
+	}
 	return FactoryFlowDocument{Version: FactoryVersion, Window: doc.Window, OuterLoop: doc.OuterLoop, Flow: doc.Flows[0]}, true
 }
 
@@ -1833,8 +2139,10 @@ func stations(byLane map[string][]flowevent.Event, lanes []string, wip map[strin
 			if completes(e, s.Station, child) {
 				s.Completed++
 			}
-			if stopKind(e.Kind) {
-				if e.Kind == flowevent.KindFailed {
+			if stopKind(e.Kind) || awaitingAuthor(e) {
+				// A decision awaiting the author is an admission refusal
+				// (issue #1356).
+				if e.Kind == flowevent.KindFailed || awaitingAuthor(e) {
 					s.Refused++
 				} else {
 					s.Stopped++
@@ -1988,8 +2296,82 @@ func unblocks(e flowevent.Event) bool {
 	return false
 }
 
+// validOuter reports an outer event the progress bar would count: from the
+// delivery controller, with a valid revision and module (see progress). Only
+// such events raise, partition or resolve a delivery stop, so an event
+// without a revision can neither open nor close one.
+func validOuter(e flowevent.Event) bool {
+	return outerStage(e.Stage) && e.Component == ComponentDeliveryController && revisionPattern.MatchString(e.Attributes[AttributeRevision]) &&
+		flowevent.IsName(e.Attributes[AttributeModule])
+}
+
+// deliveryStop reports a module's delivery stopped after its merge (issue
+// #1580): a valid outer verdict of the delivery controller, failed or
+// stopped safely, other than superseded (neither a stop nor progress: the
+// carrying run decides). Such a merged change is not in production.
+func deliveryStop(e flowevent.Event) bool {
+	return validOuter(e) && e.Step == OuterStepVerdict && stopKind(e.Kind) && e.Diagnostic != DiagnosticSuperseded
+}
+
+// runStart reports the start of a module's delivery run: its pipeline
+// started at build, or a retry the contract names (kind retried).
+func runStart(e flowevent.Event) bool {
+	return validOuter(e) && (e.Kind == flowevent.KindRetried || (e.Stage == StageBuild && e.Step == OuterStepPipeline && e.Kind == flowevent.KindStarted))
+}
+
+// deliverySegments numbers the delivery attempts of each module and
+// revision on one lane (changeKey), in the lane's order: the number grows at
+// each retry the contract names (retry: kind retried, or a pipeline started
+// at build for an attempt above all earlier events of the module and
+// revision), as the progress bar's runModule reads them. An event before
+// any retry is 0; an event that is not a valid outer event is -1. Events
+// without a run attribute (recordings from before it) share their change's
+// run key, so the segment keeps each attempt's stop, quarantine, drill and
+// start apart. A carried run shows the same events on another lane, so its
+// segments number the same there.
+func deliverySegments(lane []flowevent.Event) []int {
+	out := make([]int, len(lane))
+	seg, newest, seen := map[string]int{}, map[string]int{}, map[string]bool{}
+	for i := range lane {
+		e := &lane[i]
+		if !validOuter(*e) {
+			out[i] = -1
+			continue
+		}
+		k := changeKey(*e)
+		if seen[k] && retry(e, newest[k]) {
+			seg[k]++
+		}
+		seen[k], newest[k] = true, max(newest[k], e.Attempt)
+		out[i] = seg[k]
+	}
+	return out
+}
+
+// segmentKey names one delivery attempt of a run: its run key and segment.
+func segmentKey(e flowevent.Event, segment int) string {
+	return deliveryRunKey(e) + "/" + strconv.Itoa(segment)
+}
+
+// moduleVerification is a passed production verification of a module and
+// the start of the attempt that passed it.
+type moduleVerification struct{ started, verified time.Time }
+
 func incidents(byLane map[string][]flowevent.Event, lanes []string) FactoryIncidents {
 	out := FactoryIncidents{Items: []FactoryIncident{}}
+	segments := map[string][]int{}
+	for _, k := range lanes {
+		segments[k] = deliverySegments(byLane[k])
+	}
+	// key names an outer event's attempt (run key and segment); an event
+	// that is not a valid outer event keeps its run key alone.
+	key := func(k string, i int) string {
+		e := byLane[k][i]
+		if segments[k][i] < 0 {
+			return deliveryRunKey(e)
+		}
+		return segmentKey(e, segments[k][i])
+	}
 	// The newest unblocking event of each module, across lanes.
 	unblocked := map[string]time.Time{}
 	for _, k := range lanes {
@@ -1999,22 +2381,70 @@ func incidents(byLane map[string][]flowevent.Event, lanes []string) FactoryIncid
 			}
 		}
 	}
-	// The drilled runs (module, revision and run), and those of them that
-	// ended quarantined (a failed or uncertain rollback, or a run recovered
-	// as uncertain), whatever reason the quarantine carries. Keyed by run: a
-	// later run of the same revision that fails for real is no drill.
+	// The drilled attempts (module, revision, run and segment), and those of
+	// them that ended quarantined (a failed or uncertain rollback, or a run
+	// recovered as uncertain), whatever reason the quarantine carries. Keyed
+	// by attempt: a later run or retry of the same revision that fails for
+	// real is no drill.
 	drilled, drillFailed := map[string]bool{}, map[string]bool{}
 	for _, k := range lanes {
-		for _, e := range byLane[k] {
+		for i, e := range byLane[k] {
 			if drillEvent(e) {
-				drilled[deliveryRunKey(e)] = true
+				drilled[key(k, i)] = true
 			}
 		}
 	}
+	// The attempts already on the andon as quarantined (their stop verdict
+	// adds no second incident), and the start of each attempt.
+	quarantinedRun := map[string]bool{}
+	started := map[string]time.Time{}
 	for _, k := range lanes {
-		for _, e := range byLane[k] {
-			if outerStage(e.Stage) && e.Kind == flowevent.KindQuarantined && drilled[deliveryRunKey(e)] {
-				drillFailed[deliveryRunKey(e)] = true
+		for i, e := range byLane[k] {
+			if !outerStage(e.Stage) {
+				continue
+			}
+			if e.Kind == flowevent.KindQuarantined {
+				quarantinedRun[key(k, i)] = true
+				if drilled[key(k, i)] {
+					drillFailed[key(k, i)] = true
+				}
+			}
+			if runStart(e) {
+				if at, ok := started[key(k, i)]; !ok || e.Time.Before(at) {
+					started[key(k, i)] = e.Time
+				}
+			}
+		}
+	}
+	// One incident per stopped attempt: its first stop verdict (a failed
+	// smoke check, not the deploy verdict of the rollback that follows), on
+	// the flow whose merge it delivers (an event with its work item) rather
+	// than on a superseded flow that shows the carrying run.
+	stopOf := map[string]flowevent.Event{}
+	for _, k := range lanes {
+		for i, e := range byLane[k] {
+			if !deliveryStop(e) {
+				continue
+			}
+			r := key(k, i)
+			if c, ok := stopOf[r]; !ok || (c.WorkItem == "" && e.WorkItem != "") || ((c.WorkItem == "") == (e.WorkItem == "") && e.Time.Before(c.Time)) {
+				stopOf[r] = e
+			}
+		}
+	}
+	// The passed production verifications of each module, across lanes,
+	// with the start of their attempt: one whose attempt started after a
+	// delivery stop carries the stopped change (the controller claims a
+	// module's runs oldest first and a newer merge supersedes the older
+	// queued ones), so it resolves the stop. An attempt without a retained
+	// valid start at or before its verification never resolves one.
+	verifications := map[string][]moduleVerification{}
+	for _, k := range lanes {
+		for i, e := range byLane[k] {
+			if validOuter(e) && e.Stage == StageProductionVerify && e.Step == OuterStepVerdict && e.Kind == flowevent.KindCompleted {
+				if at, ok := started[key(k, i)]; ok && !at.After(e.Time) {
+					verifications[moduleKey(e)] = append(verifications[moduleKey(e)], moduleVerification{started: at, verified: e.Time})
+				}
 			}
 		}
 	}
@@ -2049,7 +2479,14 @@ func incidents(byLane map[string][]flowevent.Event, lanes []string) FactoryIncid
 			}
 		}
 		for i, e := range lane {
-			if !andon(e) {
+			// A drilled attempt's stop is the drill's own (labelled) signal;
+			// a quarantined attempt's is already on the andon. Every other
+			// first stop of an attempt is a delivery stop, with the delivery
+			// stop's resolution even when the generic rule would also list
+			// it (an uncertain stopped-safely verdict).
+			r := key(k, i)
+			stop := deliveryStop(e) && !drilled[r] && !quarantinedRun[r] && stopOf[r].ID == e.ID
+			if !andon(e) && !stop {
 				continue
 			}
 			item := FactoryIncident{ID: e.ID, Time: e.Time, Lane: k, Issue: e.Issue, Attempt: e.Attempt, Station: ctx.station(e), Kind: e.Kind, Diagnostic: e.Diagnostic}
@@ -2061,8 +2498,26 @@ func incidents(byLane map[string][]flowevent.Event, lanes []string) FactoryIncid
 			// example a cleanup quarantine recorded at the merge verdict),
 			// even if the issue was reopened since.
 			at := next[i]
+			if stop {
+				// A delivery stop ends its run: a sibling module's progress
+				// is no recovery. Only a new run of the module on the flow,
+				// or a passed production verification of the module whose
+				// run started after the stop, resolves it (then the merges).
+				item.DeliveryStop = true
+				at = time.Time{}
+				if j := retryAfter(lane, i); j >= 0 {
+					at = lane[j].Time
+				}
+				for _, v := range verifications[moduleKey(e)] {
+					if v.started.After(e.Time) && (at.IsZero() || v.verified.Before(at)) {
+						at = v.verified
+					}
+				}
+			}
 			for _, m := range merges {
-				if !m.Before(e.Time) {
+				// A delivery stop follows its merge: only a strictly later
+				// merge of the flow (a new delivery) resolves it.
+				if m.After(e.Time) || (!stop && m.Equal(e.Time)) {
 					if at.IsZero() || m.Before(at) {
 						at = m
 					}
@@ -2074,7 +2529,7 @@ func incidents(byLane map[string][]flowevent.Event, lanes []string) FactoryIncid
 			}
 			if outerStage(e.Stage) && flowevent.IsName(e.Attributes[AttributeModule]) {
 				item.Module = e.Attributes[AttributeModule]
-				if r := deliveryRunKey(e); drilled[r] {
+				if drilled[r] {
 					item.Drill, item.DrillRollbackFailed = !drillFailed[r], drillFailed[r]
 				}
 				if e.Kind == flowevent.KindQuarantined && e.Time.After(unblocked[moduleKey(e)]) {
@@ -2112,6 +2567,33 @@ func incidents(byLane map[string][]flowevent.Event, lanes []string) FactoryIncid
 	out.Blocked = byModule(blocked)
 	out.AwaitingApproval = byModule(waiting)
 	return out
+}
+
+// retryAfter is the index of the event that restarts the delivery stop at
+// lane[i], or -1: the first event strictly later of the same module and
+// revision after which the progress bar no longer shows the module stopped.
+// It replays the module's valid outer events of the revision through the
+// bar's own moduleRun, so it compares a retry against where the attempt is
+// stopped now (after a rollback, the deploy rather than the stage of the
+// first stop verdict) and the two never disagree. Nothing else on the lane
+// restarts it: not a sibling module, another revision, or an event without
+// a valid revision.
+func retryAfter(lane []flowevent.Event, i int) int {
+	e := lane[i]
+	k := changeKey(e)
+	r := newModuleRun(e.Attributes[AttributeModule])
+	for j := range lane {
+		x := &lane[j]
+		if !validOuter(*x) || changeKey(*x) != k {
+			continue
+		}
+		stopped := r.state != ""
+		r.step(x)
+		if j > i && stopped && r.state == "" && x.Time.After(e.Time) {
+			return j
+		}
+	}
+	return -1
 }
 
 // byModule lists modules by repository and module (nil when none).

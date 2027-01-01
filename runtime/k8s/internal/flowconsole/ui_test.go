@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/flowevent"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/reviewresult"
 )
 
 // The embedded UI knows every contract stage and work class: each stage has
@@ -67,6 +68,59 @@ func TestUIKnowsEveryStageAndWorkClass(t *testing.T) {
 		if !strings.Contains(page, `data-work="`+work+`"`) || !slices.Contains(en, "work."+work) || !slices.Contains(en, "w."+work) {
 			t.Error("work class missing from the UI", work)
 		}
+	}
+}
+
+// The factory view's delivery funnel knows the server's stages and stop
+// classes, in order, and names each class, stage and phase in both
+// languages.
+func TestUIFunnelKnowsEveryClass(t *testing.T) {
+	read := func(name string) string {
+		raw, err := uiFS.ReadFile("ui/" + name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(raw)
+	}
+	js, i18n, page := read("factory.js"), read("i18n.js"), read("index.html")
+	list := func(name string) []string {
+		m := regexp.MustCompile(`const ` + name + ` = \[([^\]]*)\]`).FindStringSubmatch(js)
+		if m == nil {
+			t.Fatal("no", name, "in factory.js")
+		}
+		var out []string
+		for _, s := range strings.Split(m[1], ",") {
+			out = append(out, strings.Trim(strings.TrimSpace(s), "'"))
+		}
+		return out
+	}
+	var classes []string
+	for _, c := range FunnelClasses {
+		classes = append(classes, c.Class)
+	}
+	if got := list("FUNNEL_CLASSES"); !slices.Equal(got, classes) {
+		t.Fatal("factory.js funnel classes differ from the server", got)
+	}
+	if got := list("FUNNEL_STAGES"); !slices.Equal(got, FunnelStages) {
+		t.Fatal("factory.js funnel stages differ from the server", got)
+	}
+	es := strings.Index(i18n, "\n  es: {")
+	for _, table := range []string{i18n[:es], i18n[es:]} {
+		keys := []string{"fx.dfn", "fx.dfn.headline", "fx.def.funnel", "fx.dfn.p." + PhaseEarly, "fx.dfn.p." + PhaseLate, "fx.dfn.p." + PhaseEither}
+		for _, c := range classes {
+			keys = append(keys, "fx.dfn.c."+c)
+		}
+		for _, s := range FunnelStages {
+			keys = append(keys, "fx.dfn.s."+s)
+		}
+		for _, key := range keys {
+			if !strings.Contains(table, "'"+key+"':") {
+				t.Error("missing string", key)
+			}
+		}
+	}
+	if !strings.Contains(page, `id="fx-dfn-stops"`) || !strings.Contains(js, "renderFunnel(doc)") {
+		t.Fatal("funnel not wired")
 	}
 }
 
@@ -216,5 +270,92 @@ func TestUIProgressKnowsEveryMilestone(t *testing.T) {
 	// "k of N", never a percentage of elapsed time.
 	if strings.Contains(js, "%") && regexp.MustCompile(`\* ?100|'%'`).MatchString(js) {
 		t.Fatal("progress.js computes a percentage")
+	}
+}
+
+// The web console's flow detail shows a review's findings from the same
+// closed sets as reviewresult, in the same order, and names each category
+// and severity in both languages (issue #1504).
+func TestWebFlowDetailKnowsEveryReviewFinding(t *testing.T) {
+	raw, err := os.ReadFile("web/src/components/factory/FlowList.tsx")
+	if err != nil {
+		t.Fatal(err)
+	}
+	list := func(name string) []string {
+		m := regexp.MustCompile(`const ` + name + ` = \[([^\]]*)\]`).FindStringSubmatch(string(raw))
+		if m == nil {
+			t.Fatal("no", name, "in FlowList.tsx")
+		}
+		var out []string
+		for _, s := range strings.Split(m[1], ",") {
+			out = append(out, strings.Trim(strings.TrimSpace(s), "'"))
+		}
+		return out
+	}
+	if got := list("FINDING_CATEGORIES"); !slices.Equal(got, reviewresult.FindingCategories) {
+		t.Fatal("FlowList.tsx finding categories differ from reviewresult", got)
+	}
+	if got := list("FINDING_SEVERITIES"); !slices.Equal(got, reviewresult.FindingSeverities) {
+		t.Fatal("FlowList.tsx finding severities differ from reviewresult", got)
+	}
+	file, err := uiFS.ReadFile("ui/i18n.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	i18n := string(file)
+	es := strings.Index(i18n, "\n  es: {")
+	for _, table := range []string{i18n[:es], i18n[es:]} {
+		keys := []string{"fx.d.findings", "fx.rf.criteria", "fx.rf.nocriteria", "fx.rf.more"}
+		for _, c := range reviewresult.FindingCategories {
+			keys = append(keys, "fx.rf.cat."+c)
+		}
+		for _, s := range reviewresult.FindingSeverities {
+			keys = append(keys, "fx.rf.sev."+s)
+		}
+		for _, key := range keys {
+			if !strings.Contains(table, "'"+key+"':") {
+				t.Error("missing string", key)
+			}
+		}
+	}
+}
+
+// The engine efficiency panel (issue #1672) reads the server's panel
+// version and names exactly the server's revision groups, in both
+// languages, and is wired into the factory view.
+func TestUIEngineEfficiencyPanelFollowsTheServer(t *testing.T) {
+	read := func(name string) string {
+		raw, err := uiFS.ReadFile("ui/" + name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(raw)
+	}
+	js, i18n, page := read("factory.js"), read("i18n.js"), read("index.html")
+	if !strings.Contains(js, "const ENGINE_EFFICIENCY = '"+EngineEfficiencyVersion+"';") {
+		t.Fatal("factory.js reads another engine efficiency version")
+	}
+	groups := regexp.MustCompile(`const ENGINE_GROUPS = \[([^\]]*)\]`).FindStringSubmatch(js)
+	if groups == nil {
+		t.Fatal("no ENGINE_GROUPS in factory.js")
+	}
+	var listed []string
+	for _, s := range strings.Split(groups[1], ",") {
+		listed = append(listed, strings.Trim(strings.TrimSpace(s), "'"))
+	}
+	server := []string{EngineRevisionMixed, EngineRevisionUnknown, EngineRevisionNone, EngineRevisionOther}
+	if !slices.Equal(listed, server) {
+		t.Fatal("factory.js revision groups differ from the server", listed)
+	}
+	es := strings.Index(i18n, "\n  es: {")
+	for _, table := range []string{i18n[:es], i18n[es:]} {
+		for _, g := range server {
+			if !strings.Contains(table, "'fx.eng.rev."+g+"':") {
+				t.Error("missing string fx.eng.rev." + g)
+			}
+		}
+	}
+	if !strings.Contains(page, `id="fx-eng-revisions"`) || !strings.Contains(page, `data-i18n="fx.def.engine"`) || !strings.Contains(js, "renderEngine(doc)") {
+		t.Fatal("engine panel not wired")
 	}
 }

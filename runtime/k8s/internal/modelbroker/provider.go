@@ -8,14 +8,17 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"mime"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -25,6 +28,58 @@ import (
 )
 
 var ErrProvider = errors.New("model provider request failed or exceeded a bound")
+
+// ErrUpstreamRequestTooLarge is the gateway's 413: the request does not fit
+// the upstream's request limit, even with its earlier tool results compacted,
+// and nothing was answered (issue #1015). It is an ErrProvider.
+var ErrUpstreamRequestTooLarge = fmt.Errorf("%w: upstream request too large", ErrProvider)
+
+// ErrUpstreamRateLimited is the gateway's 502 that names an upstream rate
+// limit (ModelFailureHeader): the upstream still refused the call with HTTP
+// 429 once the gateway's retry window or the call's budget was spent, and
+// nothing was answered (issue #1634). It is an ErrProvider.
+var ErrUpstreamRateLimited = fmt.Errorf("%w: upstream rate limited", ErrProvider)
+
+// ErrAnswerTruncated is the gateway's 502 that names an answer the upstream
+// cut at its token limit (ModelFailureHeader AnswerTruncatedFailure; issue
+// #1846): finish_reason "length" (or "max_tokens"). The gateway discarded the
+// partial answer and never retries it, since the same request would be cut
+// again. It is an ErrProvider, so callers that do not name it (the review
+// dispatch) read it as before.
+var ErrAnswerTruncated = fmt.Errorf("%w: model answer truncated", ErrProvider)
+
+// ErrGatewayRefused is a gateway answer that names a refusal before the
+// call was forwarded (ModelFailureHeader GatewayRefusedFailure on any
+// failed status: unauthenticated, still benchmarking, busy, a malformed
+// request or one its tool allowlist refuses). The gateway logged a refused
+// model-call event, and the model provider never saw the call (issue
+// #1747). It is an ErrProvider, so callers that do not name it read it as
+// before.
+var ErrGatewayRefused = fmt.Errorf("%w: model gateway refused the call", ErrProvider)
+
+// ErrGatewayUnreached is a call whose request was never completely written
+// to the gateway (a refused or failed connection, or a deadline or
+// cancellation before the request was sent): the gateway cannot have logged
+// or forwarded it (issue #1747). It is an ErrProvider, like
+// ErrGatewayRefused. A request that was written and then went unanswered
+// (the broker's deadline or a cancellation while the gateway waited for the
+// upstream) is not: the gateway logs it as abandoned.
+var ErrGatewayUnreached = fmt.Errorf("%w: model gateway not reached", ErrProvider)
+
+// ModelFailureHeader names why the loopback gateway failed a call; only
+// RateLimitedFailure and AnswerTruncatedFailure on a 502 and
+// GatewayRefusedFailure on any failed status are read. Any other value, a repeated header or another status is a
+// generic provider failure.
+const ModelFailureHeader = "X-AI-SDLC-Model-Failure"
+
+// RateLimitedFailure is the ModelFailureHeader value of ErrUpstreamRateLimited.
+const RateLimitedFailure = "upstream-rate-limited"
+
+// AnswerTruncatedFailure is the ModelFailureHeader value of ErrAnswerTruncated.
+const AnswerTruncatedFailure = "answer-truncated"
+
+// GatewayRefusedFailure is the ModelFailureHeader value of ErrGatewayRefused.
+const GatewayRefusedFailure = "gateway-refused"
 
 // CallSecondsHeader carries the caller's remaining wait to the loopback gateway.
 const CallSecondsHeader = "X-AI-SDLC-Call-Seconds"
@@ -164,7 +219,12 @@ func (p *Provider) call(ctx context.Context, request []byte, responseLimit int) 
 	if p == nil || p.client == nil || len(request) == 0 || len(request) > modelmailbox.MaxRequestBytes || responseLimit < 1 || responseLimit > modelmailbox.MaxResponseBytes {
 		return nil, metrics.ModelRejected, ErrProvider
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.endpoint, bytes.NewReader(request))
+	// Whether the whole request reached the gateway's socket: only then can
+	// the gateway have logged the call (issue #1747).
+	// The transport's writer calls it, possibly after Do returned.
+	var written atomic.Bool
+	trace := &httptrace.ClientTrace{WroteRequest: func(info httptrace.WroteRequestInfo) { written.Store(info.Err == nil) }}
+	req, err := http.NewRequestWithContext(httptrace.WithClientTrace(ctx, trace), http.MethodPost, p.endpoint, bytes.NewReader(request))
 	if err != nil {
 		return nil, metrics.ModelRejected, ErrProvider
 	}
@@ -183,10 +243,27 @@ func (p *Provider) call(ctx context.Context, request []byte, responseLimit int) 
 	}
 	response, err := p.client.Do(req)
 	if err != nil {
+		if !written.Load() {
+			return nil, failedTransfer(ctx, err), ErrGatewayUnreached
+		}
 		return nil, failedTransfer(ctx, err), ErrProvider
 	}
 	defer response.Body.Close()
+	if values := response.Header.Values(ModelFailureHeader); response.StatusCode != http.StatusOK && len(values) == 1 && values[0] == GatewayRefusedFailure {
+		return nil, statusClass(response.StatusCode), ErrGatewayRefused
+	}
+	if response.StatusCode == http.StatusRequestEntityTooLarge {
+		return nil, metrics.ModelRequestTooLarge, ErrUpstreamRequestTooLarge
+	}
 	if response.StatusCode != http.StatusOK {
+		if values := response.Header.Values(ModelFailureHeader); response.StatusCode == http.StatusBadGateway && len(values) == 1 {
+			switch values[0] {
+			case RateLimitedFailure:
+				return nil, statusClass(response.StatusCode), ErrUpstreamRateLimited
+			case AnswerTruncatedFailure:
+				return nil, statusClass(response.StatusCode), ErrAnswerTruncated
+			}
+		}
 		return nil, statusClass(response.StatusCode), ErrProvider
 	}
 	media, _, err := mime.ParseMediaType(response.Header.Get("Content-Type"))

@@ -18,9 +18,42 @@ the repository (a local checkout, or a temporary shallow clone without
 
 It detects the build tool (Maven, Gradle, npm/pnpm/yarn, Python, Go), the
 modules with tests (`--module` to choose), an offline test command with a
-merged JUnit report where the build writes one, conservative test and harness
-globs, PostgreSQL sidecars for Quarkus and Spring datasources (throwaway
-credentials), and the CI job to require (`--check` to choose). The proposal
+merged JUnit report where the build writes one (Maven and Gradle reports,
+Vitest's built-in junit reporter for an npm `test` script that is Vitest, and
+pytest's `--junitxml=ai-sdlc-junit.xml` for a repository that uses pytest),
+conservative test and harness globs, PostgreSQL sidecars for Quarkus
+datasources and for Spring datasources set in the default profile (throwaway
+credentials), and the CI job to require (`--check` to choose). The required
+job is the pull request job whose steps run the ecosystem's tests; a matrix
+job contributes one check per combination (`build (17)`, or its name with
+`${{ matrix.* }}` expanded), and a workflow whose `pull_request` trigger has a
+`paths` filter, or a `branches` filter without `main`, is not required unless
+no other pull request job exists (then a note asks you to choose or add a
+check that runs on every pull request). Use block mappings with
+unquoted keys for static matrices. Axis values may be simple inline or block
+lists. Use simple keys such as `name: Unit`. Explicit mapping keys (`? key`)
+in a job or strategy and flow mappings on the next line under `strategy:`
+or `matrix:` require an explicit `--check`. Quoted keys and computed values
+can also prevent exact detection. If the runner OS is unknown, confirm OS parity manually.
+If the selected matrix cannot be expanded exactly (including computed values,
+include/exclude or colliding names), generation stops before writing files.
+Run `./install.sh init-manifest --repository OWNER/REPO --check 'build (17)'`
+with the exact context from a pull request. After review, pass the manifest
+to quickstart with `--project-manifest FILE`. Quickstart's own `--check`
+only checks prerequisites. For unresolved non-matrix jobs, the job id
+stands in and a warning asks for the real names. The notes list the commands that job runs and
+its toolchain version, to compare with `verification.command` and the image,
+and warn when the checkout's branch is not `main`. Maven tests that need
+Docker, which the verifier lacks, are excluded by name, skipped with
+`-DskipITs` or replaced by a failing placeholder, each with a `WARNING`; a
+static test count near or over the 8192-case report bound is noted too (for
+a pytest proposal, a static count of `def test` functions is noted whenever it
+finds any, with its limits: parametrized tests report more cases, and large or
+deeply nested files are not fully counted). A proposal without a JUnit report
+says so by name: verification repair is disabled and a candidate whose test
+fails ends the flow as `no-test-report`. The
+[bring your own repository](../bring-your-own-repository.md) guide walks
+through the review and making verification match CI. The proposal
 keeps every default (no network, required exit code, strict checks, resolved
 threads, zero human approvals). Because the manifest format refuses unknown
 fields, the **review before use** notes go to `REPO.project.json.review.md`
@@ -36,15 +69,17 @@ Start from [`examples/ai-sdlc-sample.project.json`](../../examples/ai-sdlc-sampl
 |---|---|
 | `verification.image` | The toolchain image pinned by digest. Tests run offline, so dependencies must be vendored, in the image, or in a sealed dependency cache (`verification.dependencies`). Browsers for UI tests must be in the image; see [browser UI tests](#optional-browser-ui-tests-playwright) |
 | `verification.command` | The test command as an argument list, run from the repository root. Tests it effectively excludes (a Maven `-Dtest=!PATTERN` entry in a run that does not reach Failsafe, pytest `--ignore=` or `--ignore-glob=`, also inside a `sh -c` script; `PYTEST_ADDOPTS`, `MAVEN_ARGS` or `MAVEN_OPTS` in `verification.env` drop them) are stated to the generator and the independent review, which count only executed tests as acceptance coverage; see [only executed tests count as coverage](verification-repair.md#only-executed-tests-count-as-coverage) |
-| `verification.result` | `exitCode: true`, plus an optional JUnit `junitPath` for per-test evidence. Without a report the decision is *weak* and the reviewer must judge it |
+| `verification.result` | `exitCode: true`, plus an optional JUnit `junitPath` for per-test evidence. Without a report the decision is *weak* and the reviewer must judge it, and [verification repair](verification-repair.md) does not run at all: a candidate whose test fails ends the flow as `no-test-report`. `install.sh plan`/`local` and `install.sh doctor --project-manifest` (check `verification-repair`) name a manifest without `junitPath`. For pytest, add `--junitxml=ai-sdlc-junit.xml` to the command and set `"junitPath": "ai-sdlc-junit.xml"` (see [`examples/context-peer.project.json`](../../examples/context-peer.project.json)) |
 | `verification.testGlobs` | The files that count as tests |
 | `verification.harnessGlobs` | Files a candidate may not change (build, dependency and test configuration, and the configuration of any `verification.analysis` tool, such as `.golangci.yml`, so a candidate cannot switch off its own analysis) |
 | `verification.env` | Optional reviewed toolchain variables, for example `GOTOOLCHAIN=local` |
 | `verification.dependencies` | Optional read-only dependency cache: `cachePath` (absolute; not under `/workspaces`, `/tmp`, `/runner`, `/etc`, `/proc`, `/sys`, `/dev`, `/run`, `/var/run`, `/var/tmp` or a system binary or library directory) and 1–32 `keyGlobs` naming the dependency-defining files (for Maven `**/pom.xml`, `.mvn/**`, `mvnw`), and an optional `overlayPath` for a candidate's sealed dependency overlay. Key files are harness files, except that a `pom.xml` change limited to dependency version updates is accepted (it must also be within `publication.allow`, for example `rest-villains/pom.xml`, or publication refuses it first); see [dependency version updates](dependency-cache.md#dependency-version-updates). With it, a command that runs Maven with a reactor selection (`-pl`/`--projects`) is refused, and so is a command whose program the check cannot read (a shell expansion such as `$MVN`, a command substitution, `env -S`, `xargs`): the cache is filled per module, so run `mvn -f <module>/pom.xml` per module. Omitted when absent, so existing digests do not change. See [the dependency cache](dependency-cache.md) and [`examples/quarkus-super-heroes-rest-villains.project.json`](../../examples/quarkus-super-heroes-rest-villains.project.json) |
 | `verification.services` | Optional backing services (databases, brokers) that the tests reach on `localhost`, in place of Quarkus Dev Services or Testcontainers. See [backing services](#optional-backing-services-for-the-tests) |
 | `verification.analysis` | Optional static analysis: up to 4 argv `commands` and one `timeoutSeconds` (10–300, at most 600 in total), for example `{"commands": [["go", "vet", "./..."]], "timeoutSeconds": 120}`. They run offline in `verification.image`, on the baseline and on the candidate. A command that passes on the baseline and fails on the candidate refuses it (`refused-candidate-analysis`). See the [candidate baseline](../architecture/candidate-quality-baseline.md#static-analysis) |
+| `verification.format` | Optional deterministic formatter: an argv `command`, one `timeoutSeconds` (10–300) and optional `paths` (up to 16 globs, each within a `publication.allow` pattern), for example `{"command": ["mvn", "-B", "-o", "-Dmaven.repo.local=/tmp/m2", "-Dmaven.repo.local.tail=/deps", "spotless:apply"], "timeoutSeconds": 180}`. After generation and before capture, the execution controller runs it on the exported candidate in one offline pod in `ai-sdlc-verifiers`: `verification.image`, `workingDir` and `env`, the sealed dependency cache (and an empty `overlayPath`), the verification CPU, memory and storage bounds, no network and the sandbox RuntimeClass. Its output is kept only when every file it changed is one the candidate already changed, matches `paths`, no harness glob and the publication rules, a second run changes nothing, and the formatted candidate fits the publication limits; otherwise the candidate is captured unformatted with the reason. See [the format step](#the-format-step). Omitted when absent, so existing digests do not change |
 | `publication` | The paths a candidate may change, and the file and size limits |
 | `publication.commitIdentity` | Optional `name` and `email` of the author, committer and `Signed-off-by` of every published commit. Defaults to `ai-sdlc[bot] <noreply@ai-sdlc.invalid>`; omitted when absent, so existing digests do not change. Images older than this field refuse a manifest that sets it, so reinstall the manifest without it before rolling back (see [rollback](publication-writer.md#rollback)). See [commit identity](publication-writer.md#commit-identity) |
+| `publication.outOfScopeModules` | Optional list (at most 64) of the repository's other module directories, which publication never takes, for example `["ui-super-heroes"]`. Admission's scope fit refuses an issue whose module declaration names only these modules (`scope-out-of-bounds`); an entry the `allow` list reaches, a test path (by directory, file name or `verification.testGlobs`), or one holding a Tekton module or npm directory, is ignored. It grants and denies no path. `init-manifest` writes it, keeping the longest leading part of the sorted list that fits the 16 KiB manifest bound and naming any modules left out in its review notes. Omitted when absent, so existing digests do not change; images older than this field refuse a manifest that sets it, so reinstall the manifest without it before rolling back. See [scope fit](admission-feedback.md#scope-fit-1338) |
 | `merge` | The required checks (context and GitHub App ID), strict checks, resolved threads, zero human approvals. `baseBranch` must be `main` |
 | `generation.toolchain` | Optional. The toolchain root inside `verification.image` and the directories under it for the generator's `PATH`. See below |
 | `delivery` | Optional. How merged changes reach the production namespace: the registry, the pinned base image, the rollout and smoke windows, and the modules with their Deployments and smoke paths. See [delivery](#delivery) |
@@ -63,7 +98,10 @@ Frameworks such as Quarkus (Dev Services) and Spring Boot (Testcontainers)
 start databases and brokers for their tests through a container engine. The
 offline verifier has none, so those tests fail. `verification.services`
 declares up to six reviewed services instead. Each one runs as a sidecar of
-every test pod, and the tests reach it on `localhost`.
+every test pod, and the tests reach it on `localhost`. `init-manifest`
+finds Maven tests that start containers and excludes, skips or flags them,
+each with a review note
+([Docker-dependent tests](../bring-your-own-repository.md#docker-dependent-tests)).
 
 Example: the `rest-villains` module of
 [quarkus-super-heroes](https://github.com/os-santiago/quarkus-super-heroes)
@@ -161,11 +199,14 @@ nodes. The pod deadline adds the longest `readySeconds`. The verifier
 namespace quota adds every service's CPU and memory to each of the three
 concurrent runs. The test timeout stays at most 600 seconds. With services,
 the candidate run's deadline must fit the signed verification command's
-1800-second lifetime. That deadline is 480 s of pulls, import wait and
+1800-second lifetime. That deadline is 600 s of pulls, import wait and
 margin, plus the longest `readySeconds`, `repeat` × `timeoutSeconds` and
 the analysis. The installer refuses a manifest that exceeds it with a
-message naming the budget. For example, 480 + 180 + 2 × 600 = 1860 is
-refused, and lowering `readySeconds` to 120 brings it to exactly 1800.
+message naming the budget. For example, 600 + 180 + 2 × 540 = 1860 is
+refused, and lowering `readySeconds` to 120 brings it to exactly 1800. The
+import wait grew from 120 to 240 seconds in #1740 (the overhead from 480 to
+600 seconds), so a manifest with services whose candidate run needed more
+than 1680 seconds of readiness, tests and analysis is now refused.
 
 The example is for illustration. The Maven image above has no project
 dependencies, and tests run offline, so use a toolchain image that already
@@ -220,7 +261,7 @@ The parts that differ from a Maven-only manifest are:
 
 ```json
 "image": "quay.io/os-santiago/ai-sdlc@sha256:fe07d3e8cf9489245d02854c9830a8b9c5c688005669210512911ba37d2be849",
-"command": ["sh", "-c", "mvn -B -o -C ... '-Dtest=!*IT' ... -f rest-villains/pom.xml test; ..."],
+"command": ["sh", "-c", "mvn -B -o -C ... -f rest-villains/pom.xml verify; ..."],
 "env": {
   "PLAYWRIGHT_BROWSERS_PATH": "/ms-playwright",
   "PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD": "1"
@@ -395,6 +436,261 @@ example's hardening.
   `UIResourceTests.tableFilters` failed (expected 1 row, found 100), and the
   other 71 tests passed.
 
+### Run the tests of the required CI check (integration tests)
+
+Verification must run the same tests as the target repository's required CI
+check, integration tests included, so that a candidate that would fail CI is
+refused before a pull request is published. quarkus-super-heroes#82 showed
+the gap: its candidate passed verification (Surefire unit tests only:
+`mvn ... '-Dtest=!*IT' ... test`) and the independent review, and its pull
+request #84 then failed the fork's required `build` check, which runs
+`./mvnw -B clean verify -pl rest-villains,rest-heroes` with Dev Services:
+`VillainResourceIT` (Failsafe) had 4 failures and 3 errors.
+
+The UI-tests example
+([`examples/quarkus-super-heroes-ui-tests.project.json`](../../examples/quarkus-super-heroes-ui-tests.project.json))
+therefore runs `verify` for each module and merges both report directories:
+
+```sh
+mvn -B -o -C -Dmaven.repo.local=/tmp/m2 -Dmaven.repo.local.tail=/deps -f rest-villains/pom.xml verify; v=$?
+mvn -B -o -C -Dmaven.repo.local=/tmp/m2 -Dmaven.repo.local.tail=/deps -f rest-heroes/pom.xml verify; h=$?
+{ echo '<testsuites>'
+  for f in rest-villains/target/surefire-reports/TEST-*.xml rest-villains/target/failsafe-reports/TEST-*.xml \
+           rest-heroes/target/surefire-reports/TEST-*.xml rest-heroes/target/failsafe-reports/TEST-*.xml; do
+    [ -f "$f" ] && sed -e '1{/^<?xml/d}' -- "$f"; done
+  echo '</testsuites>'; } > ai-sdlc-junit.xml
+[ $h = 0 ] || exit 1; exit $v
+```
+
+(one line in the manifest). The design:
+
+- **Both modules, every time.** The required check builds both modules on
+  every pull request, so a candidate that breaks either one fails it. The
+  two POMs are independent (no parent, no inter-module dependency), so
+  `-f <module>/pom.xml verify` per module builds exactly what CI's
+  `-pl rest-villains,rest-heroes` builds. A reactor selection (`-pl`) is
+  refused with a dependency cache, and selecting only the changed modules
+  would need repository state the static, deterministic command does not
+  read. Running both also keeps the baseline, cross and candidate reports
+  comparable.
+- **No test exclusion.** The command has no `-Dtest` and no `-DskipITs`:
+  Surefire runs its default includes, UI tests included, and Failsafe runs
+  the `*IT` classes, `UIResourceIT` (Playwright, with the image's Chromium)
+  and `VillainResourceIT`/`HeroResourceIT` included. The derived test
+  exclusions ([only executed tests count](verification-repair.md#only-executed-tests-count-as-coverage))
+  are now none for this manifest, so the generator and the reviewer may count
+  integration tests as coverage. CI's `-Dquarkus.http.host=0.0.0.0` and
+  `-Dmaven.compiler.release=25` change no test result (the POMs already set
+  release 25) and are left out.
+- **The datasource reaches the packaged application.**
+  `@QuarkusIntegrationTest` starts the packaged application
+  (`java -jar target/quarkus-app/quarkus-run.jar`) in the `prod` profile as a
+  child process. That process inherits the environment of the Failsafe JVM,
+  which inherits Maven's, so `verification.env` (`QUARKUS_DATASOURCE_*`,
+  `QUARKUS_DEVSERVICES_ENABLED=false`, `QUARKUS_OTEL_SDK_DISABLED=true`)
+  configures it with no `quarkus.test.arg-line` or other change. The
+  application's `quarkus.http.test-port=0` picks a free loopback port, and
+  its `%prod` `import.sql` loads the 100 rows `VillainResourceIT` counts.
+  Each module's application uses its own service (villains on 5432, heroes
+  on 5433), and the schema is dropped and created at each start, so the unit
+  tests and the integration tests of one run do not see each other's rows.
+- **One JUnit report.** Failsafe writes the same `TEST-*.xml` format as
+  Surefire. A case's identity includes its suite and class, so
+  `UIResourceIT.tableFilters` and the `UIResourceTests.tableFilters` it
+  inherits are separate tests. The merged report holds 319 cases on
+  `main`, within the 8192-case bound (`MaxTests`).
+- **Deterministic.** Plain Maven lifecycle phases, no generative step.
+
+How the decision rules read integration tests (no rule changed; pinned by
+`runtime/k8s/internal/repositorytests/integration_reports_test.go`):
+
+- **Candidate.** A failing integration test fails Failsafe's `verify` goal,
+  so the run exits non-zero with the failing cases in its report:
+  `candidate-failed`, repairable, with those tests in the repair feedback.
+  On PR #84's head the report held 7 failing `VillainResourceIT` cases, the
+  ones CI reported.
+- **Cross run** (base code, candidate tests). Maven stops after a Surefire
+  failure, so when the candidate's new unit tests fail on the base code (the
+  usual fail-to-pass), Failsafe does not run and the integration tests are
+  missing from the cross report. A missing test is neither a regression nor
+  fail-to-pass evidence: the unit tests carry the evidence. A new
+  integration test alone is evidence too: with the unit tests green, the
+  cross run reaches Failsafe and reports it failing.
+- **Baseline and regressions.** The baseline runs the whole suite, so an
+  integration test that passed on the base code and no longer passes is a
+  `regression`, and a base that already fails one is visible as such.
+- **Flaky integration tests** (since `decide/v10`, the
+  [baseline noise rule](../architecture/generic-inner-loop.md#baseline-noise-rule-decidev10-issue-1317)).
+  A test that fails in the baseline, or an existing test the candidate did
+  not change that fails only in the cross run, is never fail-to-pass
+  evidence, so a flake cannot pass a candidate. A flake in the baseline
+  alone changes no decision; one in the candidate run is still
+  `candidate-failed`.
+- **Already satisfied.** It needs the baseline, cross and candidate runs to
+  exit zero; integration tests are just more tests there.
+- **Repetition** (`repeat` > 1) runs each repetition on a fresh copy of the
+  tree, against the same services; `drop-and-create` resets the schema at
+  every application start, so repetitions agree unless a test is flaky
+  (`uncertain`).
+
+**Dependency cache.** The key does not include the command, so an existing
+sealed cache serves the new command. Its fill (`maven-dependencies`,
+`no-tests` resolution, which the verifier's automated fill uses) already
+runs `-DskipTests -DskipITs verify`: that loads the Failsafe plugin with its
+declared dependencies, packages the application (Quarkus augmentation and
+`quarkus-maven-plugin`, `maven-jar-plugin`), resolves every test-scoped
+dependency, runs `quarkus:go-offline`, and resolves the JUnit Platform
+provider for every Surefire and Failsafe version in the build. The fill runs
+in both the Maven image and the verification image (the `-browser` fill),
+so the lifecycle plugin versions of both Maven versions are cached. No
+change to the fill was needed; the local proof below filled an empty cache
+with that exact step script and then ran the build offline (see below for
+how its command differed from the shipped one).
+
+**Runtime.** Locally (below) the new command took 220 seconds on `main`,
+against 164 seconds for the former unit-only command (+34 %), with the same
+2 CPUs and 3 GiB. `timeoutSeconds` stays at 600, which is also the schema's
+maximum (30–600). A Kata VM over network storage is slower than this
+measurement (the Tekton `build_test` of one module takes about 4–5 minutes
+there): measure the first verification of an installation (the run pods'
+start and completion times) before relying on the margin. A run the
+runner's timeout kills stops the verification as `verification-timeout`, an
+infrastructure stop that spends no repair
+([verification repair](verification-repair.md#a-killed-run-is-an-infrastructure-stop)).
+The whole budget has to fit the verification's window. Since issue #1852,
+the execution command's window adds the candidate run pod's deadline to the
+generation lifetime: 600 s of pulls, import wait and margin, plus `repeat` x
+`timeoutSeconds`, the longest service readiness and the analysis. The window
+is capped at 55 minutes (3,300 s). The verification command inherits what
+is left of that window at the hand-off, at most 30 minutes (1,800 s). The
+runs start only after the source fetch, the dependency cache and overlay,
+and the pod creates (*prep*), and they stop 60 seconds before the
+verification command expires. The time the runs get is therefore:
+
+```text
+remaining = min(1800, commandExpiry - handoff)
+runs      = remaining - 60 - prep
+```
+
+The candidate run fits when its deadline (600 s plus `repeat` x
+`timeoutSeconds` plus services and analysis) is at most `runs`.
+
+When the hand-off still leaves the whole 1,800 s, the guaranteed bound is
+`repeat` x `timeoutSeconds` <= 1,140 s minus prep, without services or
+analysis. For example, 570 x 2 or 380 x 3 is guaranteed. `timeoutSeconds`
+600 with `repeat` 2 is accepted but not guaranteed: 1,200 s of tests fit
+only when the pulls and the import wait together take less than about
+480 s minus prep, instead of their 540 s allowance. That usually holds with
+cached images, but it is not a guarantee.
+
+The hand-off leaves the whole 1,800 s only when the 55-minute cap does not
+cut the window first. The generation lifetime is the generation budget plus
+260 s of claim overhead, the toolchain start (180 s when the manifest
+declares a generation toolchain) and 480 s for queueing, preparation and the
+hand-off. With the largest verification budget (1,800 s), at the default
+600 s generation budget without a toolchain, the window is 3,140 s, and even
+a hand-off at the end of the generation lifetime (1,340 s) leaves 1,800 s.
+With a toolchain the cap cuts 20 s: a hand-off at the end of the generation
+lifetime leaves 1,780 s. A smaller verification budget shortens the window
+by the same amount, so a hand-off at the end of the generation lifetime
+leaves exactly the candidate run's deadline, which the stop margin and prep
+then cut: such a run fits only when the hand-off came at least 60 s plus
+prep before the end of the generation lifetime. The worst case is the
+1,800 s generation budget with a toolchain. A generation that uses its whole
+budget hands off at the earliest at 2,240 s, which leaves 1,060 s (1,000 s
+after the stop margin, so at most 400 s of tests minus prep). A hand-off
+that also uses the 480 s allowance comes at 2,720 s and leaves only 580 s,
+less than the 600 s of pulls, import wait and margin, so no verification
+can finish. With large generation budgets, keep the suite small, or lower
+the generation budget.
+
+Runs that do not finish in time stop as `verification-window`, a named
+infrastructure stop that spends no repair. Lower `timeoutSeconds` or
+`repeat` when your suite really needs the whole budget.
+Under Kata the packaged application of an `@QuarkusIntegrationTest` can
+take longer to report its start than Quarkus waits by default
+(`quarkus.test.wait-time`, 60 seconds). The test then errors with
+`IllegalStateException: Unable to determine the status of the running
+process` (quarkus-super-heroes#87, rest-villains `UIResourceIT`, on the
+baseline). Add `-Dquarkus.test.wait-time=180` to both Maven invocations
+(Surefire and Failsafe pass Maven user properties to the forked test JVM, and
+a plain number is read as seconds), or set `QUARKUS_TEST_WAIT_TIME` in
+`verification.env`. A normal start takes seconds, so the wait costs time only
+when the application really is slow; a run that then outlives
+`timeoutSeconds` stops as `verification-timeout`. Changing the command
+changes the manifest digest, so reinstall the manifest with an authority
+rotation. Separate per-module exit codes are not needed: the command already
+exits non-zero when either module fails, and the rules read each module's
+results from the merged report.
+If the runs time out, do not drop the integration tests: more CPU helps little
+(4 CPUs measured 198 seconds against 220, because the run is mostly a
+sequence of JVM starts and tests that wait on I/O), and the remaining
+options are a faster storage class for the dependency cache and workspace,
+or running the two modules' builds concurrently in the command (not
+measured; it needs the memory of two Maven builds at once).
+
+Measured on 2026-12-15 with podman (runc, not Kata) on a 16-core host: one
+pod with network `none` (loopback only) per run, the two PostgreSQL
+services of the manifest (same image, environment, uid and port), and the
+verification image as uid 1000 with a read-only root, 2 CPUs, a 3 GiB
+memory limit, the runner's clean environment plus `verification.env`, the
+filled cache read-only at `/deps` and an empty `/deps-overlay`. The cache was
+filled first, online, by the extracted maven step of `maven-dependencies`
+(`no-tests`, flat layout) for each module, in the Maven image and then the
+verification image, as the verifier's fill pipeline runs it (116, 41, 38
+and 37 seconds; 636 MB).
+
+The rows below come from the original proof script, whose Maven command was
+not byte for byte the shipped one: it read a different local repository
+tail (the overlay ahead of the cache) and set the tail's
+`ignoreAvailability`. The shipped command (above, tail `/deps` only) was
+rerun the same way afterwards and agreed: `main` exited 0 in 217 seconds,
+and PR #84's head exited 1 with the same 7 `VillainResourceIT` failures
+that CI reported.
+
+| Tree | Command | Result | Duration | Peak memory (cgroup, page cache included) |
+|---|---|---|---|---|
+| `main` (`c70eb40`) | former, `test` | exit 0; 140 + 129 unit tests | 164 s | 2.46 GB |
+| `main` (`c70eb40`) | new, `verify` | exit 0; 140 + 25 (villains), 129 + 25 (heroes); 319 cases, all pass | 220 s | 2.72 GB |
+| PR #84 head (`a26cfcf`) | new, `verify` | exit 1; `VillainResourceIT` 4 failures and 3 errors (the tests and lines CI reported), rest-heroes passes; 319 cases, 7 fail | 219 s | 2.66 GB |
+| `main` (`c70eb40`) | new, `verify`, 4 CPUs | exit 0; 319 cases, all pass | 198 s | 2.70 GB |
+
+Nothing was written to the pod-local Maven head (`/tmp` held 272 KB), and the
+workspace grew to 215 MB (1 GiB `emptyDir`).
+
+**Memory headroom (#1303).** The peak column counts the page cache, which
+the kernel lets grow to the limit and reclaims under pressure, so it says
+little about headroom. A rerun of the shipped command on `main` on
+2026-12-16, the same way, sampled the container's `memory.stat` every second:
+`memory.peak` reached the full 3 GiB and the `memory.events` `max` counter
+was 1, with no `oom_kill`, while the anonymous memory, which cannot be
+reclaimed, peaked at 2.09 GB (65% of the limit; page cache 1.08 GB; exit 0
+in 220 s, 319 cases). The 3 GiB default therefore stays, and stays
+configurable per project (`verification.memory`). How to size it, and when
+to raise it, is in
+[bring your own repository](../bring-your-own-repository.md#memory). A run
+that does exceed it stops as `verification-out-of-memory`.
+
+The `rest-villains` example
+([`examples/quarkus-super-heroes-rest-villains.project.json`](../../examples/quarkus-super-heroes-rest-villains.project.json))
+stays the minimal, plain Maven image variant: without a browser it cannot
+run `UIResourceTests` or `UIResourceIT`, so it does not match the fork's
+required check. Use the UI-tests example's command for that repository. Its
+`tekton.modules` entry passes `-DskipITs=true` because its verification runs
+`test`: the generator's `build_test` then runs what verification runs. The
+plain image could run the other integration tests: measured the same way,
+`verify '-Dtest=!UIResourceTests,!*IT' -Dsurefire.failIfNoSpecifiedTests=false
+'-Dit.test=IT*,*IT,*ITCase,!UIResourceIT' -Dfailsafe.failIfNoSpecifiedTests=false`
+ran 137 unit and 22 integration test cases on `main` (exit 0, 130 s, 1.31 GB
+anonymous peak) and failed PR #84's head with the 7 `VillainResourceIT`
+failures. It is not shipped, because the
+[test exclusion derivation](verification-repair.md#only-executed-tests-count-as-coverage)
+states no `-Dtest` exclusion in a run that reaches Failsafe and does not
+read `-Dit.test`, so the generator and the reviewer would no longer be told
+that `UIResourceTests` and `UIResourceIT` never run. An `-Dit.test` with
+exclusions only (`!UIResourceIT`) is not a shortcut: Failsafe then runs every
+test class, the unit tests included.
+
 ### Optional: a toolchain for the generator
 
 A top-level `generation.toolchain` section declares a self-contained
@@ -447,7 +743,15 @@ expected value, most of them on one issue
 ([evidence](../evidence/2026-11-26-claude-cli-agent-experiment.md)). A generation toolchain (#831) or a verification repair (#837)
 would catch these mechanically.
 
-The Python example runs the suite as `python3 -I -B -m unittest discover -s . -t .`.
+The Python example runs the suite as `python3 -I -B -m unittest discover -s . -t .`,
+which writes no JUnit report, so verification repair does not run for it.
+`init-manifest` proposes this command only for a repository that does not use
+pytest; for one that does (pytest in `pyproject.toml`, `setup.cfg`,
+`requirements.txt` or `tox.ini`, or a root `conftest.py` or `pytest.ini`) it
+proposes `python3 -I -B -m pytest -p no:cacheprovider --junitxml=ai-sdlc-junit.xml`
+with `junitPath`, and a `WARNING` to replace the image with one that has pytest.
+With `-I` the repository root is not on `sys.path`; a root `conftest.py` or
+pytest's `pythonpath` setting puts it back.
 Isolated mode (`-I`) keeps the candidate's working tree off `sys.path` until
 discovery starts, so a candidate's `unittest.py` or `sitecustomize.py` cannot
 replace the test runner, and it ignores `PYTHON*` variables; `-B` keeps the
@@ -595,8 +899,8 @@ it with `--delivery` (see [Install](#2-install)). Images older than this
 section refuse a manifest that sets it, so install the manifest with it only
 on images that include it, and remove it before rolling back. The same holds
 for `soakSeconds` on its own: images before it (migration 0063) refuse a
-manifest that sets it, and for `modules[].nodePort`: images before it refuse
-a manifest that sets it.
+manifest that sets it, and for `modules[].nodePort` and `modules[].path`:
+images before them refuse a manifest that sets them.
 
 [`examples/quarkus-super-heroes-rest-villains.project.json`](../../examples/quarkus-super-heroes-rest-villains.project.json)
 declares one module:
@@ -619,6 +923,12 @@ declares one module:
 The example's base digest is a placeholder (all zeros): replace it with the
 digest of the base image you pushed to the registry.
 
+[`examples/otel-example-quarkus.project.json`](../../examples/otel-example-quarkus.project.json)
+delivers a single-module repository: its `tekton.modules` entry is the root,
+`"."`, and its delivery module names the image `otel-example-quarkus` and
+builds the root with `"path": "."`. Its `paths` are root globs such as
+`src/main/java/**`, within its `publication.allow`.
+
 | Field | Rule |
 |---|---|
 | `namespace` | A DNS label: the production namespace. It must equal the installation's `--environment` (the authority policy environment) and differ from the chart's runtime namespace. It cannot be a cluster, platform or runtime namespace: `default`, `openshift`, `konflux`, `cert-manager`, `local-path-storage`, `kind-registry`, `build-service`, `integration-service`, `release-service`, any `kube-*`, `openshift-*`, `tekton-*` or `konflux-*` namespace, or one of the runtime's own (`ai-sdlc-runtime`, `ai-sdlc-ci`, `ai-sdlc-delivery`, `ai-sdlc-dependencies`, `ai-sdlc-executors`, `ai-sdlc-verifiers`, `ai-sdlc-reviewers`, `ai-sdlc-builds`, `ai-sdlc-browser`, `ai-sdlc-vuln-intake`, `ai-sdlc-platform`) |
@@ -627,8 +937,9 @@ digest of the base image you pushed to the registry.
 | `rolloutSeconds` | How long a rollout may take: 30–1800 |
 | `smokeSeconds` | How long the smoke checks may take: 10–600 |
 | `soakSeconds` | Optional, 0–900 (default 0, omitted from the canonical form). After the first passing smoke round, how long every smoke round must keep passing and the module's pods must neither restart a container nor leave readiness; any failure rolls the release back (`soak-smoke-failed`, `soak-restart`, `soak-unready`). 0 certifies on the first passing round. See [soak window](delivery-controller.md#soak-window) |
-| `modules` | 1–8 modules, with distinct names and distinct Deployments |
-| `modules[].name` | A `tekton.modules` entry (the Maven module the reviewed catalog builds) that is also a DNS label: it names the module's image repository. A manifest with `delivery` therefore needs a `tekton` section |
+| `modules` | 1–8 modules, with distinct names, distinct module directories and distinct Deployments |
+| `modules[].name` | A DNS label: it names the module's image repository. Without `path` it is also the `tekton.modules` entry (the Maven module the reviewed catalog builds). A manifest with `delivery` therefore needs a `tekton` section |
+| `modules[].path` | Optional (default: `name`, omitted from the canonical form): the module directory the image is built from, another `tekton.modules` key, for a module whose directory cannot be a DNS label. A single-module repository whose `pom.xml` is at the root declares `tekton.modules["."]` and `"path": "."`. It must be a relative directory without dot segments or `.`, differ from `name`, and belong to one module only. The image pipeline builds this directory and pushes the image under `name`; a dependency refresh fills it ([production-delivery.md](production-delivery.md#another-repository)) |
 | `modules[].paths` | 1–16 distinct globs that select the module for a merge. Each must be within one `publication.allow` pattern: every path it matches, that pattern matches. The check is conservative: `rest-villains/src/main/java/**` is within `rest-villains/src/main/java/**` or `rest-villains/**`, while `rest-villains/**` is not within `rest-villains/src/main/java/**`, and a segment with a wildcard is within only the same segment, `*` or `**`. A glob that a `publication.deny` pattern or the always-denied repository automation (`.github/**`, `**/.gitmodules`, `**/.gitattributes`, `**/CODEOWNERS`) fully covers is refused: it could never select its module |
 | `modules[].deployment`, `modules[].container` | DNS labels: the Deployment in `namespace` and the container whose image is replaced |
 | `modules[].port` | The container port the smoke checks reach: 1–65535 |
@@ -695,3 +1006,104 @@ reconfiguration.
 
 File an issue in the repository. No marker is needed: the installed manifest
 selects verification with the repository's own tests (`repository-tests/v1`).
+
+## The format step
+
+A formatting gate in `verification.command` (for example Spotless's
+`spotless:check`, bound to `verify`) refuses a candidate whose behaviour is
+correct but whose layout is not, and that refusal spends a verification
+repair. `verification.format` solves it with a tool instead of a model
+attempt (issue #1512):
+
+1. The generation ends and its workspace is exported, as before.
+2. When the bound manifest declares `verification.format`, the execution
+   controller runs the formatter on the exported tree in one pod in
+   `ai-sdlc-verifiers` (`format-<id>`): the runner imports the tree, runs the
+   formatter once and, when it changed tracked files, once more on a fresh
+   copy of its output, and writes one bounded result line with the changed
+   files. A second run that times out, or that a signal killed or that never
+   started, reports its own timeout or cause, decided as a first run's would
+   be; a second run that exits nonzero by itself judged only the formatter's
+   own output, so it is `refused/not-idempotent` and the candidate is
+   captured unformatted. Build output the formatter writes is never read.
+3. Capture keeps the formatted tree only when all of these hold: the
+   formatter exited 0 within its timeout; the second run changed nothing
+   (idempotent); no tracked file was removed; every changed file is one the
+   candidate itself added or changed, matches `paths` (when set), matches no
+   harness glob and is allowed by `publication`; the formatted candidate is
+   not the base tree and fits `maxChangedFiles`, `maxFileBytes` and
+   `maxChangedBytes`. The candidate delta is then built from the formatted
+   tree, so verification, the independent review and publication all see
+   exactly that tree, and the published tree is the verified tree. The raw
+   export stays recorded by its digest.
+4. Otherwise the candidate is captured exactly as generated, never silently
+   rewritten, and verification decides it as before.
+
+The worker's capture line names the outcome, for example
+`candidate-captured format=applied formatFiles=2` or
+`format=refused/untouched-path`. Outcomes: `applied`, `unchanged`,
+`failed` (`formatter-exit`, `formatter-timeout`, `result-invalid`),
+`refused` (`not-idempotent`, `removed-file`, `truncated`, `unknown-path`,
+`untouched-path`, `outside-paths`, `harness`, `publication-scope`,
+`publication-limits`, `reverts-candidate`) and `skipped` (`installation`,
+`time`, `dependencies-unavailable`, `external-review`, `infrastructure`,
+`candidate-invalid`, `formatter-unavailable`). A repair whose only difference from the refused
+candidate was formatting is refused as `repair-no-change`.
+
+The step calls no model. It stops a run in one case only: a formatter that
+ran and exited with its own nonzero verdict refused the candidate's tree,
+and the capture is refused as `capture-format-failed` (issue #1831). It is
+not captured unformatted and handed to verification unnoticed. An exit that
+is no verdict on the candidate skips the step, and the candidate is captured
+unformatted as before. The runner's own observation decides first, not the
+exit code alone:
+
+- `skipped/formatter-unavailable`: the runner found no such program on the
+  reviewed `PATH` (exit 127) or could not start it, or a shell wrapper
+  exited 127 ("not found") or 126 ("cannot execute");
+- `skipped/infrastructure`: the runner saw a signal kill the formatter (an
+  out-of-memory kill, say), or a shell wrapper exited 129 to 192 (128 plus
+  a signal number).
+
+Any other exit is the formatter's verdict, including 125, 128 or 200
+exited by the command itself.
+
+Exit 124 is a timeout only when the step's own `timeoutSeconds` expired. A
+`timeout` wrapper inside the format command exits 124 on its own expiry,
+which is the command's verdict and refuses the capture: bound the formatter
+with `timeoutSeconds` instead. Each outcome is counted in
+[`ai_sdlc_candidate_format_total`](metrics.md#candidate-format), so a
+formatter that cannot run on any candidate shows there (and in the worker's
+capture line) rather than passing silently. A changed file that does not parse is
+normally caught earlier, by the launcher's
+[syntax gate](executor-failure-diagnostics.md#syntax-invalid-exit-29), which
+feeds it back to the generation. A formatter that fails on files the
+candidate did not touch (for example an intentionally invalid fixture) stops
+every candidate in the same way. **Upgrade note:** before this change such a
+formatter was recorded as `failed/formatter-exit` and the candidate went on
+unformatted; now every candidate of that repository stops as
+`capture-format-failed`. Before upgrading, run the manifest's format command
+on the base branch: it must exit 0. `format.paths` does not help here: it
+only limits which of the formatter's changes capture accepts, and the
+formatter's exit is decided before those paths are checked. Exclude the
+offending files in `verification.format.command` itself (for example
+`ruff format --exclude tests/fixtures`) or in the formatter's own
+configuration (`extend-exclude` in `ruff.toml`), or fix them. It needs both formatter
+timeouts, two minutes and its 25-second cleanup bound of the attempt's
+claim before capture; a generation that used its whole budget is captured
+unformatted (`skipped/time`). The pod and its ConfigMap are deleted before
+capture's margin starts; a deletion that fails is retried after the
+controller's later format runs. External review repairs are not
+reformatted.
+
+Installation: in verification mode, when the installed manifest declares a
+formatter, the chart binds the execution controller to the
+`execution-format` Role in `ai-sdlc-verifiers` (create, get and delete its
+pod and settings ConfigMap, exec into the transfer sidecar, read the pod's
+log, read the sealed cache claim, list network policies) and sets
+`AI_SDLC_CANDIDATE_FORMAT=pods` on the worker. `candidate.formatStep:
+false` opts out; the step is then `skipped/installation`. The pod counts
+against the verifier namespace quota; when a verification holds it, the
+create is refused and the candidate is captured unformatted
+(`skipped/infrastructure`).
+

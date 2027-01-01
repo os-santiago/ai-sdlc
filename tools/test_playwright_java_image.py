@@ -19,7 +19,7 @@ class PlaywrightJavaImageTests(unittest.TestCase):
 
     def test_base_and_every_download_are_pinned(self):
         base = re.search(r'^ARG BASE=(\S+)$', self.containerfile, re.MULTILINE).group(1)
-        self.assertRegex(base, r'^docker\.io/library/eclipse-temurin@sha256:[0-9a-f]{64}$')
+        self.assertRegex(base, r'^docker\.io/library/eclipse-temurin:[0-9][^@:]*-jdk-noble@sha256:[0-9a-f]{64}$')
         froms = [line.split()[1] for line in self.instructions if line.startswith('FROM ')]
         self.assertEqual(froms, ['${BASE}', '${BASE}', 'toolchain', 'toolchain'])
         # Every file download is checksum-verified, and only in the build-only stage.
@@ -81,6 +81,20 @@ class PlaywrightJavaImageTests(unittest.TestCase):
         expected = ':'.join(re.findall(r'"([^"]+)"', search))
         self.assertIn('env -i PATH=' + expected + ' ', smoke)
 
+
+    def test_every_apt_fetch_retries_transient_failures(self):
+        # Issue #1392: a snapshot.ubuntu.com 503 failed main's image build.
+        # Every stage that runs apt (directly or via --with-deps) configures
+        # apt's bounded retry, and the published stage drops the file again.
+        code = re.sub(r'\\\n', ' ', re.sub(r'(?m)^[ \t]*#.*\n', '', self.containerfile))
+        stages = re.split(r'^FROM ', code, flags=re.MULTILINE)
+        apt_stages = [stage for stage in stages if 'apt-get' in stage or '--with-deps' in stage]
+        self.assertEqual(len(apt_stages), 2)
+        for stage in apt_stages:
+            self.assertIn('Acquire::Retries "5";', stage)
+            self.assertIn('> /etc/apt/apt.conf.d/80retries', stage)
+        toolchain = next(stage for stage in stages if stage.startswith('${BASE} AS toolchain'))
+        self.assertIn('rm -f /etc/apt/apt.conf.d/50snapshot /etc/apt/apt.conf.d/80retries', toolchain)
 
 if __name__ == '__main__':
     unittest.main()

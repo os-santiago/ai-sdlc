@@ -2,15 +2,28 @@ package store
 
 import (
 	"context"
+	"errors"
 	"net/url"
 	"os"
 	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
-func upgradeFixture(t *testing.T, omitted int) (*DB, string, []MigrationIdentity) {
+func previousReleaseFixture(t *testing.T) (*DB, string, []MigrationIdentity) {
+	t.Helper()
+	catalog, err := MigrationCatalog()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return upgradeFenceFixture(t, len(catalog)-1)
+}
+
+// Historical upgrades pin the number of installed migrations, independent of future additions.
+func upgradeFenceFixture(t *testing.T, count int) (*DB, string, []MigrationIdentity) {
 	t.Helper()
 	base := testDB(t)
 	ctx := context.Background()
@@ -42,7 +55,10 @@ func upgradeFixture(t *testing.T, omitted int) (*DB, string, []MigrationIdentity
 	if err != nil {
 		t.Fatal(err)
 	}
-	source := slices.Clone(catalog[:len(catalog)-omitted])
+	if count < 0 || count > len(catalog) {
+		t.Fatalf("invalid migration prefix %d for catalog of size %d", count, len(catalog))
+	}
+	source := slices.Clone(catalog[:count])
 	if _, err = db.Pool.ExecContext(ctx, `CREATE TABLE public.schema_migrations(filename text PRIMARY KEY,applied_at timestamptz NOT NULL DEFAULT now())`); err != nil {
 		t.Fatal(err)
 	}
@@ -105,7 +121,7 @@ func assertUpgradeReport(t *testing.T, r UpgradeMigrationObservation, state stri
 }
 
 func TestUpgradeObservationPreservesPendingAndCompletedHistory(t *testing.T) {
-	db, name, source := upgradeFixture(t, 1)
+	db, name, source := previousReleaseFixture(t)
 	ctx := context.Background()
 	before := upgradeHistory(t, db)
 	report, err := db.InspectUpgradeMigrations(ctx, name, source)
@@ -134,12 +150,12 @@ func TestUpgradeObservationPreservesPendingAndCompletedHistory(t *testing.T) {
 }
 
 func TestUpgradeObservationDetectsPartialMigrationWithoutClaimingRollback(t *testing.T) {
-	db, name, source := upgradeFixture(t, 2)
+	db, name, source := upgradeFenceFixture(t, 110)
 	ctx := context.Background()
 	before := upgradeHistory(t, db)
 	catalog, _ := MigrationCatalog()
 	last := catalog[len(catalog)-1].Filename
-	if last != "0073_delivery_policy_frozen.sql" {
+	if last != "0112_per_kind_repair_budget.sql" {
 		t.Fatal("Update the explicit final-file rollback assertions for the new migration")
 	}
 	// First pending file commits; fail recording the second file so its DDL and
@@ -230,8 +246,114 @@ func TestUpgradeObservationDetectsPartialMigrationWithoutClaimingRollback(t *tes
  AND to_regclass('public.intake_lane_holds') IS NOT NULL
  AND EXISTS(SELECT 1 FROM pg_policy WHERE polname='intake_lane_hold_writer')
  AND to_regprocedure('public.intake_plan_admission_exhausted(text)') IS NOT NULL
- AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='delivery_runs_reason_check') NOT LIKE '%policy-frozen%'`).Scan(&finalFileAbsent); err != nil || !finalFileAbsent {
+ AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='delivery_runs_reason_check') LIKE '%policy-frozen%'
+ AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='verification_stops_decision_check') LIKE '%verification-timeout%'
+ AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='verification_stops_decision_check') LIKE '%verification-out-of-memory%'
+ AND to_regclass('public.stop_feedback') IS NOT NULL
+ AND EXISTS(SELECT 1 FROM pg_policy WHERE polname='stop_feedback_reader')
+ AND EXISTS(SELECT 1 FROM pg_constraint WHERE conname='execution_failures_no_change_check')
+ AND EXISTS(SELECT 1 FROM information_schema.columns WHERE table_name='tool_calls' AND column_name='pipeline')
+ AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='review_runs_reason_check') LIKE '%criterion-conflict%'
+ AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='stop_feedback_stop_check') LIKE '%criterion-conflict%'
+ AND EXISTS(SELECT 1 FROM pg_constraint WHERE conname='stop_feedback_review_stop_check')
+ AND to_regclass('public.repository_readiness') IS NOT NULL
+ AND to_regclass('public.readiness_feedback') IS NOT NULL
+ AND (SELECT count(*) FROM information_schema.columns WHERE table_name='intake_lane_holds' AND column_name IN ('cause','base_revision'))=2
+ AND EXISTS(SELECT 1 FROM pg_constraint WHERE conname='intake_lane_holds_reason_shape')
+ AND (SELECT count(*) FROM information_schema.columns WHERE table_name='verification_stops' AND column_name IN ('review','evidence'))=2
+ AND EXISTS(SELECT 1 FROM pg_constraint WHERE conname='verification_stops_review_decision_check')
+ AND EXISTS(SELECT 1 FROM pg_policy WHERE polname='stop_feedback_reader' AND polrelid='public.verification_stops'::regclass)
+ AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='stop_feedback_stop_check') LIKE '%already-satisfied-unconfirmed%'
+ AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='merge_requests_reason_check') LIKE '%required-check-infra-retry%'
+ AND pg_get_indexdef('public.merge_requests_publication_attempt'::regclass) LIKE '%required-check-infra-retry%'
+ AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='verification_stops_decision_check') LIKE '%module-mismatch%'
+ AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='verification_failures_reason_check') LIKE '%module-mismatch%'
+ AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='verification_repair_feedback_reason_check') LIKE '%module-mismatch%'
+ AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='stop_feedback_stop_check') LIKE '%module-mismatch%'
+ AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='stop_feedback_stop_check') LIKE '%already-satisfied-unconfirmed-modified%'
+ AND (SELECT count(*) FROM pg_constraint WHERE conname IN ('verification_stops_review_decision_check','stop_feedback_stop_check') AND convalidated)=2
+ AND to_regclass('public.merge_strandings') IS NOT NULL
+ AND to_regprocedure('public.flow_console_held_decision(text,integer)') IS NOT NULL
+ AND to_regclass('public.review_findings') IS NOT NULL
+ AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='stop_feedback_stop_check') LIKE '%review-changes-requested%'
+ AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='stop_feedback_review_stop_check') LIKE '%review-changes-requested%'
+ AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='execution_candidates_external_review_addressed_check') LIKE '%PRRT\_%'
+ AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='execution_candidates_external_review_addressed_check') LIKE '%a-f0-9]{24}%'
+ AND EXISTS(SELECT 1 FROM pg_policy WHERE polname='stop_feedback_reader' AND polrelid='public.verification_repair_handoffs'::regclass)
+ AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='merge_strandings_reason_check') LIKE '%retried%'
+ AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='merge_strandings_reported_reason_check') LIKE '%retried%'
+ AND (SELECT count(*) FROM information_schema.columns WHERE table_name='merge_strandings' AND column_name IN ('branch_state','branch_retry_at'))=2
+ AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='merge_requests_reason_check') LIKE '%required-check-infra-retry%'
+ AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='merge_requests_reason_check') LIKE '%non-required-check%'
+ AND EXISTS(SELECT 1 FROM information_schema.columns WHERE table_name='execution_failures' AND column_name='model_stop')
+ AND to_regclass('public.repository_connections') IS NOT NULL
+ AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='execution_requests_stop_reason_check') LIKE '%repository-disconnected%'
+ AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='review_runs_reason_check') LIKE '%model-provider%'
+ AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='stop_feedback_stop_check') LIKE '%review-stopped%'
+ AND to_regclass('public.execution_engine_metrics') IS NOT NULL
+ AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='execution_engine_metrics_reason_check') LIKE '%stopped-before-exit%'
+ AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='execution_failures_model_stop_check') LIKE '%gateway%'
+ AND EXISTS(SELECT 1 FROM pg_attribute WHERE attrelid='public.stop_feedback'::regclass AND attname='note_state' AND NOT attisdropped)
+ AND to_regclass('public.repository_allowlist_revisions') IS NOT NULL
+ AND to_regprocedure('public.repository_allowlist_revision_chain()') IS NOT NULL
+ AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='repository_connections_state_check') LIKE '%unbound%'
+ AND EXISTS(SELECT 1 FROM pg_trigger WHERE tgname='repository_connection_no_truncate')
+ AND EXISTS(SELECT 1 FROM pg_trigger WHERE tgname='repository_allowlist_revision_no_truncate')
+ AND to_regclass('public.repository_connect_plans') IS NOT NULL
+ AND to_regprocedure('public.repository_connect_plan_transition()') IS NOT NULL
+ AND to_regclass('public.dependency_dispositions') IS NOT NULL
+ AND to_regclass('public.disposition_feedback') IS NOT NULL
+ AND to_regprocedure('public.dependency_disposition_transition()') IS NOT NULL
+ AND to_regprocedure('public.disposition_feedback_intent()') IS NOT NULL
+ AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='intake_lane_holds_reason_check') LIKE '%dependency-pending%'
+ AND to_regprocedure('public.dependency_disposition_history()') IS NOT NULL
+ AND (SELECT count(*) FROM pg_trigger WHERE tgname IN ('dependency_disposition_no_delete','dependency_disposition_no_truncate','disposition_feedback_no_delete','disposition_feedback_no_truncate')) = 4
+ AND EXISTS(SELECT 1 FROM pg_constraint WHERE conname='dependency_dispositions_summary_needs_verdict')
+ AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='dependency_dispositions_release_reason_check') LIKE '%unauthorized%'
+ AND NOT EXISTS(SELECT 1 FROM pg_constraint WHERE conname='dependency_dispositions_check10')
+ AND EXISTS(SELECT 1 FROM pg_constraint WHERE conname='dependency_dispositions_to_generation_reason')
+ AND to_regclass('public.repository_home_revisions') IS NOT NULL
+ AND to_regclass('public.repository_home_plans') IS NOT NULL
+ AND to_regprocedure('public.repository_home_revision_chain()') IS NOT NULL
+ AND to_regprocedure('public.repository_connect_plan_home_exclusion()') IS NOT NULL
+ AND EXISTS(SELECT 1 FROM pg_trigger WHERE tgname='repository_connect_plan_home_exclusion')
+ AND (SELECT count(*) FROM information_schema.columns WHERE table_name='execution_failures' AND column_name IN ('syntax_path','syntax_line')) = 2
+ AND EXISTS(SELECT 1 FROM pg_constraint WHERE conname='execution_failures_syntax_check')
+ AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='execution_requests_stop_reason_check') LIKE '%capture-format-failed%'
+ AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='execution_failures_model_stop_check') LIKE '%gateway%'
+ AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='execution_failures_model_stop_check') LIKE '%answer-truncated%'
+ AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='verification_stops_decision_check') LIKE '%verification-window%'
+ AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='review_runs_reason_check') LIKE '%response-policy-observation-encoding%'
+ AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='execution_failures_syntax_check') LIKE '%30%'
+ AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='verification_failures_reason_check') LIKE '%module-mismatch%'
+ AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='verification_failures_reason_check') LIKE '%candidate-analysis%'
+ AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='verification_repair_feedback_missing_tests_empty') LIKE '%candidate-analysis%'
+ AND EXISTS(SELECT 1 FROM pg_constraint WHERE conname='execution_repairs_pkey')
+ AND NOT EXISTS(SELECT 1 FROM information_schema.columns WHERE table_name='execution_repairs' AND column_name='repair_budget')
+ AND NOT EXISTS(SELECT 1 FROM pg_policy WHERE polname IN ('flow_console_reader','stop_feedback_reader') AND polrelid='public.review_repair_handoffs'::regclass)`).Scan(&finalFileAbsent); err != nil || !finalFileAbsent {
 		t.Fatal("failed file DDL did not roll back", err)
+	}
+	// Exercise the committed 0082 checks, which 0083 validated.
+	// Copy CHECK constraints without the unrelated request foreign key.
+	tx, err := db.Pool.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err = tx.ExecContext(ctx, `CREATE TEMP TABLE stop_pairs
+ (LIKE public.verification_stops INCLUDING DEFAULTS INCLUDING CONSTRAINTS);
+ INSERT INTO stop_pairs(verification_id, decision, review) VALUES
+ ('a','already-satisfied','confirmed'), ('b','no-failing-test','disagreed')`); err != nil {
+		t.Fatal("valid review pairs rejected", err)
+	}
+	_, err = tx.ExecContext(ctx, `INSERT INTO stop_pairs(verification_id, decision, review)
+ VALUES ('c','no-failing-test','confirmed')`)
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) || pgErr.Code != "23514" || pgErr.ConstraintName != "verification_stops_review_decision_check" {
+		t.Fatal("expected review decision check to reject confirmed no-failing-test", err)
+	}
+	if err = tx.Rollback(); err != nil {
+		t.Fatal(err)
 	}
 	if _, err = db.Pool.ExecContext(ctx, `DROP TRIGGER upgrade_failure ON public.schema_migrations; DROP FUNCTION public.reject_upgrade_record()`); err != nil {
 		t.Fatal(err)
@@ -244,13 +366,17 @@ func TestUpgradeObservationDetectsPartialMigrationWithoutClaimingRollback(t *tes
 		t.Fatal(err)
 	}
 	assertUpgradeReport(t, report, "target-recorded")
+	var validated int
+	if err = db.Pool.QueryRowContext(ctx, `SELECT count(*) FROM pg_constraint WHERE conname IN ('verification_stops_review_decision_check','stop_feedback_stop_check') AND convalidated`).Scan(&validated); err != nil || validated != 2 {
+		t.Fatal("stop checks not validated after recovery", err)
+	}
 	if upgradeHistory(t, db) != before {
 		t.Fatal("fixture recovery changed retained work")
 	}
 }
 
 func TestUpgradeObservationRejectsTrackingDriftAndBoundedWait(t *testing.T) {
-	db, name, source := upgradeFixture(t, 1)
+	db, name, source := previousReleaseFixture(t)
 	ctx := context.Background()
 	before := upgradeHistory(t, db)
 	if _, err := db.InspectUpgradeMigrations(ctx, name+"_wrong", source); err == nil {
@@ -325,7 +451,7 @@ func TestUpgradeMigrationSourceRequiresExactCompiledPrefix(t *testing.T) {
 }
 
 func TestUpgradeObservationRejectsFilteredRole(t *testing.T) {
-	db, name, source := upgradeFixture(t, 1)
+	db, name, source := previousReleaseFixture(t)
 	ctx := context.Background()
 	role := "upgrade_reader_" + strings.ReplaceAll(NewID(), "-", "")
 	db.Pool.SetMaxOpenConns(1)
@@ -355,7 +481,7 @@ func TestUpgradeObservationRejectsFilteredRole(t *testing.T) {
 }
 
 func TestUpgradeObservationRejectsTrackerReplacementDuringWait(t *testing.T) {
-	db, name, source := upgradeFixture(t, 1)
+	db, name, source := previousReleaseFixture(t)
 	ctx := context.Background()
 	before := upgradeHistory(t, db)
 	holder, err := db.Pool.BeginTx(ctx, nil)

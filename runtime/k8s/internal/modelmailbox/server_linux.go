@@ -44,6 +44,38 @@ type Server struct {
 	toolSequence uint64 // accessed only while holding toolActive
 	// surface, when set, restricts each chat request's tools (RestrictTools).
 	surface string
+	// callLimit, when set, is the generation's call allocation (LimitCalls);
+	// callsEnded publishes its end when a request beyond it arrives;
+	// callsSignalled records that it succeeded and callsAttempts how often
+	// it was tried. All accessed only while holding active.
+	callLimit      uint64
+	callsEnded     func(ctx context.Context) error
+	callsSignalled bool
+	callsAttempts  int
+}
+
+// maxCallEndAttempts bounds how often the mailbox tries to publish a call
+// allocation's end: a failed publication is retried on the agent's next
+// request beyond the allocation, at most this many times in total.
+const maxCallEndAttempts = 3
+
+// LimitCalls makes the server serve at most calls model requests, the
+// generation's call allocation (executor.CallLimit, #957). A request beyond
+// it is never published: ended is called until it succeeds (it publishes the executor's
+// call budget marker, so the launcher ends the generation on its step budget
+// and exports it; a failed publication is retried on later such requests, at
+// most maxCallEndAttempts times) and every such request is refused with
+// local_call_allocation. It runs with the refused request's context, so a
+// cancelled request cuts its retry's pause short.
+// The controller's durable ledger still bounds every call; this local bound
+// only ends the generation before the ledger would refuse a call, which
+// leaves no candidate.
+func (s *Server) LimitCalls(calls int, ended func(ctx context.Context) error) error {
+	if calls < 1 || calls > MaxRequests || ended == nil {
+		return errors.New("invalid mailbox call limit")
+	}
+	s.callLimit, s.callsEnded = uint64(calls), ended
+	return nil
 }
 
 // ToolLimits bounds the generator tool route: how many calls the attempt may
@@ -94,8 +126,8 @@ func NewRestrictedServer(store *Store, id Identity, wait time.Duration, limits R
 	return server, nil
 }
 func (limits RequestLimits) Validate(raw []byte) error {
-	if ValidateRequest(raw) != nil {
-		return errors.New("invalid bounded model request")
+	if err := ValidateRequest(raw); err != nil {
+		return err // names its rule (RefusalRule)
 	}
 	fields, err := objectFields(raw)
 	if err != nil {
@@ -136,6 +168,20 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		failure(w, 429, "request_already_pending")
 		return
 	}
+	if s.callLimit != 0 && s.sequence >= s.callLimit {
+		// The request is never published, whether or not its end is.
+		if !s.callsSignalled && s.callsAttempts < maxCallEndAttempts {
+			s.callsAttempts++
+			if err := s.callsEnded(r.Context()); err != nil {
+				log.Printf("model call allocation marker not published calls=%d attempt=%d", s.callLimit, s.callsAttempts)
+			} else {
+				s.callsSignalled = true
+				log.Printf("model call allocation ended calls=%d", s.callLimit)
+			}
+		}
+		failure(w, 429, "local_call_allocation")
+		return
+	}
 	if s.sequence >= MaxRequests {
 		failure(w, 429, "local_request_limit")
 		return
@@ -165,12 +211,16 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if compacted > 0 {
 		log.Printf("model request compacted toolResults=%d bytes=%d compactedBytes=%d", compacted, received, len(body))
 	}
-	if s.limits != nil && s.limits.Validate(body) != nil {
-		log.Print("reviewed model request rejected")
-		failure(w, 400, "reviewed_profile_rejected")
-		return
+	// A refusal log names only its rule and counts, never the request.
+	if s.limits != nil {
+		if err := s.limits.Validate(body); err != nil {
+			log.Printf("reviewed model request rejected reason=%s bytes=%d messages=%d", refusalLogRule(err), len(body), messageCount(body))
+			failure(w, 400, "reviewed_profile_rejected")
+			return
+		}
 	}
-	if ValidateRequest(body) != nil {
+	if err := ValidateRequest(body); err != nil {
+		log.Printf("model request refused reason=%s bytes=%d messages=%d", refusalLogRule(err), len(body), messageCount(body))
 		failure(w, 400, "invalid_chat_request")
 		return
 	}
@@ -269,6 +319,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				fail(502, "withheld_tool_proposal")
 				return
 			}
+			if response.Status == http.StatusOK && Digest(response.Payload) == TruncatedTurnDigest {
+				// The model's answer was cut at its token limit and the broker
+				// handed a bounded truncated turn instead (issue #1846).
+				log.Printf("model response truncated turn sequence=%d", request.Sequence)
+			}
 			if committed {
 				if response.Status != http.StatusOK {
 					abort("status_after_commit")
@@ -282,6 +337,29 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+}
+
+// refusalLogRule is a refusal's rule for a log line: its RefusalRule, or
+// "profile" for a request outside the reviewed model or max_tokens.
+func refusalLogRule(err error) string {
+	if rule := RefusalRule(err); rule != "" {
+		return rule
+	}
+	return "profile"
+}
+
+// messageCount is how many messages a chat request carries, for a refusal
+// log line only: -1 when its messages member is not a readable array.
+func messageCount(raw []byte) int {
+	fields, err := objectFields(raw)
+	if err != nil {
+		return -1
+	}
+	var messages []json.RawMessage
+	if json.Unmarshal(fields["messages"], &messages) != nil || messages == nil {
+		return -1 // missing, null or not an array; [] is a readable zero
+	}
+	return len(messages)
 }
 
 // writeKeepalive sends one insignificant JSON whitespace byte and flushes it,

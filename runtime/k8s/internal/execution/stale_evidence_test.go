@@ -11,27 +11,32 @@ import (
 	"testing"
 	"time"
 
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/forge"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/intake"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/modelbroker"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/modelmailbox"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/store"
 )
 
-// Unchanged evidence that is only older than its window is named apart from a
-// missing or changed snapshot. Both still refuse: neither authorizes anything.
+// Unchanged evidence behind a stale repository watermark is named apart from
+// a missing or changed snapshot. Both still refuse: neither authorizes
+// anything. One issue's old observation with a fresh watermark (audit F2) is
+// not named stale: no complete scan is known to refresh it.
 func TestExecutionReadinessNamesStaleEvidenceApartFromAChangedSnapshot(t *testing.T) {
 	cases := map[string]struct {
 		mutation string
 		stale    bool
 	}{
-		"stale-poller":                {`UPDATE intake_cursors SET watermark=clock_timestamp()-interval '10 minutes'`, true},
-		"stale-observation":           {`UPDATE intake_observations SET observed_at=clock_timestamp()-interval '10 minutes'`, true},
-		"stale-and-newer-intake":      {`UPDATE intake_cursors SET watermark=clock_timestamp()-interval '10 minutes'; UPDATE intake_heads SET generation=2`, false},
-		"stale-and-newer-plan":        {`UPDATE intake_cursors SET watermark=clock_timestamp()-interval '10 minutes'; UPDATE planning_heads SET generation=2`, false},
-		"stale-and-withdrawn":         {`UPDATE intake_cursors SET watermark=clock_timestamp()-interval '10 minutes'; UPDATE admissions SET decision='rejected'`, false},
-		"stale-and-changed-criteria":  {`UPDATE intake_observations SET observed_at=clock_timestamp()-interval '10 minutes'; UPDATE work_items SET acceptance_criteria='["Different scope"]'`, false},
-		"stale-and-observation-other": {`UPDATE intake_cursors SET watermark=clock_timestamp()-interval '10 minutes'; UPDATE intake_observations SET authority_revision=repeat('d',64)`, false},
-		"missing-poll-proof":          {`UPDATE intake_cursors SET watermark=NULL`, false},
-		"future-poll-proof":           {`UPDATE intake_cursors SET watermark=clock_timestamp()+interval '1 hour'`, false},
+		"stale-poller":                 {`UPDATE intake_cursors SET watermark=clock_timestamp()-interval '10 minutes'`, true},
+		"stale-observation":            {`UPDATE intake_observations SET observed_at=clock_timestamp()-interval '10 minutes'`, false},
+		"stale-poller-and-observation": {`UPDATE intake_cursors SET watermark=clock_timestamp()-interval '10 minutes'; UPDATE intake_observations SET observed_at=clock_timestamp()-interval '10 minutes'`, true},
+		"stale-and-newer-intake":       {`UPDATE intake_cursors SET watermark=clock_timestamp()-interval '10 minutes'; UPDATE intake_heads SET generation=2`, false},
+		"stale-and-newer-plan":         {`UPDATE intake_cursors SET watermark=clock_timestamp()-interval '10 minutes'; UPDATE planning_heads SET generation=2`, false},
+		"stale-and-withdrawn":          {`UPDATE intake_cursors SET watermark=clock_timestamp()-interval '10 minutes'; UPDATE admissions SET decision='rejected'`, false},
+		"stale-and-changed-criteria":   {`UPDATE intake_cursors SET watermark=clock_timestamp()-interval '10 minutes'; UPDATE work_items SET acceptance_criteria='["Different scope"]'`, false},
+		"stale-and-observation-other":  {`UPDATE intake_cursors SET watermark=clock_timestamp()-interval '10 minutes'; UPDATE intake_observations SET authority_revision=repeat('d',64)`, false},
+		"missing-poll-proof":           {`UPDATE intake_cursors SET watermark=NULL`, false},
+		"future-poll-proof":            {`UPDATE intake_cursors SET watermark=clock_timestamp()+interval '1 hour'`, false},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -46,8 +51,8 @@ func TestExecutionReadinessNamesStaleEvidenceApartFromAChangedSnapshot(t *testin
 			if !errors.Is(err, ErrAuthority) {
 				t.Fatal("stale or changed evidence did not refuse", err)
 			}
-			if errors.Is(err, errSnapshotStale) != tc.stale {
-				t.Fatalf("stale=%v, want %v", errors.Is(err, errSnapshotStale), tc.stale)
+			if errors.Is(err, ErrSnapshotStale) != tc.stale {
+				t.Fatalf("stale=%v, want %v", errors.Is(err, ErrSnapshotStale), tc.stale)
 			}
 		})
 	}
@@ -74,7 +79,7 @@ func TestLifecycleAuthorizeNamesStaleEvidenceAndRecovers(t *testing.T) {
 		AuthorityStep() string
 		EvidenceWait() time.Duration
 	}
-	if !errors.Is(err, ErrAuthority) || !errors.As(err, &stale) || stale.AuthorityStep() != "snapshot-stale" || stale.EvidenceWait() != 90*time.Second {
+	if !errors.Is(err, ErrAuthority) || !errors.As(err, &stale) || stale.AuthorityStep() != "snapshot-stale" || stale.EvidenceWait() != 150*time.Second {
 		t.Fatal("stale evidence not named with its wait", err)
 	}
 	if _, err = f.Admin.Pool.Exec(`UPDATE intake_cursors SET watermark=clock_timestamp()`); err != nil {
@@ -94,13 +99,33 @@ func TestLifecycleAuthorizeNamesStaleEvidenceAndRecovers(t *testing.T) {
 	}
 }
 
+// One issue's old observation with a fresh intake watermark stops the
+// running generation at once (step snapshot, no wait), as before #1283.
+func TestLifecycleAuthorizeObservationOnlyStaleStopsAtOnce(t *testing.T) {
+	f, l, load, pod := modelLifecycleFixture(t)
+	scope, err := l.ActivateModel(context.Background(), load)
+	if err != nil {
+		t.Fatal(err)
+	}
+	startModelLifecycle(t, l, pod)
+	if _, err = f.Admin.Pool.Exec(`UPDATE intake_observations SET observed_at=clock_timestamp()-interval '10 minutes'`); err != nil {
+		t.Fatal(err)
+	}
+	_, err = l.Authorize(context.Background(), scope)
+	var named interface{ AuthorityStep() string }
+	var waits interface{ EvidenceWait() time.Duration }
+	if !errors.Is(err, ErrAuthority) || !errors.As(err, &named) || named.AuthorityStep() != "snapshot" || errors.As(err, &waits) {
+		t.Fatal("observation-only stale evidence did not stop at once", err)
+	}
+}
+
 func TestStaleEvidenceStopIsBoundedAndReported(t *testing.T) {
 	err := error(staleEvidence{wait: staleEvidenceWait(30)})
 	var named interface{ AuthorityStep() string }
 	if !errors.Is(err, ErrAuthority) || !errors.As(err, &named) || named.AuthorityStep() != "snapshot-stale" {
 		t.Fatal(err)
 	}
-	for poll, want := range map[int]time.Duration{30: 90 * time.Second, 60: 90 * time.Second, 75: 105 * time.Second, 90: 120 * time.Second, 3600: 120 * time.Second} {
+	for poll, want := range map[int]time.Duration{30: 150 * time.Second, 60: 210 * time.Second, 75: 240 * time.Second, 90: 270 * time.Second, 105: 300 * time.Second, 3600: 300 * time.Second} {
 		if got := staleEvidenceWait(poll); got != want {
 			t.Fatalf("poll %d: wait %v, want %v", poll, got, want)
 		}
@@ -119,25 +144,23 @@ func TestStaleEvidenceStopIsBoundedAndReported(t *testing.T) {
 	}
 }
 
-// Only the worker's reader returns stale evidence (to refuse a changed snapshot
-// at once). The verifier, publication and repair readers return no evidence on
-// a stale read, and every reader still refuses with ErrExecution.
-func TestOtherEvidenceReadersReturnNothingWhenStale(t *testing.T) {
-	f := newFixture(t)
-	connect := func(component string) *store.DB {
-		role, _ := store.ComponentRole(component)
-		u, err := url.Parse(os.Getenv("AI_SDLC_TEST_DATABASE_URL"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		u.User = url.UserPassword(role, strings.ReplaceAll(component, "-", "_")+strings.Repeat("q", 40))
-		db, err := store.Open(context.Background(), u.String())
-		if err != nil {
-			t.Fatal("fixture role connection failed")
-		}
-		t.Cleanup(func() { db.Close() })
-		// Fixture-only grants, the same columns the worker fixture reads.
-		if _, err = f.Admin.Pool.Exec(`
+// componentDB connects as one component's role, with the fixture-only grants
+// the worker fixture reads the issue evidence with.
+func componentDB(t *testing.T, f *fixture, component string) *store.DB {
+	t.Helper()
+	role, _ := store.ComponentRole(component)
+	u, err := url.Parse(os.Getenv("AI_SDLC_TEST_DATABASE_URL"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	u.User = url.UserPassword(role, strings.ReplaceAll(component, "-", "_")+strings.Repeat("q", 40))
+	db, err := store.Open(context.Background(), u.String())
+	if err != nil {
+		t.Fatal("fixture role connection failed")
+	}
+	t.Cleanup(func() { db.Close() })
+	// Fixture-only grants, the same columns the worker fixture reads.
+	if _, err = f.Admin.Pool.Exec(`
         GRANT SELECT (id,repository,correlation_id) ON plans TO ` + role + `;
         GRANT SELECT (uuid,plan_id,status,issue_numbers,acceptance_criteria,depends_on) ON work_items TO ` + role + `;
         GRANT SELECT (repository,issue_number,generation,content_key) ON intake_heads TO ` + role + `;
@@ -146,20 +169,24 @@ func TestOtherEvidenceReadersReturnNothingWhenStale(t *testing.T) {
         GRANT SELECT (repository,issue_number,generation,config_digest,authority_revision,content_key,observed_at) ON intake_observations TO ` + role + `;
         GRANT SELECT (repository,issue_number,generation,event_id,payload) ON admission_heads,planning_heads TO ` + role + `;
         GRANT SELECT (repository,issue_number,issue_revision,decision,risk,policy_version,correlation_id,reasons,required_gates) ON admissions TO ` + role); err != nil {
-			t.Fatal(err)
-		}
-		return db
+		t.Fatal(err)
 	}
-	verifier, releaseManager, orchestrator := connect("verifier"), connect("release-manager"), connect("orchestrator")
+	return db
+}
+
+// The worker's and the verifier's readers return stale evidence (to refuse a
+// changed snapshot at once and otherwise wait for a complete scan). The
+// verifier's transaction, publication and repair readers return no evidence
+// on a stale read, and every reader still refuses with ErrExecution.
+func TestOtherEvidenceReadersReturnNothingWhenStale(t *testing.T) {
+	f := newFixture(t)
+	verifier, releaseManager, orchestrator := componentDB(t, f, "verifier"), componentDB(t, f, "release-manager"), componentDB(t, f, "orchestrator")
 	c := f.command
 	inTx := func(db *store.DB, read func(*sql.Tx) (store.ExecutionEvidence, error)) (e store.ExecutionEvidence, err error) {
 		_ = db.WithTx(context.Background(), func(tx *sql.Tx) error { e, err = read(tx); return nil })
 		return e, err
 	}
 	readers := map[string]func() (store.ExecutionEvidence, error){
-		"verifier": func() (store.ExecutionEvidence, error) {
-			return verifier.ReadVerificationEvidence(context.Background(), c.WorkItemID, c.Repository, c.IssueNumber, 60)
-		},
 		"verifier-tx": func() (store.ExecutionEvidence, error) {
 			return inTx(verifier, func(tx *sql.Tx) (store.ExecutionEvidence, error) {
 				return store.ReadVerificationEvidenceTx(context.Background(), tx, c.WorkItemID, c.Repository, c.IssueNumber, 60)
@@ -174,9 +201,19 @@ func TestOtherEvidenceReadersReturnNothingWhenStale(t *testing.T) {
 			})
 		},
 	}
-	for name, read := range readers {
-		if e, err := read(); err != nil || e.IntakeEvent == "" {
-			t.Fatalf("%s: fresh evidence unreadable: %v", name, err)
+	returning := map[string]func() (store.ExecutionEvidence, error){
+		"worker": func() (store.ExecutionEvidence, error) {
+			return f.db.ReadExecutionEvidence(context.Background(), c.WorkItemID, c.Repository, c.IssueNumber, 60)
+		},
+		"verifier": func() (store.ExecutionEvidence, error) {
+			return verifier.ReadVerificationEvidence(context.Background(), c.WorkItemID, c.Repository, c.IssueNumber, 60)
+		},
+	}
+	for _, set := range []map[string]func() (store.ExecutionEvidence, error){readers, returning} {
+		for name, read := range set {
+			if e, err := read(); err != nil || e.IntakeEvent == "" {
+				t.Fatalf("%s: fresh evidence unreadable: %v", name, err)
+			}
 		}
 	}
 	if _, err := f.Admin.Pool.Exec(`UPDATE intake_cursors SET watermark=clock_timestamp()-interval '10 minutes'`); err != nil {
@@ -188,9 +225,123 @@ func TestOtherEvidenceReadersReturnNothingWhenStale(t *testing.T) {
 			t.Fatalf("%s: stale read returned evidence or another error: %v", name, err)
 		}
 	}
-	e, err := f.db.ReadExecutionEvidence(context.Background(), c.WorkItemID, c.Repository, c.IssueNumber, 60)
-	if !errors.Is(err, store.ErrEvidenceStale) || e.IntakeEvent == "" {
-		t.Fatalf("worker: stale read must return the evidence with ErrEvidenceStale: %v", err)
+	for name, read := range returning {
+		e, err := read()
+		if !errors.Is(err, store.ErrRepositoryEvidenceStale) || !errors.Is(err, store.ErrEvidenceStale) || !errors.Is(err, store.ErrExecution) || e.IntakeEvent == "" {
+			t.Fatalf("%s: stale read must return the evidence with ErrRepositoryEvidenceStale: %v", name, err)
+		}
+	}
+	// Only this issue's observation is old: plain ErrEvidenceStale, never
+	// the repository-wide sentinel; the other readers still return nothing.
+	if _, err := f.Admin.Pool.Exec(`UPDATE intake_cursors SET watermark=clock_timestamp(); UPDATE intake_observations SET observed_at=clock_timestamp()-interval '10 minutes'`); err != nil {
+		t.Fatal(err)
+	}
+	for name, read := range readers {
+		e, err := read()
+		if !errors.Is(err, store.ErrEvidenceStale) || !reflect.DeepEqual(e, store.ExecutionEvidence{}) {
+			t.Fatalf("%s: observation-stale read returned evidence or another error: %v", name, err)
+		}
+	}
+	for name, read := range returning {
+		e, err := read()
+		if !errors.Is(err, store.ErrEvidenceStale) || errors.Is(err, store.ErrRepositoryEvidenceStale) || e.IntakeEvent == "" {
+			t.Fatalf("%s: observation-stale read must be plain ErrEvidenceStale: %v", name, err)
+		}
+	}
+}
+
+// The verifier's snapshot names unchanged stale evidence ErrSnapshotStale,
+// apart from a changed or missing snapshot, and verifies again once a
+// complete scan refreshes it. Before, a stale read was the same ErrAuthority
+// as a changed snapshot, so the verification fence stopped the run at once
+// (candidate-import-fence on the beta cluster during a GitHub 5xx blip).
+func TestCandidateSnapshotNamesStaleEvidenceAndRecovers(t *testing.T) {
+	cases := map[string]struct {
+		mutation   string
+		stale      bool
+		issueStale bool // ErrIssueObservationStale (issue #1861)
+	}{
+		"stale-poller":                  {`UPDATE intake_cursors SET watermark=clock_timestamp()-interval '10 minutes'`, true, false},
+		"stale-observation":             {`UPDATE intake_observations SET observed_at=clock_timestamp()-interval '10 minutes'`, false, true},
+		"stale-poller-and-observation":  {`UPDATE intake_cursors SET watermark=clock_timestamp()-interval '10 minutes'; UPDATE intake_observations SET observed_at=clock_timestamp()-interval '10 minutes'`, true, false},
+		"stale-and-newer-intake":        {`UPDATE intake_cursors SET watermark=clock_timestamp()-interval '10 minutes'; UPDATE intake_heads SET generation=2`, false, false},
+		"stale-and-withdrawn":           {`UPDATE intake_cursors SET watermark=clock_timestamp()-interval '10 minutes'; UPDATE admissions SET decision='rejected'`, false, false},
+		"stale-and-changed-criteria":    {`UPDATE intake_cursors SET watermark=clock_timestamp()-interval '10 minutes'; UPDATE work_items SET acceptance_criteria='["Different scope"]'`, false, false},
+		"stale-and-not-running":         {`UPDATE intake_cursors SET watermark=clock_timestamp()-interval '10 minutes'; UPDATE work_items SET status='blocked'`, false, false},
+		"observation-stale-and-changed": {`UPDATE intake_observations SET observed_at=clock_timestamp()-interval '10 minutes'; UPDATE work_items SET acceptance_criteria='["Different scope"]'`, false, false},
+		"missing-poll-proof":            {`UPDATE intake_cursors SET watermark=NULL`, false, false},
+		"future-poll-proof":             {`UPDATE intake_cursors SET watermark=clock_timestamp()+interval '1 hour'`, false, false},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(t)
+			verifier := componentDB(t, f, "verifier")
+			if _, err := f.Admin.Pool.Exec(`UPDATE work_items SET status='running'`); err != nil {
+				t.Fatal(err)
+			}
+			fresh, err := CandidateSnapshot(context.Background(), verifier, f.Material.Policy, f.Config, f.command)
+			if err != nil || fresh.Revision == "" {
+				t.Fatal("fresh fixture evidence refused", err)
+			}
+			if _, err := f.Admin.Pool.Exec(tc.mutation); err != nil {
+				t.Fatal(err)
+			}
+			snapshot, err := CandidateSnapshot(context.Background(), verifier, f.Material.Policy, f.Config, f.command)
+			if !errors.Is(err, ErrAuthority) || errors.Is(err, store.ErrObservationUnavailable) {
+				t.Fatal("stale or changed evidence did not refuse", err)
+			}
+			if errors.Is(err, ErrSnapshotStale) != tc.stale {
+				t.Fatalf("stale=%v, want %v", errors.Is(err, ErrSnapshotStale), tc.stale)
+			}
+			if errors.Is(err, ErrIssueObservationStale) != tc.issueStale {
+				t.Fatalf("issue observation stale=%v, want %v", errors.Is(err, ErrIssueObservationStale), tc.issueStale)
+			}
+			if (tc.stale || tc.issueStale) && snapshot.Revision != fresh.Revision {
+				t.Fatal("stale refusal did not carry the validated snapshot")
+			}
+			if !tc.stale && !tc.issueStale && snapshot.Revision != "" {
+				t.Fatal("changed evidence returned a snapshot")
+			}
+			if !tc.stale {
+				return
+			}
+			// A complete scan refreshes both the watermark and the observation.
+			if _, err := f.Admin.Pool.Exec(`UPDATE intake_cursors SET watermark=clock_timestamp(); UPDATE intake_observations SET observed_at=clock_timestamp()`); err != nil {
+				t.Fatal(err)
+			}
+			if again, err := CandidateSnapshot(context.Background(), verifier, f.Material.Policy, f.Config, f.command); err != nil || again.Revision != fresh.Revision {
+				t.Fatal("refreshed evidence refused", err)
+			}
+		})
+	}
+}
+
+// The generation's stale wait covers intake's retry of transient GitHub
+// failures. Observed on the beta cluster: two snapshot-issue-status-5xx scans
+// in a row (backoff 1 m, then 2 m) left the evidence stale for longer than the
+// 90-second wait, and generation stopped as execution-authority-snapshot-stale.
+// This replays that schedule: the last complete scan at 0, a scan due every
+// poll interval, each scan taking scanTime, the first failures of them
+// answered 5xx, the evidence window twice the poll interval (at most 300 s).
+func TestStaleEvidenceWaitCoversTransientIntakeRetries(t *testing.T) {
+	const scanTime = 5 * time.Second
+	transient := &forge.APIError{Status: 502, RetryAfter: time.Minute}
+	for _, poll := range []int{30, 45, 60, 90} {
+		window := min(2*time.Duration(poll)*time.Second, 300*time.Second)
+		for failures := 1; failures <= 3; failures++ {
+			at, refreshed := time.Duration(poll)*time.Second, time.Duration(0)
+			for n := 1; ; n++ {
+				at += scanTime
+				if n > failures {
+					refreshed = at
+					break
+				}
+				at += intake.ScanDelay(poll, n, transient)
+			}
+			if stale := refreshed - window; stale > staleEvidenceWait(poll) {
+				t.Errorf("poll %d s, %d failed scans: evidence stale for %v, wait only %v", poll, failures, stale, staleEvidenceWait(poll))
+			}
+		}
 	}
 }
 

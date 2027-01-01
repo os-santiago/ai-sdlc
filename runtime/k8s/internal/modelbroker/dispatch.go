@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/executor"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/intake"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/modelmailbox"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/store"
 )
@@ -45,7 +46,21 @@ type Result struct {
 	Call                                store.ModelCallRef
 	Outcome, FailureStage               string
 	DispatchAttempted, HandoffConfirmed bool
+	// TruncatedTurn: the model's answer was cut at its token limit and the
+	// fixed truncated turn (modelmailbox.TruncatedTurn) was handed to the
+	// engine in its place, within MaxTruncatedTurns (issue #1846).
+	TruncatedTurn bool
 }
+
+// MaxTruncatedTurns bounds the truncated turns one generation allocation is
+// handed (issue #1846). An answer the upstream cut at its token limit
+// (ErrAnswerTruncated) is completed with the fixed, content-free truncated
+// turn and handed to the engine as an ordinary response, so the engine can
+// answer again in smaller steps, while the allocation has handed fewer than
+// this; the next one stops the generation as answer-truncated. Small on
+// purpose: each turn spends one of the allocation's model calls, and a model
+// that keeps writing past its token limit will not converge.
+const MaxTruncatedTurns = 2
 
 // staleEvidenceRetry is the pause between checks while current authority is
 // refused only because its issue evidence is stale.
@@ -86,7 +101,7 @@ func (d Dispatcher) authorizeWaiting(ctx context.Context, scope store.ModelScope
 			return until, err
 		}
 		if waitUntil.IsZero() {
-			waitUntil = time.Now().Add(min(wait, 2*time.Minute))
+			waitUntil = time.Now().Add(min(wait, intake.MaxEvidenceRefreshWait))
 			if latest.Before(waitUntil) {
 				waitUntil = latest
 			}
@@ -282,8 +297,16 @@ func (d Dispatcher) Deliver(ctx context.Context, allocation string, profileRaw [
 	response, err := d.Provider.observedInvoke(callCtx, "generator", request.Payload, claim.Call.ResponseLimit)
 	stopCall()
 	if err != nil {
-		d.abandon(ctx, ref)
-		return result, ErrUncertain
+		stage = generatorCallStage(err)
+		if !errors.Is(err, ErrAnswerTruncated) || !d.truncatedTurnLeft(ctx, ref) {
+			d.abandon(ctx, ref)
+			return result, ErrUncertain
+		}
+		// A cut answer within the budget: the call completes with the fixed
+		// truncated turn instead, through the same commit, publication and
+		// acknowledgement as any answer (issue #1846). Nothing is re-sent.
+		response = modelmailbox.TruncatedTurn()
+		result.TruncatedTurn = true
 	}
 	stage = "completion-commit"
 	completed, err := d.DB.FinishModelCall(ctx, ref, 200, response)
@@ -360,6 +383,42 @@ func (d Dispatcher) Deliver(ctx context.Context, allocation string, profileRaw [
 	return result, nil
 }
 
+// truncatedTurnLeft reports whether ref's allocation has handed fewer than
+// MaxTruncatedTurns truncated turns, counted in the durable ledger by their
+// fixed digest. A count it cannot read is no turn left (fail closed: the
+// generation stops as answer-truncated, as past the budget).
+func (d Dispatcher) truncatedTurnLeft(ctx context.Context, ref store.ModelCallRef) bool {
+	used, err := d.DB.CountModelResponses(ctx, ref.AllocationID, modelmailbox.TruncatedTurnDigest)
+	return err == nil && used < MaxTruncatedTurns
+}
+
+// generatorCallStage names a failed generator call's stop. The call is
+// abandoned like any failed call either way, so the generation's candidate
+// is still salvaged (ModelFailureStage).
+func generatorCallStage(err error) string {
+	switch {
+	// Not the provider's (issue #1747): the gateway refused the call before
+	// forwarding it, or the request never reached the gateway, so no model
+	// call was made and the gateway logged no failed one.
+	case errors.Is(err, ErrGatewayRefused), errors.Is(err, ErrGatewayUnreached):
+		return "gateway"
+	// Named apart from any other provider failure (issue #1015): the
+	// request does not fit the upstream.
+	case errors.Is(err, ErrUpstreamRequestTooLarge):
+		return "provider-request-too-large"
+	// Named apart too (issue #1634): the provider rate-limited the call past
+	// the gateway's retry window, with time still left.
+	case errors.Is(err, ErrUpstreamRateLimited):
+		return "provider-rate-limited"
+	// Named apart too (issue #1846): the model's answer was cut at its token
+	// limit, and the generation had no truncated turn left (or the call is
+	// handed one, and the stage is then unused).
+	case errors.Is(err, ErrAnswerTruncated):
+		return "answer-truncated"
+	}
+	return "provider"
+}
+
 // PublicationBound bounds one mailbox publication (Publisher.Publish): the
 // pod observation before it (one 5-second GET) and its repeats after a
 // transient failure, the respond exchange (5 s), the observation after it
@@ -381,7 +440,7 @@ const PublicationBound = 21 * time.Second
 // request content or a command. It can safely be emitted by the controller.
 func SafeFailureStage(stage string) string {
 	switch stage {
-	case "configuration", "request-too-large", "scope", "request-binding", "authorization-reservation", "provider-time", "reservation", "claim", "authorization-dispatch", "deadline", "provider", "completion-commit", "response-envelope", "authorization-publication", "publication", "acknowledgement", "publication-envelope", "publication-encoding", "publication-before-observation", "publication-before-observation-unavailable", "publication-helper-transport", "publication-helper-exit", "publication-receipt", "publication-after-observation", "publication-response-mutation", "publication-expired", "publication-unknown":
+	case "configuration", "request-too-large", "scope", "request-binding", "authorization-reservation", "provider-time", "reservation", "claim", "authorization-dispatch", "deadline", "provider", "provider-request-too-large", "provider-rate-limited", "answer-truncated", "gateway", "completion-commit", "response-envelope", "authorization-publication", "publication", "acknowledgement", "publication-envelope", "publication-encoding", "publication-before-observation", "publication-before-observation-unavailable", "publication-helper-transport", "publication-helper-exit", "publication-receipt", "publication-after-observation", "publication-response-mutation", "publication-expired", "publication-unknown":
 		return stage
 	}
 	if publicationWorkerExit.MatchString(stage) || publicationHelperExit.MatchString(stage) || authorizationRefusalStage.MatchString(stage) || reservationRefusalStage.MatchString(stage) {
@@ -392,16 +451,26 @@ func SafeFailureStage(stage string) string {
 
 // ModelFailureStage reports a failed model call whose generation may still be
 // salvaged (#1054): the provider call failed or exceeded its deadline
-// ("provider": a gateway deadline, or a backend failure after the gateway's
-// own retry), or the call's deadline left no time to dispatch it
-// ("deadline"). In both the broker abandoned the call before any response
-// existed, so nothing is, or ever will be, published to the worker for it.
+// ("provider": a gateway deadline, a backend failure after the gateway's
+// own retry, or a forwarded call the broker gave up on, which the gateway
+// logs as abandoned; "provider-request-too-large" when the gateway answered
+// that the request does not fit the upstream, issue #1015;
+// "provider-rate-limited" when the upstream still answered 429 once the
+// gateway's retry window or the call's budget was spent, issue #1634;
+// "answer-truncated" when the model's answer was cut at its token limit and
+// the generation had no truncated turn left, issue #1846), the
+// call never reached the model provider ("gateway": the gateway refused it
+// before forwarding it, or the request was never written to the gateway,
+// issue #1747), or the call's deadline left no time to dispatch it
+// ("deadline"). In each the broker abandoned the
+// call before any response existed, so nothing is, or ever will be,
+// published to the worker for it.
 // Every other stop (authorization, reservation, storage, any publication
 // step, where a response may already have reached the worker) is not.
 // Deliver still stops uncertain either way; this names only which stops the
 // controller may follow by ending the worker and exporting its workspace.
 func ModelFailureStage(stage string) bool {
-	return stage == "provider" || stage == "deadline"
+	return stage == "provider" || stage == "provider-request-too-large" || stage == "provider-rate-limited" || stage == "answer-truncated" || stage == "gateway" || stage == "deadline"
 }
 
 // A bounded container exit code (0-255), without leading zeros.
@@ -427,7 +496,7 @@ func refusedStage(stage string, err error) string {
 
 // The refusal steps of Dispatcher.authorize and the execution lifecycle's
 // Authorize; any other text stays unknown.
-var authorizationRefusalStage = regexp.MustCompile(`^authorization-(reservation|dispatch|publication)-(authority|deadline|claim-expired|scope-expired|busy|stopped|scope|panic|phase|model-proof|model-policy|prepared|binding|claim|claim-read|inputs|record|repair|external-review|snapshot|snapshot-stale|reload|manifest)$`)
+var authorizationRefusalStage = regexp.MustCompile(`^authorization-(reservation|dispatch|publication)-(authority|deadline|claim-expired|scope-expired|busy|stopped|scope|panic|phase|model-proof|model-policy|prepared|binding|claim|claim-read|inputs|record|repair|external-review|snapshot|snapshot-stale|reload|manifest|context-pack)$`)
 
 // reservationRefusalStage names a reservation that was refused rather than
 // uncertain: a deterministic store.ModelRefusal (request-too-large,

@@ -1,9 +1,7 @@
 package publication
 
 import (
-	"bytes"
 	"errors"
-	"unicode/utf8"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/candidate"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/project"
@@ -36,27 +34,12 @@ func ScopeReason(err error) string {
 // whole new content, which is what a publication sends. A path violation is
 // reported before a size violation, so the reason does not depend on the
 // order of the changes. Reference recipes additionally pin their exact file
-// set (verification.Prepare); this check only bounds it.
+// set (verification.Prepare); this check only bounds it. The rules are
+// project.Publication.Violations, which the executor's scope check before
+// handoff (issue #1296) applies to the same changes.
 func CheckScope(p project.Publication, d candidate.Delta) error {
-	if len(d.Changes) == 0 {
-		return ScopeError{project.OutOfPublicationScope}
-	}
-	for _, change := range d.Changes {
-		after := change.After
-		if !p.Allows(change.Path) || after == nil || after.Mode != 0644 || (change.Before != nil && change.Before.Mode != 0644) || len(after.Data) == 0 || !utf8.Valid(after.Data) || bytes.IndexByte(after.Data, 0) >= 0 {
-			return ScopeError{project.OutOfPublicationScope}
-		}
-	}
-	if len(d.Changes) > p.MaxChangedFiles {
-		return ScopeError{project.DeltaTooLarge}
-	}
-	total := 0
-	for _, change := range d.Changes {
-		size := len(change.After.Data)
-		total += size
-		if size > p.MaxFileBytes || size > project.MaxPublishedFileBytes || total > p.MaxChangedBytes {
-			return ScopeError{project.DeltaTooLarge}
-		}
+	if reason := p.Violations(candidate.ScopeChanges(d)).Reason(); reason != "" {
+		return ScopeError{reason}
 	}
 	return nil
 }

@@ -44,8 +44,9 @@ type Installed struct {
 	// (project.Manifest.DependencyKeyGlobs).
 	DependencyGlobs []string
 	// ProtectsPOMs reports whether the bound manifest's verification guards
-	// every pom.xml (project.Manifest.ProtectsPOMs): the dependency refresh
-	// compiles and packages the merged POMs outside the sandbox, so
+	// every pom.xml and the repository root's .mvn directory
+	// (project.Manifest.ProtectsPOMs): the dependency refresh compiles and
+	// packages the merged build outside the sandbox, so
 	// delivery.dependencyRefresh is refused without it.
 	ProtectsPOMs bool
 	// Frozen is the authority policy's freeze: while set, nothing is
@@ -546,7 +547,7 @@ func (c *Controller) build(ctx context.Context, inst Installed, module project.D
 		}
 		address = resolved
 	}
-	request := ImageRequest{Name: PipelineRunName(run.ID), RunID: run.ID, Repository: run.Repository, Revision: run.SourceSHA, Module: module.Name,
+	request := ImageRequest{Name: PipelineRunName(run.ID), RunID: run.ID, Repository: run.Repository, Revision: run.SourceSHA, Module: module.Name, Path: module.Source(),
 		BaseImage: inst.Delivery.BaseImage, Registry: s.Registry, RegistryMode: s.RegistryMode, RegistryAddress: address, RuntimeClass: s.RuntimeClass}
 	object, err := request.PipelineRun()
 	if err != nil {

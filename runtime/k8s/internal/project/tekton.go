@@ -1,6 +1,7 @@
 package project
 
 import (
+	"fmt"
 	"regexp"
 	"strings"
 )
@@ -144,20 +145,43 @@ func TektonTargetKind(pipeline string) string {
 }
 
 func (t Tekton) validate(m Manifest) error {
-	if len(t.Modules) > MaxTektonModules || len(t.NpmDirectories) > MaxTektonDirectories ||
-		len(t.Pre) > MaxTektonInvocations || len(t.Post) > MaxTektonInvocations || len(t.Tools) > MaxTektonTools ||
-		len(t.Pre)+len(t.Post)+len(t.Tools) == 0 {
-		return ErrManifest
+	switch {
+	case len(t.Modules) > MaxTektonModules:
+		return sizeErr("tekton.modules", len(t.Modules), 0, MaxTektonModules)
+	case len(t.NpmDirectories) > MaxTektonDirectories:
+		return sizeErr("tekton.npmDirectories", len(t.NpmDirectories), 0, MaxTektonDirectories)
+	case len(t.Pre) > MaxTektonInvocations:
+		return sizeErr("tekton.pre", len(t.Pre), 0, MaxTektonInvocations)
+	case len(t.Post) > MaxTektonInvocations:
+		return sizeErr("tekton.post", len(t.Post), 0, MaxTektonInvocations)
+	case len(t.Tools) > MaxTektonTools:
+		return sizeErr("tekton.tools", len(t.Tools), 0, MaxTektonTools)
+	case len(t.Pre)+len(t.Post)+len(t.Tools) == 0:
+		return invalid("tekton", "declares no pre, post or tools entry")
 	}
-	for name, module := range t.Modules {
-		if !TektonTargetPath(name, true) || !TektonServiceList(module.Services) || !TektonMavenArgs(module.MavenArgs) {
-			return ErrManifest
+	for _, name := range sortedKeys(t.Modules) {
+		module := t.Modules[name]
+		if !TektonTargetPath(name, true) {
+			return invalid("tekton.modules", "has a key that is not a relative directory without dot segments (or .)")
+		}
+		// A valid key is a reviewed directory name in a safe character set;
+		// keyField bounds its length.
+		field := keyField("tekton.modules", name)
+		if !TektonServiceList(module.Services) {
+			return invalid(field+".services", "must be distinct catalog services (postgres, mongodb) or exactly [none]")
+		}
+		if !TektonMavenArgs(module.MavenArgs) {
+			return invalid(field+".mavenArgs", "must be at most %d simple switches that change neither settings, POM, offline mode nor the local repository", MaxTektonMavenArgs)
 		}
 	}
 	directories := map[string]bool{}
-	for _, directory := range t.NpmDirectories {
-		if !TektonTargetPath(directory, false) || directories[directory] {
-			return ErrManifest
+	for i, directory := range t.NpmDirectories {
+		field := fmt.Sprintf("tekton.npmDirectories[%d]", i)
+		if !TektonTargetPath(directory, false) {
+			return invalid(field, "is not a relative directory without dot segments")
+		}
+		if directories[directory] {
+			return invalid(field, "repeats an earlier directory")
 		}
 		directories[directory] = true
 	}
@@ -171,36 +195,62 @@ func (t Tekton) validate(m Manifest) error {
 		}
 		return false
 	}
-	for _, run := range t.Pre {
+	for i, run := range t.Pre {
 		// Filling the shared Maven cache (maven-dependencies) is an operator
 		// step: admission admits it only for cluster administrators, so no
 		// manifest stage may request it.
-		if run.Pipeline == TektonMavenDependencies || !target(run.Pipeline, run.Target) || run.Check != "" {
-			return ErrManifest
+		if err := invocationProblem(fmt.Sprintf("tekton.pre[%d]", i), run, target); err != nil {
+			return err
+		}
+		if run.Check != "" {
+			return invalid(fmt.Sprintf("tekton.pre[%d].check", i), "must be empty before generation")
 		}
 	}
 	checks := map[string]bool{}
 	for _, required := range m.Merge.Required {
 		checks[required.Context] = true
 	}
-	for _, run := range t.Post {
+	for i, run := range t.Post {
 		// After generation the pipeline tests the candidate head: never the
 		// cache-writing dependencies pipeline.
-		if run.Pipeline == TektonMavenDependencies || !target(run.Pipeline, run.Target) || !checks[run.Check] {
-			return ErrManifest
+		if err := invocationProblem(fmt.Sprintf("tekton.post[%d]", i), run, target); err != nil {
+			return err
+		}
+		if !checks[run.Check] {
+			return invalid(fmt.Sprintf("tekton.post[%d].check", i), "must be one of merge.required's contexts")
 		}
 	}
 	names := map[string]bool{}
-	for _, tool := range t.Tools {
-		if !tektonToolName.MatchString(tool.Name) || names[tool.Name] || tool.Pipeline == TektonMavenDependencies ||
-			TektonTargetKind(tool.Pipeline) == "" {
-			return ErrManifest
-		}
-		if TektonTargetKind(tool.Pipeline) == "module" && len(t.Modules) == 0 ||
-			TektonTargetKind(tool.Pipeline) == "npm" && len(directories) == 0 {
-			return ErrManifest
+	for i, tool := range t.Tools {
+		field := fmt.Sprintf("tekton.tools[%d]", i)
+		switch {
+		case !tektonToolName.MatchString(tool.Name):
+			return invalid(field+".name", "must match [a-z][a-z0-9_]{0,31}")
+		case names[tool.Name]:
+			return invalid(field+".name", "repeats an earlier tool")
+		case tool.Pipeline == TektonMavenDependencies || TektonTargetKind(tool.Pipeline) == "":
+			return invalid(field+".pipeline", "must be %s or %s", TektonMavenBuildTest, TektonNpmLockUpdate)
+		case TektonTargetKind(tool.Pipeline) == "module" && len(t.Modules) == 0:
+			return invalid(field+".pipeline", "targets a Maven module, but tekton.modules is empty")
+		case TektonTargetKind(tool.Pipeline) == "npm" && len(directories) == 0:
+			return invalid(field+".pipeline", "targets an npm directory, but tekton.npmDirectories is empty")
 		}
 		names[tool.Name] = true
+	}
+	return nil
+}
+
+// invocationProblem refuses a pre or post run of the cache-writing
+// dependencies pipeline, of an unknown pipeline or for an undeclared target.
+func invocationProblem(field string, run TektonInvocation, target func(pipeline, value string) bool) error {
+	if run.Pipeline == TektonMavenDependencies || TektonTargetKind(run.Pipeline) == "" {
+		return invalid(field+".pipeline", "must be %s or %s (%s is an operator step)", TektonMavenBuildTest, TektonNpmLockUpdate, TektonMavenDependencies)
+	}
+	if !target(run.Pipeline, run.Target) {
+		if TektonTargetKind(run.Pipeline) == "npm" {
+			return invalid(field+".target", "is not a declared tekton.npmDirectories entry")
+		}
+		return invalid(field+".target", "is not a declared tekton.modules key")
 	}
 	return nil
 }

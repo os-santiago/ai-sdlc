@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -61,6 +62,8 @@ type testsCluster struct {
 	run      string // the fixture pod's run; "" is the candidate
 	// edit, when set, rewrites the served pod's status last.
 	edit func(pod *core.Pod)
+	// plan, when set, rewrites the fixture pod before it is planned.
+	plan func(p *repositorytests.Pod)
 }
 
 // testsFinishedAt is when the fixture's tests container ends; sidecars the
@@ -173,6 +176,9 @@ func testsServer(t *testing.T, c *testsCluster) *TestsRun {
 	p.Verification.Services = c.services
 	if c.run != "" {
 		p.Run = c.run
+	}
+	if c.plan != nil {
+		c.plan(&p)
 	}
 	var run *TestsRun
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -355,6 +361,51 @@ func TestTestsRunRefusesAmbiguousResultsAndFailedPods(t *testing.T) {
 	c.mu.Unlock()
 	if _, _, err := run.ReadResult(context.Background(), testsPodUID); err == nil {
 		t.Fatal("a failed pod's log accepted")
+	}
+}
+
+// Issue #1303: a runner that stopped repeating after a killed repetition
+// writes fewer lines; they are accepted only when the last one, and no
+// other, carries the runner's kill mark.
+func TestTestsRunAcceptsFewerLinesOnlyAfterAKill(t *testing.T) {
+	read := func(log string) ([]repositorytests.Run, error) {
+		p, source := testsFixturePod()
+		c := &testsCluster{state: "running", reply: honestReply(p, source), log: log}
+		run := testsServer(t, c)
+		if err := run.Prepare(context.Background(), testsPodUID); err != nil {
+			t.Fatal(err)
+		}
+		c.mu.Lock()
+		c.state = "succeeded"
+		c.mu.Unlock()
+		got, _, err := run.ReadResult(context.Background(), testsPodUID)
+		return got, err
+	}
+	for log, kill := range map[string]string{
+		`{"exitCode":124,"timedOut":true}` + "\n":                           repositorytests.VerificationTimeout,
+		`{"exitCode":137,"outOfMemory":true}` + "\n":                        repositorytests.VerificationOutOfMemory,
+		`{"exitCode":0}` + "\n" + `{"exitCode":124,"timedOut":true}` + "\n": repositorytests.VerificationTimeout,
+	} {
+		if got, err := read(log); err != nil || got[len(got)-1].InfrastructureKill() != kill {
+			t.Fatal("refused", log, err)
+		}
+	}
+	for name, log := range map[string]string{
+		"one line without a kill":   `{"exitCode":124}` + "\n",
+		"kill before the last line": `{"exitCode":124,"timedOut":true}` + "\n" + `{"exitCode":0}` + "\n",
+		"mark on another exit code": `{"exitCode":1,"timedOut":true}` + "\n",
+		// One line more than the repetitions, each valid, the last one
+		// killed: only the upper bound on the line count refuses it.
+		"runs+1 lines ending in a kill":                strings.Repeat(`{"exitCode":0}`+"\n", 2) + `{"exitCode":124,"timedOut":true}` + "\n",
+		"runs+1 lines ending in an out-of-memory kill": strings.Repeat(`{"exitCode":0}`+"\n", 2) + `{"exitCode":137,"outOfMemory":true}` + "\n",
+	} {
+		if _, err := read(log); err == nil {
+			t.Fatal("accepted", name)
+		}
+	}
+	// The fixture repeats twice: runs+1 is three lines.
+	if p, _ := testsFixturePod(); repositorytests.Repetitions(p.Run, p.Verification) != 2 {
+		t.Fatal("fixture repetitions", repositorytests.Repetitions(p.Run, p.Verification))
 	}
 }
 
@@ -984,5 +1035,67 @@ func TestTestsPodComparisonKeepsLoopbackNameResolution(t *testing.T) {
 		if exactPodTemplate(changed, template, testsPodUID, RuntimeClassAdmission{}) {
 			t.Fatal("accepted a pod with", label)
 		}
+	}
+}
+
+// Issue #1868: a pod's result log of project.MaxVerificationRepeat lines at
+// repositorytests.MaxResultBytes stays within the explicit log bound, and
+// that bound below the kubelet's default log rotation size.
+func TestTheResultLogBoundFitsTheKubeletsLogRotation(t *testing.T) {
+	if need := project.MaxVerificationRepeat * (repositorytests.MaxResultBytes + 1); need > maxResultLogBytes {
+		t.Fatalf("a result set needs %d bytes, the log bound is %d", need, maxResultLogBytes)
+	}
+	if maxResultLogBytes >= kubeletDefaultContainerLogMaxBytes {
+		t.Fatal("the log bound reaches the kubelet's default log rotation size")
+	}
+}
+
+// caseBoundLine is a result line with repositorytests.MaxTests tests, each
+// with a class, padded with JSON whitespace to exactly size bytes.
+func caseBoundLine(t *testing.T, size int) string {
+	t.Helper()
+	r := repositorytests.Run{ExitCode: 1, Tests: map[string]string{}, Classes: map[string]string{}}
+	for i := 0; i < repositorytests.MaxTests; i++ {
+		test := fmt.Sprintf("%064x", i)
+		r.Tests[test], r.Classes[test] = repositorytests.Fail, fmt.Sprintf("%016x", i)
+	}
+	line := string(r.Encode())
+	if len(line) > size {
+		t.Fatal("cannot pad", len(line), "to", size)
+	}
+	return "{" + strings.Repeat(" ", size-len(line)) + line[1:]
+}
+
+// Collect reads a result set at the case bound, every line at its largest
+// size that ParseRun accepts, and refuses it when one line is a byte longer.
+func TestTestsRunCollectsResultLinesAtTheCaseBound(t *testing.T) {
+	p, _ := testsFixturePod()
+	want := repositorytests.Repetitions(p.Run, p.Verification)
+	for name, c := range map[string]struct {
+		last   int
+		accept bool
+	}{
+		"at the bound":   {repositorytests.MaxResultBytes, true},
+		"a byte over it": {repositorytests.MaxResultBytes + 1, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			log := strings.Repeat(caseBoundLine(t, repositorytests.MaxResultBytes)+"\n", want-1) + caseBoundLine(t, c.last) + "\n"
+			_, source := testsFixturePod()
+			cluster := &testsCluster{state: "running", reply: honestReply(p, source), log: log}
+			run := testsServer(t, cluster)
+			if err := run.Prepare(context.Background(), testsPodUID); err != nil {
+				t.Fatal(err)
+			}
+			cluster.mu.Lock()
+			cluster.state = "succeeded"
+			cluster.mu.Unlock()
+			runs, raw, err := run.ReadResult(context.Background(), testsPodUID)
+			if c.accept != (err == nil) {
+				t.Fatal("accepted:", err == nil)
+			}
+			if c.accept && (len(runs) != want || len(runs[want-1].Tests) != repositorytests.MaxTests || string(raw) != log) {
+				t.Fatal(len(runs), len(raw))
+			}
+		})
 	}
 }

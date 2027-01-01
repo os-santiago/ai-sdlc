@@ -9,8 +9,10 @@ import (
 	"time"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/candidate"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/candidateformat"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/executor"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/externalreview"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/platform/metrics"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/project"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/steptrace"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/store"
@@ -142,6 +144,33 @@ func (l *Lifecycle) CaptureCandidateTraced(ctx context.Context, exported []byte,
 			return refuse(candidate.RefusalNoChange)
 		}
 	}
+	// The format step's attempt (format.go) decides here, on the exact tree
+	// the formatter ran on: the candidate is the formatted tree only when
+	// candidateformat.Apply accepts it, and the delta below binds that tree.
+	var format []byte
+	if l.format != nil {
+		if manifest, ok := project.Bound(assignment.Repository, l.prepared.projectSHA256); ok {
+			formatted, evidence := l.format.apply(manifest, source, result)
+			// Every outcome is counted (issue #1831): a formatter that
+			// cannot run (skipped/infrastructure, skipped/formatter-
+			// unavailable) leaves every candidate unformatted, and the
+			// counter is where an operator sees it across captures.
+			metrics.CandidateFormat(evidence.Outcome, evidence.Reason)
+			if evidence.Outcome == candidateformat.Failed && evidence.Reason == candidateformat.ReasonExit {
+				// The formatter exited nonzero on this exact tree (issue
+				// #1831): it refused a file, typically one it cannot
+				// parse. The candidate is not handed to verification
+				// unformatted and unnoticed; the refusal names it.
+				return refuse(candidate.RefusalFormatFailed)
+			}
+			if assignment.Repair != nil && evidence.Outcome == candidateformat.Applied && evidence.OutputTreeSHA256 == assignment.Repair.Reference.ParentTreeSHA256 {
+				// A repair whose only difference from the rejected
+				// candidate was formatting addressed nothing.
+				return refuse(candidate.RefusalRepairUnchangedTree)
+			}
+			result, format = formatted, evidence.Encode()
+		}
+	}
 	delta, err := candidate.Build(source, result)
 	if err != nil {
 		return refuse(candidate.RefusalDeltaBuild)
@@ -170,6 +199,7 @@ func (l *Lifecycle) CaptureCandidateTraced(ctx context.Context, exported []byte,
 		return refuse(l.authorityRefusal(ctx))
 	}
 	l.captured = true
+	record.Format = string(format)
 	return record, nil
 }
 

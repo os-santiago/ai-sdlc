@@ -60,6 +60,36 @@ function metaText(flow: FactoryFlow, t: Translate): string {
   return flow.repaired ? t('fx.repaired') : '';
 }
 
+// The closed sets of reviewresult (FindingCategories, FindingSeverities);
+// any other value is never rendered, so no free text reaches the page.
+const FINDING_CATEGORIES = ['criterion-unmet', 'missing-test', 'test-not-executed', 'regression', 'scope', 'security', 'defect', 'other'];
+const FINDING_SEVERITIES = ['blocking', 'major', 'minor'];
+const FINDING_SEVERITY_COLORS: Record<string, 'red' | 'orange' | 'grey'> = { blocking: 'red', major: 'orange', minor: 'grey' };
+
+function ReviewFindings({ flow, t }: { flow: FactoryFlow; t: Translate }) {
+  const found = flow.reviewFindings;
+  if (!found) return null;
+  const criteria = (found.criteria || []).filter((n) => Number.isInteger(n) && n > 0);
+  const findings = (found.findings || []).filter((f) => FINDING_CATEGORIES.includes(f.category) && FINDING_SEVERITIES.includes(f.severity));
+  return (
+    <DetailField term={t('fx.d.findings')}>
+      <span className="aisf-review-findings">
+        <span>{criteria.length ? t('fx.rf.criteria', { list: criteria.join(', ') }) : t('fx.rf.nocriteria')}</span>
+        {findings.length ? (
+          <span className="aisf-review-finding-chips">
+            {findings.map((f) => (
+              <Label key={`${f.category}.${f.severity}`} color={FINDING_SEVERITY_COLORS[f.severity]} isCompact>
+                {t(`fx.rf.cat.${f.category}`)} · {t(`fx.rf.sev.${f.severity}`)}
+              </Label>
+            ))}
+          </span>
+        ) : null}
+        {found.more ? <span className="aisf-muted">{t('fx.rf.more')}</span> : null}
+      </span>
+    </DetailField>
+  );
+}
+
 // One field of the expanded row: a small term over a single-line value. The
 // value ellipsizes instead of wrapping and keeps its full text in the title.
 function DetailField({ term, title, children }: { term: string; title?: string; children: ReactNode }) {
@@ -98,6 +128,7 @@ export function FlowDetail({ flow, t }: { flow: FactoryFlow; t: Translate }) {
           {stationLabel(flow.station, t)} · {causeLabel(flow.cause, t)}
         </DetailField>
       )}
+      <ReviewFindings flow={flow} t={t} />
       {flow.trigger && (
         <DetailField term={t('fx.d.trigger')} title={`${stationLabel(flow.trigger.station, t)} · ${causeLabel(flow.trigger.cause, t)}`}>
           {stationLabel(flow.trigger.station, t)} · {causeLabel(flow.trigger.cause, t)}

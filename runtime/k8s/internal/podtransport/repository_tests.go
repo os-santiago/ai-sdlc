@@ -5,12 +5,15 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"log"
 	"net/url"
 	"regexp"
 	"strings"
 	"time"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/authority"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/candidateformat"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/modelmailbox"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/repositorytests"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/workspacebundle"
@@ -38,6 +41,7 @@ type TestsRun struct {
 	runs      int
 	imported  bool
 	tests     string // container ID of the tests container seen by Import
+	format    bool   // the format run (repositorytests.RunFormat)
 }
 
 // PlanTestsRun compiles the run and checks, before any effect, that source is
@@ -78,6 +82,11 @@ func PlanTestsRunTree(client *Client, p repositorytests.Pod, admission RuntimeCl
 		run: p.Run, sourceSHA: p.SourceSHA, treeSHA: p.TreeSHA256, tree: tree, runs: repositorytests.Repetitions(p.Run, p.Verification),
 		timeout: time.Duration(p.Verification.TimeoutSeconds) * time.Second, analysis: time.Duration(repositorytests.AnalysisSeconds(p.Run, p.Verification)) * time.Second,
 		services: time.Duration(p.Verification.ServiceReadySeconds()) * time.Second}
+	if p.Run == repositorytests.RunFormat {
+		// One result line after the formatter's two runs; no service.
+		t.format, t.runs, t.analysis, t.services = true, 1, 0, 0
+		t.timeout = 2 * time.Duration(p.Verification.Format.TimeoutSeconds) * time.Second
+	}
 	config, _ := json.Marshal(w.ConfigMap)
 	pod, _ := json.Marshal(w.Pod)
 	if authority.DecodeStrict(config, &t.resources.config) != nil || authority.DecodeStrict(pod, &t.resources.pod) != nil {
@@ -125,12 +134,50 @@ func (t *TestsRun) DeleteConfig(ctx context.Context, uid string) error {
 	return t.resources.DeleteConfig(ctx, uid)
 }
 
+// RunCleanup deletes one run's acknowledged pod and settings later. It keeps
+// only the client, the namespace and the two names: no tree, settings or
+// pod template.
+type RunCleanup struct {
+	resources *Resources
+}
+
+// Cleanup returns the run's deletion handle.
+func (t *TestsRun) Cleanup() RunCleanup {
+	if t == nil || t.resources == nil {
+		return RunCleanup{}
+	}
+	r := t.resources
+	return RunCleanup{resources: &Resources{client: r.client, binding: Binding{Namespace: r.binding.Namespace},
+		config: core.ConfigMap{ObjectMeta: meta.ObjectMeta{Name: r.config.Name}}, pod: core.Pod{ObjectMeta: meta.ObjectMeta{Name: r.pod.Name}}}}
+}
+
+// DeletePod deletes the acknowledged pod; one already gone (404, or a 409
+// on the UID precondition: the name now holds another object) is deleted.
+func (c RunCleanup) DeletePod(ctx context.Context, uid string) error {
+	return goneIsRemoved(c.resources.DeletePod(ctx, uid))
+}
+
+// DeleteConfig deletes the acknowledged settings, as DeletePod.
+func (c RunCleanup) DeleteConfig(ctx context.Context, uid string) error {
+	return goneIsRemoved(c.resources.DeleteConfig(ctx, uid))
+}
+
+func goneIsRemoved(err error) error {
+	if RemovalStep(err) == "delete-status-409" {
+		return nil
+	}
+	return err
+}
+
 // testsObservation is one exact read of the pod.
 type testsObservation struct {
 	phase      core.PodPhase
 	transfer   string // container ID of the running sidecar, or ""
 	tests      string // container ID of the tests container, or ""
 	testsState string // "waiting", "running" or "completed"
+	// testsStarted is when the running tests container started, as the
+	// kubelet reports it (whole seconds, the node's clock), or zero.
+	testsStarted time.Time
 }
 
 // observe reads the pod by its compiled name and checks the exact template,
@@ -224,7 +271,7 @@ func (t *TestsRun) observe(ctx context.Context, uid string) (testsObservation, e
 		case "tests":
 			switch {
 			case running:
-				o.tests, o.testsState = s.ContainerID, "running"
+				o.tests, o.testsState, o.testsStarted = s.ContainerID, "running", s.State.Running.StartedAt.Time
 			case completed:
 				o.tests, o.testsState = s.ContainerID, "completed"
 				testsFinished = s.State.Terminated.FinishedAt
@@ -338,9 +385,10 @@ func (t *TestsRun) Import(ctx context.Context, uid string) error {
 	if before.phase != core.PodRunning || before.transfer == "" || before.testsState != "running" {
 		return testsFailure("import-before-state", ErrTransport)
 	}
-	// The runner waits ReadySeconds from its own start; import and ready
-	// must finish well within that.
-	ctx, cancel := context.WithDeadline(ctx, minDeadline(time.Now().Add((repositorytests.ReadySeconds-30)*time.Second), t.resources.expires))
+	// The runner waits ReadySeconds from its own start; one run's import and
+	// ready share importStepsBound, and importBound keeps them inside the
+	// run's window.
+	ctx, cancel := context.WithDeadline(ctx, minDeadline(time.Now().Add(importStepsBound), t.resources.expires))
 	defer cancel()
 	session := &Session{client: t.resources.client, expected: t.resources.pod, identity: modelmailbox.Identity{Attempt: "repository-tests", PodUID: uid}, expires: t.resources.expires, helper: "transfer"}
 	// The wire encoding exists only for this exchange.
@@ -349,13 +397,39 @@ func (t *TestsRun) Import(ctx context.Context, uid string) error {
 		return testsFailure("import-encode", ErrTransport)
 	}
 	digest := workspacebundle.Digest(source)
+	size := len(source)
+	now := time.Now()
+	bound := importBound(size, before.testsStarted, now)
+	startedAgo := "unknown"
+	if !before.testsStarted.IsZero() {
+		startedAgo = fmt.Sprint(int64(now.Sub(before.testsStarted) / time.Second))
+	}
+	if bound <= 0 {
+		// The runner's marker window has already closed by the kubelet's
+		// start time, or the node's clock is far behind this one: either
+		// way the stop names the window, and startedAgoSeconds tells them
+		// apart (a runner cannot really be older than its pod's run).
+		importLog("repository tests import: run=%s bytes=%s startedAgoSeconds=%s boundSeconds=0 elapsedSeconds=0 outcome=import-window",
+			repositorytests.LedgerKind(t.run), sizeClass(size), startedAgo)
+		return testsFailure("import-window", ErrTransport)
+	}
+	started := time.Now()
 	raw, code, err := session.exchangeFixed(ctx, helperOperation{
 		command:    []string{"/workspace-transfer", "import", "--pod-uid", uid, "--source-sha", t.sourceSHA, "--digest", digest},
-		inputLimit: workspacebundle.MaxWireBytes, outputLimit: 2048, frames: 1024, timeout: 30 * time.Second, stdin: true,
+		inputLimit: workspacebundle.MaxWireBytes, outputLimit: 2048, frames: 1024, timeout: bound, stdin: true,
 	}, source)
 	source = nil
+	outcome := "ok"
 	if err != nil {
-		return testsFailure(exchangeStep("import-transfer", ctx, err), ErrTransport)
+		outcome = exchangeStep("import-transfer", ctx, err)
+	} else if code != 0 {
+		outcome = "import-exit"
+	}
+	// Sizes and durations only: never a path, a name or helper output.
+	importLog("repository tests import: run=%s bytes=%s startedAgoSeconds=%s boundSeconds=%d elapsedSeconds=%d outcome=%s",
+		repositorytests.LedgerKind(t.run), sizeClass(size), startedAgo, int64(bound/time.Second), int64(time.Since(started)/time.Second), outcome)
+	if err != nil {
+		return testsFailure(outcome, ErrTransport)
 	}
 	if code != 0 {
 		return testsFailure("import-exit", ErrTransport)
@@ -396,9 +470,44 @@ func (t *TestsRun) Import(ctx context.Context, uid string) error {
 	return nil
 }
 
+// ReadFormatResult waits for a format run's pod to succeed, then reads the
+// tests container's bounded log: exactly one candidateformat.Result line,
+// from the same container instance Import observed. The result is untrusted
+// formatter output; candidateformat.Apply decides what of it to keep.
+func (t *TestsRun) ReadFormatResult(ctx context.Context, uid string) (candidateformat.Result, error) {
+	if t == nil || !t.format || t.tests == "" || !resourceUID.MatchString(uid) {
+		return candidateformat.Result{}, ErrTransport
+	}
+	deadline := time.Now().Add(t.resultWindow())
+	if _, err := t.poll(ctx, uid, deadline, func(o testsObservation) bool { return o.phase == core.PodSucceeded }); err != nil {
+		return candidateformat.Result{}, err
+	}
+	if o, err := t.observe(ctx, uid); err != nil || o.phase != core.PodSucceeded || o.tests != t.tests {
+		return candidateformat.Result{}, ErrTransport
+	}
+	r := t.resources
+	limit := int64(candidateformat.MaxResultBytes + 1)
+	raw, err := r.fetch(ctx, r.url("pods", r.pod.Name)+"/log?container=tests&limitBytes="+url.QueryEscape(itoa(limit+1)), "*/*", limit)
+	if err != nil {
+		return candidateformat.Result{}, err
+	}
+	if after, err := t.observe(ctx, uid); err != nil || after.phase != core.PodSucceeded || after.tests != t.tests {
+		return candidateformat.Result{}, ErrTransport
+	}
+	body, ok := bytes.CutSuffix(raw, []byte("\n"))
+	if !ok || bytes.ContainsAny(body, "\n\r") {
+		return candidateformat.Result{}, ErrTransport
+	}
+	result, err := candidateformat.ParseResult(body)
+	if err != nil {
+		return candidateformat.Result{}, ErrTransport
+	}
+	return result, nil
+}
+
 // ReadResult waits for the pod to succeed, then collects (see Collect).
 func (t *TestsRun) ReadResult(ctx context.Context, uid string) ([]repositorytests.Run, []byte, error) {
-	if t == nil || t.tests == "" || !resourceUID.MatchString(uid) {
+	if t == nil || t.format || t.tests == "" || !resourceUID.MatchString(uid) {
 		return nil, nil, ErrTransport
 	}
 	deadline := time.Now().Add(t.resultWindow())
@@ -417,9 +526,14 @@ func (t *TestsRun) resultWindow() time.Duration {
 // Collect requires a succeeded pod (the runner exits 0 only after it wrote
 // every result) and reads the tests container's bounded log: exactly one
 // result line per repetition, from the same container instance Import
-// observed. It returns the runs and the exact log bytes for the proof.
+// observed. It returns the runs and the exact log bytes for the proof. The
+// one exception is a runner that stopped repeating after a repetition the
+// timeout or the out-of-memory killer killed (issue #1303): fewer lines are
+// accepted only when the last one, and no other, carries that kill
+// (repositorytests.Run.InfrastructureKill), which the decision turns into an
+// infrastructure stop.
 func (t *TestsRun) Collect(ctx context.Context, uid string) ([]repositorytests.Run, []byte, error) {
-	if t == nil || t.tests == "" || !resourceUID.MatchString(uid) {
+	if t == nil || t.format || t.tests == "" || !resourceUID.MatchString(uid) {
 		return nil, nil, ErrTransport
 	}
 	if o, err := t.observe(ctx, uid); err != nil || o.phase != core.PodSucceeded || o.tests != t.tests {
@@ -427,6 +541,9 @@ func (t *TestsRun) Collect(ctx context.Context, uid string) ([]repositorytests.R
 	}
 	r := t.resources
 	limit := int64(t.runs * (repositorytests.MaxResultBytes + 1))
+	if limit > maxResultLogBytes {
+		return nil, nil, ErrTransport
+	}
 	raw, err := r.fetch(ctx, r.url("pods", r.pod.Name)+"/log?container=tests&limitBytes="+url.QueryEscape(itoa(limit+1)), "*/*", limit)
 	if err != nil {
 		return nil, nil, err
@@ -437,19 +554,39 @@ func (t *TestsRun) Collect(ctx context.Context, uid string) ([]repositorytests.R
 	}
 	body, ok := bytes.CutSuffix(raw, []byte("\n"))
 	lines := bytes.Split(body, []byte("\n"))
-	if !ok || len(lines) != t.runs || bytes.ContainsRune(body, '\r') {
+	if !ok || len(lines) > t.runs || bytes.ContainsRune(body, '\r') {
 		return nil, nil, ErrTransport
 	}
 	runs := make([]repositorytests.Run, 0, t.runs)
-	for _, line := range lines {
+	for i, line := range lines {
 		run, err := repositorytests.ParseRun(line)
-		if err != nil {
+		// Only the last line may end the repetitions early, and only by an
+		// infrastructure kill.
+		if err != nil || (run.InfrastructureKill() != "" && i != len(lines)-1) {
 			return nil, nil, ErrTransport
 		}
 		runs = append(runs, run)
 	}
+	if len(runs) != t.runs && runs[len(runs)-1].InfrastructureKill() == "" {
+		return nil, nil, ErrTransport
+	}
 	return runs, append([]byte(nil), raw...), nil
 }
+
+// maxResultLogBytes bounds the result log Collect reads from one tests
+// pod (issue #1868): at most project.MaxVerificationRepeat result lines of
+// repositorytests.MaxResultBytes each, about 3.8 MiB at 8192 test cases.
+// It stays below kubeletDefaultContainerLogMaxBytes, so the kubelet's log
+// rotation cannot cut a result set on a cluster with the default
+// containerLogMaxSize (a cluster configured below 4 MiB could; Collect then
+// refuses the short log, never decides on it). The fetch reads it within
+// its 5-second request timeout, which needs about 0.8 MB/s from the API
+// server.
+const maxResultLogBytes = 4 * 1024 * 1024
+
+// kubeletDefaultContainerLogMaxBytes is the kubelet's default
+// containerLogMaxSize (10Mi), above which it rotates a container's log.
+const kubeletDefaultContainerLogMaxBytes = 10 * 1024 * 1024
 
 func itoa(n int64) string {
 	raw, _ := json.Marshal(n)
@@ -628,12 +765,17 @@ func ContainerFailureForTest(name string, s core.ContainerStatus) error {
 }
 
 // exchangeStep names a failed helper exchange: denied, timed out (its own
-// bound or the caller's deadline) or another transport failure.
+// bound or the caller's deadline) or another transport failure. The
+// exchange's own bound (helperOperation.timeout, or the session's expiry)
+// ends inside exchangeFixed, whose context the caller never sees: it is
+// recognized by the transport error it returns (#1731; before, such an
+// expiry was named -request, as if the stream had failed).
 func exchangeStep(step string, ctx context.Context, err error) string {
+	var failed transportError
 	switch {
 	case errors.Is(err, ErrPermission):
 		return step + "-permission"
-	case ctx.Err() != nil:
+	case ctx.Err() != nil, errors.As(err, &failed) && (failed.cause == "deadline" || failed.cause == "expired"):
 		return step + "-timeout"
 	case helperStep(err) == "helper-upgrade":
 		// The exec upgrade was refused on both protocols (#1168).
@@ -642,7 +784,62 @@ func exchangeStep(step string, ctx context.Context, err error) string {
 	return step + "-request"
 }
 
-var testsSteps = regexp.MustCompile(`^((import-before|import-after|ready-after)-)?observe-(uid|request|permission|status|template|phase|container|progress|service)$|^(import-(repeat|encode|before-state|after-state|exit|receipt)|ready-(exit|after-state)|(import|ready)-transfer-(request|permission|timeout|upgrade))$`)
+// Import bounds (#1731). The import of a run's tree gets importFloor plus
+// one second per importRate bytes, at most importCeiling, and never past
+// the run's own marker window: the runner waits ReadySeconds from its start
+// for the marker, and importReadyReserve of that is kept for the ready
+// step. The ceiling keeps the same reserve inside Import's shared outer
+// bound for one run's import and ready, importStepsBound (90 s, unchanged
+// when ReadySeconds grew to 240 s for the sequential imports, #1740). The
+// floor is the previous fixed bound. importFloor and importRate are
+// variables for tests.
+var (
+	importFloor = 30 * time.Second
+	importRate  = 1 << 20 // bytes per second
+)
+
+const (
+	importStepsBound   = 90 * time.Second
+	importReadyReserve = 15 * time.Second
+	importCeiling      = importStepsBound - importReadyReserve
+)
+
+// importLog records each import's size class and duration; tests replace it.
+var importLog = log.Printf
+
+// importBound is the import exchange's bound for a tree of size wire bytes
+// into a run whose tests container started at started (zero when unknown),
+// observed at now. The window cap compares the kubelet's start time (the
+// node's clock) with now (this process's clock), while the runner measures
+// its window on the node's clock alone. A node clock behind this one makes
+// the cap too short by the skew: an import may be cut, or refused as
+// import-window once the skew reaches ReadySeconds-importReadyReserve
+// (225 s); startedAgoSeconds in the log shows it. A node clock ahead makes
+// the cap too long by the skew: the ceiling and Import's outer deadline
+// still bound the exchange, and the runner's own exit ends a late import.
+func importBound(size int, started, now time.Time) time.Duration {
+	bound := importFloor + time.Duration(size/importRate)*time.Second
+	bound = min(max(bound, importFloor), importCeiling)
+	if !started.IsZero() {
+		bound = min(bound, max(started.Add(repositorytests.ReadySeconds*time.Second-importReadyReserve).Sub(now), 0))
+	}
+	return bound
+}
+
+// sizeClass names a size by its power-of-two bucket, a bounded value.
+func sizeClass(size int) string {
+	for _, class := range []struct {
+		limit int
+		name  string
+	}{{1 << 20, "lt1MiB"}, {4 << 20, "lt4MiB"}, {16 << 20, "lt16MiB"}, {64 << 20, "lt64MiB"}} {
+		if size < class.limit {
+			return class.name
+		}
+	}
+	return "ge64MiB"
+}
+
+var testsSteps = regexp.MustCompile(`^((import-before|import-after|ready-after)-)?observe-(uid|request|permission|status|template|phase|container|progress|service)$|^(import-(repeat|encode|before-state|after-state|exit|receipt)|ready-(exit|after-state)|import-window|(import|ready)-transfer-(request|permission|timeout|upgrade))$`)
 
 // TestsStep returns the failed repository-tests step, or "" for any other
 // error.

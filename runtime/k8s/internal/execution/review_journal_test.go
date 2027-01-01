@@ -176,8 +176,8 @@ func TestReviewJournalExclusiveClaimsAndGenerationIsolation(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	if db.AcknowledgeReviewEffect(ctx, export, pod, strings.Repeat("e", 64)) != nil {
-		t.Fatal("export receipt")
+	if err := db.AcknowledgeReviewEffect(ctx, export, pod, strings.Repeat("e", 64)); err != nil {
+		t.Fatalf("acknowledge export effect: %v", err)
 	}
 	if _, e := db.BeginReviewModelCall(ctx, c, pod, 2, request); e == nil {
 		t.Fatal("model continued after export")

@@ -1,0 +1,22 @@
+{{- /* The model upstream's opt-in private CA bundle (issue #1594): public CA
+       certificates, so a ConfigMap, mounted read-only only into the worker's
+       and the verifier's model-gateway containers, where it is the upstream
+       connection's exclusive trust pool. Absent, the gateways trust the
+       image's system store and nothing here renders. */}}
+{{- $upstream := .Values.modelGateway.upstream }}
+{{- if and (has .Values.runtime.mode (list "candidate" "verification")) (ne .Values.modelGateway.adapter "agent-cli") $upstream.caBundle }}
+{{- if not (hasPrefix "https://" $upstream.url) }}
+{{- fail "modelGateway.upstream.caBundle requires an https:// modelGateway.upstream.url" }}
+{{- end }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "ai-sdlc-k8s-runtime.fullname" . }}-model-upstream-ca
+  namespace: {{ include "ai-sdlc-k8s-runtime.namespace" . }}
+  labels:
+    {{- include "ai-sdlc-k8s-runtime.labels" . | nindent 4 }}
+  annotations:
+    ai-sdlc.io/model-upstream-ca-sha256: {{ $upstream.caBundle | sha256sum | quote }}
+data:
+  ca.crt: {{ $upstream.caBundle | quote }}
+{{- end }}

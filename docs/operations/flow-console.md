@@ -273,7 +273,9 @@ tooltips and the *Definitions* panel).
   repair).
 - **Outcome.** Exactly one per flow:
   - **delivered**: its merge verdict completed (a reopened issue whose work
-    started again is in progress again until its next merge);
+    started again is in progress again until its next merge). *Delivered*
+    means merged: it does not say the change reached production. With the
+    outer loop, the flow's `production` state says that (below);
   - **failed**: its newest stop (a `failed` or `stopped-safely` event) is not
     followed by more work (a queued, claimed or retried stage, an accepted
     admission, a planned work item, a forwarded repair or an external
@@ -286,11 +288,30 @@ tooltips and the *Definitions* panel).
     does not end it. A work item whose first retained event is a stop or a
     quarantine (its start was evicted from the history) never replaces
     another, and while another work item was seen starting its stop only
-    interrupts the flow;
+    interrupts the flow. An admission decision that waits for the issue's
+    author to edit it (`needs-clarification` or `requires-decomposition`,
+    the readiness and scope-fit refusals included; issue #1356) is such a
+    stop although its event is `blocked`: the admission controller posts
+    its feedback comment and starts nothing until a new revision arrives.
+    It ends the flow only when no work of the flow is running (otherwise
+    it blocks the flow, as before), the flow was not delivered (a merged
+    issue's later revision changes nothing) and no work stop (generation or
+    later) already ended the cycle: like a rejection after stopped work
+    (`after-work-stopped`), it never replaces that late stop, which keeps
+    its class, cause and cost, so an edit after a late refusal never turns
+    it into an early one, whatever blocked decisions follow. A new revision that admission
+    accepts resumes the flow, like any accepted admission; a newer
+    revision's other blocked decision (`needs-human`) replaces the author
+    stop (only an author stop, never a work stop), and the flow is blocked
+    in progress on it. These stops are terminal, so they also lower the
+    factory's `successRate` and `firstPassYield`, which share the
+    `terminal` denominator;
   - **in progress**: anything else, with its current station and state
     (`queued`, `working` or `blocked`, the latter for a lapsed lease, a
-    passed deadline, a person needed at admission, or a work item planned
-    with `status=blocked` until its work is queued). In-progress flows are
+    passed deadline, a person the installation names needed at admission
+    (`needs-human`: an authorized actor or a security review), an admission
+    awaiting the author while work still runs, or a work item planned with
+    `status=blocked` until its work is queued). In-progress flows are
     never counted as failures; blocked ones are also counted apart
     (`yield.blocked`).
 
@@ -303,26 +324,94 @@ tooltips and the *Definitions* panel).
   example `verification-refused`, `review-refused` (shown as *Review
   requested changes*), `repair-stopped`, `external-review-stopped`,
   `admission-refused`, `generation-stopped`, `publication-refused` or
-  `merge-stopped`. A verification refused with decision `already-satisfied`
+  `merge-stopped`. An admission decision awaiting the author reads
+  `admission-refused` with the decision as its cause (`needs-clarification`
+  or `requires-decomposition`), its progress bar stops at *Admitted* with
+  that cause, and it counts as a refusal of the admission station
+  (`stations[].refused`). The derived event is unchanged (kind `blocked`,
+  diagnostic and attribute `decision` the decision); only the factory reads
+  it as a stop. The console reads the decision only, not the reason codes
+  the feedback comment names (for example `criteria-not-observable` or
+  `needs-split`). A verification refused with decision `already-satisfied`
   (the candidate only added tests that already pass on the base code, issue
   #1100) is the one decision refusal shown as stopped: its verdict is
   `stopped-safely`, so the flow reads `verification-stopped` with cause
-  `already-satisfied`, and it raises no andon incident. When the independent
-  reviewer disagrees with that decision (issue #1102) the verification is
-  recorded as the `no-failing-test` refusal instead, and the flow shows that
-  refusal and its repair. An infrastructure stop (uncertain, decision
+  `already-satisfied`, and it raises no andon incident. Since issue #1337
+  the verifier records that decision only on the independent reviewer's
+  explicit confirmation (issue #1102), which needs verification repair to
+  be enabled; any other answer, or no reviewer, records the
+  `no-failing-test` refusal instead: the flow reads `verification-refused`
+  with cause `no-failing-test`, unresolved. Stops recorded before the
+  verifier's `decide/v12` rules carried no confirmation: an
+  `already-satisfied` stop from that time, confirmed or not, still reads
+  as resolved in any window that contains it, because the record does not
+  say which ones were confirmed. An infrastructure stop (uncertain, decision
   `candidate-dependencies-unavailable`, migration 0069, issue #1092) reads
   `verification-stopped` with that cause instead of `uncertain`; like every
   uncertain stop it raises the andon, since an operator must complete the
-  dependency overlay before a retry. A quarantine (`cleanup-uncertain`, `unresolved-effect`)
+  dependency overlay before a retry. A run the runner observed being killed
+  (decision `verification-timeout` or `verification-out-of-memory`,
+  migration 0074, issue #1303) reads the same way, with that cause: the
+  operator raises `timeoutSeconds` or `verification.memory`, or retries once
+  the cluster's load eases, and no repair is spent on it. Runs the
+  verification command's window ended (decision `verification-window`,
+  migration 0108, issue #1852) read the same way, with that cause. An initial
+  generation whose generator finished without proposing a change (SCC exit
+  10, issue #1327) reads `generation-stopped` with cause
+  `generation-no-change` instead of `worker-exit-10`
+  ([no-change exit 10](executor-failure-diagnostics.md#no-change-exit-10)); a
+  verification repair that did reads `repair-no-change`. A generation the
+  controller stopped after a model call failed
+  ([model-failure exit 27](executor-failure-diagnostics.md#model-failure-exit-27))
+  reads the model call stop recorded with it (migration 0091, issue #1634)
+  instead of `worker-exit-27`: `model-provider-rate-limited` when the model
+  provider kept answering HTTP 429 past the gateway's retry window,
+  `model-provider`, `model-provider-request-too-large`, `model-gateway` (a
+  call the model gateway refused before forwarding it, or never received;
+  migration 0096, issue #1747), `model-answer-truncated` (a model answer was cut
+  at the answer token limit and no truncated turn was available: the
+  generation's were spent, or their count could not be read; migration 0107,
+  issue #1846) or `model-deadline`;
+  an observation without one (an older worker, or a role provisioned before
+  the column grant) keeps `worker-exit-27`. When the stop
+  recorded its operator-only [no-change diagnostic](executor-failure-diagnostics.md#no-change-diagnostic)
+  (migration 0076, issue #1331), the flow carries `noChange` (`cause`, one of
+  `step-or-call-budget-exhausted`, `baseline-tests-pass`, `writes-refused-by-policy-or-scope`,
+  `no-repository-reads`, `model-gave-up` or `other`; `counts`; and a one-line
+  `summary`), and its generating milestone's `trace` reads
+  `no change, <summary>`. The failure group stays
+  `generation-stopped`/`generation-no-change`: the cause does not split it.
+  A flow refused at review (`review-refused`) whose review recorded
+  [enumerated findings](independent-review-controller.md#enumerated-findings)
+  (migration 0086, issue #1504) carries `reviewFindings`: `criteria`, the
+  failed acceptance criterion indexes, `findings`, each distinct `category`
+  and `severity`, and `more` when the verdict's attribute was cut; never
+  the reviewer's text. The failure group stays
+  `review-refused`/`request-changes` (or `criterion-conflict`).
+  A flow whose attempts carry an [engine self-report](engine-telemetry.md)
+  (migration 0094, issue #1670) carries `engine`, with one block per attempt
+  in event order. Each block is marked `"selfReported": true` and holds:
+  - `workItem` and `attempt` (a lane spans every work item of its issue,
+    and each work item numbers its attempts from 1), `status`, `reason`
+    and `revision`;
+  - `exitKind`, `budgetKind`, and the authoritative `launcherBudget` with
+    their `budgetAgreement`;
+  - `counts` (including `mcpCalls`), `usage` and `time`.
+
+  The document's `engine` totals the window's attempts by status and
+  agreement, with their model, tool and MCP calls, usage and time. It is
+  also marked `"selfReported": true`. Neither changes any outcome,
+  category, station or figure. A quarantine (`cleanup-uncertain`, `unresolved-effect`)
   that no later reconciliation or work followed, while no other work item of
   the flow runs, makes the flow failed with category `quarantined`, with the
   stop before it as its trigger. A stop at a step
   that is not a stage's terminal step is `unclassified`. The cause is taken
   only from the deciding event: for a verification refusal or stop its decide
   reason (attribute `decision`, for example `candidate-failed`,
-  `no-test-change`, `already-satisfied` or `candidate-dependencies-unavailable`), else `reason-not-recorded` when the event carries only
-  `reason=comparison-failed`; otherwise its diagnostic, `reason` or `status`
+  `no-test-change`, `already-satisfied`, `module-mismatch`,
+  `candidate-dependencies-unavailable`, `verification-timeout`,
+  `verification-out-of-memory` or `verification-window`), else
+  `reason-not-recorded` when the event carries only `reason=comparison-failed`; otherwise its diagnostic, `reason` or `status`
   attribute, else `unknown`. A failed repair names the refusal it was
   repairing (its trigger), for example *Repair refused ·
   terminal-rejection*, repairing *Verification refused · candidate-failed*.
@@ -337,6 +426,26 @@ tooltips and the *Definitions* panel).
     decision whose child never started does not count.
 
   A rate whose denominator is zero is shown as a dash (`null` in the API).
+- **Production state** (issue #1580). With the outer loop configured, every
+  delivered flow carries `production`, derived from its progress bar's
+  outer milestones (the newest delivery run of its merge):
+  - `delivered-to-production`: every planned module reached
+    `production-verified`;
+  - `delivery-stopped`: a module stopped after the merge (a `failed` or
+    `stopped-safely` outer verdict other than `superseded`, or an ended
+    rollback), for example `image-push-failed` at built. The merged change
+    is not in production, and the stop raises an andon incident (below);
+  - `delivery-in-progress`: neither yet. The run has not shown, is under
+    way or blocked (a quarantine hold, an approval, a quarantine), its plan
+    is unknown, or it was superseded and the carrying run has not shown.
+
+  `yield.inProduction`, `yield.deliveryInProgress` and
+  `yield.deliveryStopped` count the delivered flows by production state and
+  add up to `yield.delivered`. Without the outer loop, `production` is
+  absent and the three counts are 0. The rates above keep their meaning
+  (delivered = merged), so earlier consumers read the same figures; the
+  page adds an *In production* tile, and a delivered flow's chip reads *in
+  production*, *merged · delivering* or *merged · delivery stopped*.
 - **Stations.** Intake; admission (with planning, the work item it
   creates); generation (execution); verification (the deterministic
   Tekton runs); independent review; publication; external review; repair
@@ -473,21 +582,56 @@ tooltips and the *Definitions* panel).
   outer-loop event, no change ended, nothing failed, no failure restored
   yet, or no verified change whose merge is in the window).
 - **Incidents (andon).** Events of an abnormal situation: quarantines,
-  blocks (lapsed lease, passed deadline, a person needed), `stopped-safely`
+  blocks (lapsed lease, passed deadline, a person needed, an admission
+  awaiting the author: the console cannot see whether admission feedback
+  reached the author, so the operator keeps the alert), `stopped-safely`
   stops whose diagnostic is uncertain, the execution capture stops that point
   at a fault (`capture-internal`, `capture-store`, `capture-prepared-input`,
   `capture-proof-phase`, `capture-bundle`; see
   [capture stops](executor-failure-diagnostics.md#candidate-capture-stops)),
   `tool-error`, `tool-abandoned` and `tool-timeout`,
   `reply-uncertain` and `resolve-uncertain`, stale waits, `model-status-5xx`
-  and uncertain or ambiguous model calls. Each is listed with its time,
+  and uncertain or ambiguous model calls, and **delivery stops after the
+  merge** (`deliveryStop: true`, issue #1580): the first `failed` or
+  `stopped-safely` outer verdict of a delivery run other than `superseded`
+  (for example `image-push-failed`, `build-failed`, a rollback after a
+  failed smoke check, `approval-expired`, `no-changed-paths`), at the outer
+  stage as station and with its `module`. A run that ended quarantined is
+  already an incident and adds none, an operator's failure drill keeps its
+  own labelled incident, and a run shown on a superseded flow's lane counts
+  once, on the flow whose merge it delivers. Each is listed with its time,
   station, flow and attempt. It is *resolved* once a later event of the same
   flow shows work moving again (started, progressed or completed outside
   intake and admission labels) or a retained merge of the flow came at or
   after it (even if the issue was reopened since); *Open incidents*
   counts the others. The list shows open incidents first, newest first
   within each group, and is bounded after that order (at most 500); the
-  total and open counts cover every incident. Resolution says the flow recovered, not that, for
+  total and open counts cover every incident. A delivery stop is resolved
+  differently, since a sibling module's progress is no recovery. Only valid
+  outer events count (component `delivery-controller`, a 12-hex `revision`
+  and a `module`), and the stop is resolved by the earliest of:
+  - the retry that restarts it, as the progress bar clears a stop: a later
+    event of the same module and revision with kind `retried`, or a
+    `pipeline` `started` at `build` with an attempt above every earlier
+    event of that module and revision, at the stopped stage or an earlier
+    one (a start of the same attempt, another revision or a sibling module
+    is none);
+  - a passed production verification of the same repository and module, on
+    any flow, whose attempt started (valid `pipeline` `started` or
+    `retried`) after the stop and at or before the verification (the
+    controller claims a module's runs oldest first and a newer merge
+    supersedes older queued runs, so that run carries the stopped change);
+    while a newer revision on the flow is still on its way, the bar reads
+    `delivery-in-progress` but the incident stays open;
+  - a merge of the flow strictly after the stop.
+
+  Each attempt is its own unit: events of one run are split at each such
+  retry (recordings without the `run` attribute share their change's key),
+  so a retried attempt that stops again is a second, open incident, and an
+  earlier attempt's quarantine or drill never hides or labels a later one.
+  When a stop is resolved by a verification on another flow, the flow's
+  own `production` stays `delivery-stopped`: its merge's run did not reach
+  production. Resolution says the flow recovered, not that, for
   example, an uncertain cleanup was cleaned up. Cleanup retries and other
   degradations the stage absorbed are not incidents.
 - **Held delivery modules.** A delivery quarantine holds its module: the
@@ -534,6 +678,232 @@ tooltips and the *Definitions* panel).
   at the passed production verification; a held or expired run sent no
   patch, so it is no production change for deployment frequency or the
   change failure rate.
+
+### Delivery funnel
+
+The **Delivery funnel** card (issue #1341) answers where dispatched issues
+stop, how much each stop costs, and whether the refusal came early, before
+generation started, or late. It is served in `/api/factory` as `funnel`
+(`total`, and `repositories`, one per repository, sorted) and per flow as
+`flows[].funnel`, and for any window or repository at `/api/funnel`. Like the
+rest of the view, it is derived from the retained events and from each
+flow's own classification, never from model text, and it reads no new journal
+column.
+
+- **Dispatched.** Every flow of the window (a flow without a repository
+  counts only in the total). Its dispatch time is the first event of its
+  current dispatch: after the newest merge before the deciding event (a
+  reopened issue), or at the newest admission decision with the intake
+  events right before it (a revision dispatched again after an earlier
+  attempt stopped), whichever is newer. An earlier attempt's start, stages
+  and cost never count for the new dispatch.
+  `/api/funnel` selects flows by dispatch time, `from` inclusive and `to`
+  exclusive.
+- **Stages.** `admitted` (an admission decision or planning completed),
+  `probed` (a criteria probe completed; optional, so it is never inferred and
+  stays 0 until probes exist, #1337), `generated` (an execution candidate
+  completed), `verified`, `reviewed` and `merged` (that stage's verdict
+  completed) and `delivered` (the factory outcome delivered, which is the
+  merge today, so `merged` and `delivered` are equal; the console labels it
+  *Delivered (merged)* until the outer loop feeds real delivery). Every stage except
+  `probed` also counts as reached once a later stage is. `flows[].funnel.reached`
+  is the furthest stage.
+- **Stop classes.** A failed flow falls in exactly one class. The class comes
+  from its category, origin station and cause, and the deciding event's
+  no-change diagnostic:
+
+  | Class | Mapping | Phase |
+  |---|---|---|
+  | `already-satisfied` (resolved) | cause `already-satisfied` at a station of `satisfiedStations` (today only verification: the decision of issue #1100; the same string at review, admission, publication, repair or generation is no signal; a criteria probe, #1337, joins by adding its station to the table) | either |
+  | `admission-refused` | station intake or admission (admission and planning stops; readiness and scope refusals made there; an admission awaiting the author, cause `needs-clarification` or `requires-decomposition`, #1356) | early |
+  | `probe-refused` | station `probe` (reserved for #1337) | early |
+  | `not-started` | a generation stop with no generation started in the cycle (for example a queued execution that expired unclaimed): see *Early and late* | early |
+  | `generation-no-change` | cause `generation-no-change`, any other or no diagnostic (kept as the cause's `detail`) | late |
+  | `baseline-passes-unconfirmed` | a generation `generation-no-change` stop whose `noChange` attribute is `baseline-tests-pass` (#1331): the existing baseline tests pass at the source revision. That does not show the requirement is met (a new feature the tests do not exercise looks the same), so it is unresolved, kept apart for an operator to review | late |
+  | `generation-stopped` | any other generation stop, `repair-no-change` included | late |
+  | `verification-refused` | station verification, refused or stopped; also a test-only candidate whose already-satisfied decision the independent reviewer did not explicitly confirm (disagreed, uncertain or not asked; cause `no-failing-test`, issue #1337): unconfirmed, so never resolved; and a candidate that changes only modules other than the one its issue declares (cause `module-mismatch`, issue #1353) | late |
+  | `repair-stopped` | station repair (a verification repair that ended the flow) | late |
+  | `review-rejected` | station review, any cause other than `criterion-conflict` and the provider stops of `review-provider-stopped` | late |
+  | `review-provider-stopped` | review cause `model-provider`, `model-provider-rate-limited` or `model-provider-request-too-large` (#1650): the review stopped without a verdict because its model provider failed ([model provider stops](review-model-guard.md#model-provider-stops)), never a rejection of the work | late |
+  | `criterion-conflict` | review cause `criterion-conflict` (#1022) | late |
+  | `publication-refused` | station publication | late |
+  | `merge-refused` | station external review or merge | late |
+  | `quarantined` | category quarantined | either |
+  | `repository-not-ready` | an issue the intake holds because the repository is not ready at its base revision (#1339): station intake with cause `repository-not-ready`; never a stop while held | early |
+  | `other` | category unclassified, or a station the table does not name; never dropped | either |
+
+- **Early and late.** A stop is early when its station comes before
+  generation (intake, admission, probe), or when it stopped generation before
+  generation started. Generation counts as started when an execution of the
+  cycle was claimed, progressed or completed; when the deciding stop's own
+  event shows it ran (model calls above zero, an exit code, a
+  `worker-exit-*` diagnostic, a capture refusal, a no-change stop or a
+  candidate), even if its claim fell out of the window; and whenever the
+  cycle's first retained event is not intake, admission or planning (the
+  cycle began before the window, so early is never inferred). Stations after
+  generation act on a generated candidate, so their stops are late even when
+  the window no longer holds the execution. Already-satisfied counts as resolved, not as a
+  refusal, and only on the verification decision. A generation stop counts
+  as started when its own work item was claimed at any point since the
+  newest merge, even when a newer admission decision opened the cycle after
+  the claim. A revision dispatched again through planning only, without a
+  new admission decision, stays in the same cycle as the earlier attempt
+  (its dispatch, stages and cost include it: the funnel errs toward late
+  and costlier).
+- **Held (issue #1339).** A flow in progress whose newest event is an active
+  [readiness hold](repository-readiness.md) at intake (step `held`,
+  diagnostic `repository-not-ready`, attribute `reason` = the readiness
+  cause, `checking` while the base revision is being checked) is counted in
+  the funnel's `held` and in the early class `repository-not-ready`'s
+  `held` (its cause in `causes`), and stays in `inProgress`: it is not a
+  stop, not decided, not in a class's `count` and not in `earlyStops`, so
+  the unresolved classes' counts sum to `stopped`. A class's `causes` count
+  its stopped and held flows. Its `flows[].funnel` has `held: true`, `class`,
+  `phase` early and the cause as `detail`. It leaves `held` when the
+  repository is ready and the issue is recorded.
+- **Admitted, waiting for the lane (issue #1355).** A held issue is decided
+  by admission while it waits ([admission before the
+  lane](repository-lanes.md#admission-before-the-lane)). A lane hold whose
+  held revision admission accepted reads as step `held` with the diagnostic
+  `admitted-waiting-for-lane` and attribute `decision=accepted`. The held
+  revision is the issue's newest admission-only revision, matched to its
+  admission by exact revision and generation (migration 0085, issue
+  #1384): an acceptance of an earlier revision, even one decided after an
+  edit was recorded, leaves a plain hold until admission decides the edit. A flow in progress whose newest event is such an
+  active hold has `flows[].funnel.waitingForLane: true` (reached at least
+  `admitted`) and is counted in the funnel's `waitingForLane` (omitted when
+  zero), part of `inProgress`: never a stop and no class. A refused held
+  issue is released at once and counts as its admission refusal (an early
+  `admission-refused` stop costing the time to the decision, see *Awaiting
+  the author*). Once the lane ends, the accepted issue's dispatch revision
+  and its second admission decision continue the same cycle: a decision
+  preceded only by intake events, among them a hold, and an earlier
+  accepted decision does not open a new cycle, so the flow is dispatched
+  once, when it was first recorded, and its wait counts in its cost.
+- **Awaiting the author (issue #1356).** An admission decision in
+  `authorDecisions` (`needs-clarification`, `requires-decomposition`; the
+  readiness and scope-fit refusals, for example `criteria-not-observable`,
+  `needs-split` or `scope-out-of-bounds`, are recorded as one of them) is a
+  stop of class `admission-refused`, phase early, unresolved, with the
+  decision as its cause. It is decided: it counts in `stopped`,
+  `earlyStops` and `earlyCostMs` (from dispatch to the decision) and in the
+  denominators of `rate` and `decidedRate`. It can be resumed: once the
+  author edits the issue and admission accepts the new revision, a new
+  cycle starts at that revision's intake and the flow is in progress again,
+  so the stop no longer counts. `needs-human` is not in the list: it waits
+  for a person the installation names, and the flow stays in progress
+  (blocked). Only the verification decision `already-satisfied` is
+  resolved; an admission refusal never is.
+- **Future work.** An explicit operator confirmation could later promote a
+  `baseline-passes-unconfirmed` stop to resolved; no such signal exists
+  today, so none does.
+- **Time cost.** The wall time from dispatch to the event that decided the
+  flow (`flows[].funnel.costMs`). Each class reports its total and its
+  nearest-rank p50 and p90, and the funnel totals the cost of early and late
+  refusals (`earlyCostMs`, `lateCostMs`).
+- **Headline.** `rate` = (`delivered` + `alreadySatisfied`) / `dispatched`;
+  `decidedRate` is the same over decided flows (in progress excluded);
+  `earlyShare` = `earlyStops` / (`earlyStops` + `lateStops`), over the stops
+  that are not resolved. Rates are null when their denominator is zero.
+
+The stages, classes, early stations, already-satisfied signals and author
+decisions are shared with the evaluation tooling in `tools/evaluation/funnel_classes.json`.
+The console's `TestFunnelClassTableParity` and the Python
+`test_funnel.py` both run its examples, so a battery report
+(`eval_report.py`, *Delivery funnel*) uses the same classes.
+
+### Engine efficiency panel
+
+The factory view's *Engine efficiency (self-reported)* panel (issue #1672,
+epic #1658) rates the per-attempt [engine self-reports](engine-telemetry.md)
+that `/api/factory` already carries in `flows[].engine`. It reads no other
+data and adds no journal column, event or attribute. Like those blocks,
+every figure is an unauthenticated self-report of the coding engine, except
+budget exhaustion, which is the launcher's own inference. The panel is shown
+for evaluation only: no outcome, category, station, incident, funnel or work
+figure reads it, and no budget, retry, admission, verdict or score decision
+does either.
+
+![Engine efficiency panel on the live fixture with engine events](flow-console-engine-efficiency.png)
+
+The screenshot uses `-fixture components/flow-console/fixtures/factory-live-2026-12-01-engine.jsonl`
+(the 2026-12-01 live snapshot with one hand-written engine self-report per
+attempt).
+
+It is served as `engine.efficiency` in `/api/factory`, inside
+`ai-sdlc.flow-factory/v1`, with its own version
+`ai-sdlc.flow-factory.engine-efficiency/v1`. Both web pages show the panel
+only in a version they know; otherwise they say it is not available. The
+fields are:
+
+- `version` and `selfReported` (always `true`);
+- `metrics`, over every flow of the window, counted before the flow list is
+  bounded, like the funnel;
+- `byRevision`, the same metrics per revision group, each `{revision,
+  metrics}`.
+
+A flow's revision group is the one 12-hex `revision` its blocks report.
+It is `mixed` when they report several, `unknown` when none reports one, and
+`none` when the flow has no block. Named revisions are listed by flow count,
+then name, and at most 16 are listed. The rest are merged into `other`,
+followed by `mixed`, `unknown` and `none`. A group is listed only when it
+holds a flow, so a window without flows has an empty `byRevision`.
+
+`metrics` holds `flows`, `delivered`, `attempts` (the engine blocks) and
+`withoutTelemetry`: the attempts without a valid run, including those
+stopped before their worker exited (#1702). They are counted there and in
+each rate's `unavailable`, never as zeros, and both pages add "N of them
+without telemetry" to the panel's note. Each
+rate is `{unit, numerator, denominator, value, unavailable}`, where `value`
+is `numerator / denominator` and null when the denominator is 0.
+`unavailable` counts the units that could not be counted.
+
+- `toolCallEfficiency` (unit `tool call`): successful tool calls over all
+  tool calls of the attempts whose counts are consistent, as the engine
+  writes them. Calls must equal ok + errors + refused, with the engine's
+  saturation at 2^53-1. Valid runs may not exceed runs, and failed model
+  calls may not exceed model calls. `unavailable` counts the attempts
+  without consistent counts, and those without a valid run (whose zeros,
+  usage and time are not counted anywhere).
+- `budgetExhaustionRate` (unit `attempt`): attempts whose
+  `launcherBudget` is `steps` or `seconds`, over the attempts with a
+  launcher budget. `byKind.steps` and `byKind.seconds` split it over the
+  same denominator. It is the launcher's inference from the worker exit,
+  never the self-reported budget kind.
+- `noChangeRate` (unit `attempt`): attempts whose `exitKind` is
+  `no_changes`, over the attempts that report an exit kind.
+- `usagePerDeliveredChange` (unit `input+output units per delivered
+  flow`): the provider's input and output units of every attempt, delivered
+  or not, over the delivered flows. The UI labels it "tokens per delivered
+  change". `unavailable` counts flows (not attempts) that started an
+  execution but carry no block, flows without a block whose path is empty
+  (whether they ran is unknown), and flows with an attempt whose usage is
+  absent or covers only some of its runs. A flow started an execution when
+  its path holds any station at or past `generation` (`generation`,
+  `verification`, `review`, `publication`, `external-review`, `repair` or
+  `merge`): the hub may have evicted a long lane's generation events (#1702).
+  Only a flow whose path shows it never ran the engine (refused at
+  admission, already satisfied, still in intake) is not counted (#1698). With any, the value is a lower
+  bound. `value` is null when no attempt reported
+  usage.
+- `modelWaitShare` is `{unit, median, samples, unavailable}`. Its `median`
+  is the nearest-rank median (the lower middle value for an even count) of
+  `modelWaitMs / runMs` over the attempts whose time split has `runMs > 0`
+  and `modelWaitMs <= runMs`. It is null without such an attempt.
+
+These definitions match the eval report's engine rates
+([evaluation tools](../../tools/evaluation/README.md#joined-evaluation-report),
+#1671), except that the report scopes them to a battery's triggered issues.
+Over the committed live fixture with engine events, both give the same tool,
+no-change, budget and usage figures.
+
+The panel shows only aggregates. Per-run summaries, per-step series,
+per-tool outcomes and rewrite buckets are not in the `execution/engine`
+event, which is at its contract's eight-attribute limit, so the panel cannot
+show them. Exposing per-tool outcomes would take an event contract change
+(a separate bounded event per attempt, with its own attribute patterns and
+a console read of the `tools` and `rewrites` columns). It is a proposed
+follow-up and not part of this panel.
 
 ### Limits of the factory view
 
@@ -608,9 +978,10 @@ The journal collector derives them from the delivery journal (migration
 outer loop is configured (`-outer-loop`, `AI_SDLC_FLOW_CONSOLE_OUTER_LOOP=true`,
 Helm `console.outerLoop: true`, which the installer sets with `--delivery`
 and `--flow-console` together) they are `not-configured` and the bar counts 7
-milestones; with it, 11. The flag only changes how the bars count. Outer-loop events follow a delivery: they never
+milestones; with it, 11. The flag only changes how the bars count (and
+whether a delivered flow carries its [production state](#definitions)). Outer-loop events follow a delivery: they never
 change a flow's outcome, category, station or path (*delivered* keeps
-meaning merged).
+meaning merged; `production` says whether the merge reached production).
 
 #### Outer-loop event contract (flow-event v3, for `delivery-controller`)
 
@@ -791,6 +1162,41 @@ it rejects a line carrying it as an unknown attribute, and a recorded v2 or v1
 line carrying it does not decode, because those versions admit only their own
 attributes.
 
+Version 3 also adds the `execution/engine` event (kind `progressed`), one
+per execution attempt that carries an [engine telemetry](engine-telemetry.md)
+row (migration 0094, issue #1670). It is the coding engine's
+unauthenticated self-report: it is shown and counted, and it never
+classifies, stops or ranks a flow. Its attributes are:
+
+- `status` and `reason`: the attempt's validation status (`valid`,
+  `partial`, `tampered` or `unavailable`) and why it is not valid;
+- `revision`: the engine commit's first 12 hex characters;
+- `engineExit`: the last run's exit kind, with `-` for `_`, for example
+  `budget-exceeded`;
+- `engineBudget`: `<reported>.<launcher>.<agreement>`, for example
+  `seconds.steps.disagree`. This is the engine's budget kind (or
+  `unreported`), beside the launcher's own authoritative inference;
+- `engineCounts`: runs, valid runs, iterations, model calls, failed model
+  calls, tool calls, ok, error, refused, MCP calls, refused writes and files
+  written, as `u1.v1.i4.m4.f0.t5.o4.e0.r1.c0.w0.n1`;
+- `engineUsage`: provider input, output and cached units and the largest
+  request in bytes, as `p10700.c120.x0.b38890`;
+- `engineTime`: model wait, run and total milliseconds, as `w500.r840.t853`;
+- `generationEnded`, only for an attempt without a valid run: how the
+  launcher itself ended the generation when it was not a clean exit
+  (`step-budget`, `time-budget`, `livelock`, `model-failure` or
+  `unbuilt-final-edit`), from the worker's exit code (#1702).
+
+A value longer than 64 characters is omitted. An attempt without a valid run
+has nothing counted (#1702): `engineUsage` and `engineTime` are omitted and
+`engineCounts` is only `u<runs>.v0` (a recorded full form with `v0` reads
+the same way, its zeros ignored). An attempt stopped before its worker
+exited (`reason` `stopped-before-exit`) carries only `status` and `reason`. These events
+feed only the engine blocks of `/api/factory`: the factory, work and funnel
+documents derive every other figure without them. `engineExit`, `engineBudget`,
+`engineCounts`, `engineUsage` and `engineTime` are v3 attributes added by
+#1670, so a console that predates them rejects a line carrying them.
+
 A recorded v2 line still decodes as the same fact, with the same id, in v3
 form. It must use v2 stages and attributes only, and carry `work`. The
 contract document's `accepts` lists v3, v2 and v1. The description of v2
@@ -844,23 +1250,27 @@ ids it has not published before.
 | Journal | Events |
 |---|---|
 | `intake_revisions` | intake `completed` for every observed revision (step `observed`, attribute `generation`); only the repository, issue, generation and time are readable, never the payload |
-| `intake_lane_holds` | intake `waiting`, step `held`, diagnostic `repository-busy`, for each issue the intake holds while another issue's lane of the repository is not terminal ([one lane per repository](repository-lanes.md), migration 0072), dated at the hold's latest renewal (so a hold longer than the window stays shown while active), with attribute `waitedMs` since the hold began. The collector revises the event in place on each poll; a hold released inside the window becomes the same event of kind `completed`, dated at its release. The blocking issue is not readable. Optional: read only when the console holds its column grant |
-| `admissions` | admission `completed` (`accepted`), `failed` (`rejected`) or `blocked` (`needs-clarification`, `needs-human`, `requires-decomposition`); the first rejection after each merge is the closed issue's revision and becomes a `completed` step `issue-closed`; a rejection that follows that `issue-closed` within 10 minutes, at the same risk and with no other decision in between, is the closed issue's next revision and stays `failed` with step `after-issue-closed`; a rejection that follows the issue's stopped work stays `failed` with step `after-work-stopped`. This applies when its risk is not `critical`, the latest work transition before it is a `failed` or `stopped-safely` event strictly earlier than it, nothing was queued or claimed since, and no admission decision other than a rejection came after that stop. Every rejection in a row after the stop is labelled. Risk tells the two causes of a rejection apart. An ineligible revision (issue closed, or trigger label or authorized actor withdrawn) keeps the evaluation's risk, never `critical`; it usually comes after an operator or the evaluation runner (which removes the label after each refused attempt) withdrew it, and it did not refuse the work itself. Destructive or secret-disclosing work is rejected at risk `critical`, and that rejection stays a plain refusal. The label keeps the plain refusal's event id, and the hub and the page accept an id only once (only a verification refusal or stop read before its stop record was readable is ever revised), so the first read that sees the rejection decides its label. A rejection read while its work was still running stays `decision` even when that work later stops, and work rows leaving the window do not relabel or duplicate it. After a console restart the history is derived again from the journal alone. A review refusal, or a verification refusal without a stop record (recorded before migration 0050), then carries its last recorded effect time, earlier than its verdict, which the journal does not record, so a rejection in the final seconds before such a verdict is labelled `after-work-stopped`; every other rejection (for example of a reopened issue) stays a plain refusal (step `decision`). The revision content that would tell them apart is not readable, so the window and risk are a heuristic: a reopen refused at the same risk within 10 minutes of the closure would fold into the closure |
+| `intake_lane_holds` | intake `waiting`, step `held`, diagnostic `repository-busy`, for each issue the intake holds while another issue's lane of the repository is not terminal ([one lane per repository](repository-lanes.md), migration 0072), dated at the hold's latest renewal (so a hold longer than the window stays shown while active), with attribute `waitedMs` since the hold began. The collector revises the event in place on each poll; a hold released inside the window becomes the same event of kind `completed`, dated at its release. The blocking issue is not readable. Each hold also carries the admission decision of its held revision, through the `flow_console_held_decision` helper (migration 0085): it returns only the decision, never the revision, payload or digest it matches by; a console without its `EXECUTE` grant shows plain holds and reports the journal partial. Optional: read only when the console holds its column grant |
+| `admissions` | admission `completed` (`accepted`), `failed` (`rejected`) or `blocked` (`needs-clarification`, `needs-human`, `requires-decomposition`); the first rejection after each merge is the closed issue's revision and becomes a `completed` step `issue-closed`; a rejection that follows that `issue-closed` within 10 minutes, at the same risk and with no other decision in between, is the closed issue's next revision and stays `failed` with step `after-issue-closed`; a rejection that follows the issue's stopped work stays `failed` with step `after-work-stopped`. This applies when its risk is not `critical`, the latest work transition before it is a `failed` or `stopped-safely` event strictly earlier than it, nothing was queued or claimed since, and no admission decision other than a rejection came after that stop. Every rejection in a row after the stop is labelled. Risk tells the two causes of a rejection apart. An ineligible revision (issue closed, or trigger label or authorized actor withdrawn) keeps the evaluation's risk, never `critical`; it usually comes after an operator or the evaluation runner (which removes the label after each refused attempt) withdrew it, and it did not refuse the work itself. Destructive or secret-disclosing work is rejected at risk `critical`, and that rejection stays a plain refusal. The label keeps the plain refusal's event id, and the hub and the page accept an id only once (only events a partial read could leave incomplete are ever revised, on the first complete read: a verification refusal or stop read before its stop record was readable, a failed review verdict read before its findings were, and a failed repair decision read before the repair lineage was), so the first read that sees the rejection decides its label. A rejection read while its work was still running stays `decision` even when that work later stops, and work rows leaving the window do not relabel or duplicate it. After a console restart the history is derived again from the journal alone. A review refusal, or a verification refusal without a stop record (recorded before migration 0050), then carries its last recorded effect time, earlier than its verdict, which the journal does not record, so a rejection in the final seconds before such a verdict is labelled `after-work-stopped`; every other rejection (for example of a reopened issue) stays a plain refusal (step `decision`). The revision content that would tell them apart is not readable, so the window and risk are a heuristic: a reopen refused at the same risk within 10 minutes of the closure would fold into the closure |
 | `work_items`, `plans` | planning `completed`; they also map work items to issues |
-| `execution_requests` | `waiting` (queued), `stale-wait`, `retried` (attempt > 1), `completed` (candidate captured), `stopped-safely` (stop reason, or `worker-exit-<code>` with an observed exit code; `repair-no-change` for a verification repair child that exited 10, SCC's no-change code), `blocked` (`lease-lapsed`). A refused candidate capture (migration 0059) shows its stop reason `capture-<reason>` instead of `uncertain`, even after a step-budget exit: `repair-no-change` for a repair whose net tree is unchanged (`capture-repair-unchanged-tree`), `failed` for a refusal of the exported work (`capture-export-size`, `capture-external-review-declaration`, `capture-external-review-scope`, `capture-delta-build`), and `stopped-safely` for every other reason ([capture stops](executor-failure-diagnostics.md#candidate-capture-stops)) |
+| `execution_requests` | `waiting` (queued), `stale-wait`, `retried` (attempt > 1), `completed` (candidate captured), `stopped-safely` (stop reason, or `worker-exit-<code>` with an observed exit code; `repair-no-change` for a verification repair child that exited 10, SCC's no-change code, and `generation-no-change` for an initial generation, attempt 1, that exited 10: [no-change exit 10](executor-failure-diagnostics.md#no-change-exit-10)), `blocked` (`lease-lapsed`). A refused candidate capture (migration 0059) shows its stop reason `capture-<reason>` instead of `uncertain`, even after a step-budget exit: `repair-no-change` for a repair whose net tree is unchanged (`capture-repair-unchanged-tree`), `failed` for a refusal of the exported work (`capture-export-size`, `capture-external-review-declaration`, `capture-external-review-scope`, `capture-delta-build`), and `stopped-safely` for every other reason ([capture stops](executor-failure-diagnostics.md#candidate-capture-stops)) |
 | `execution_lifecycles` | `started` (claim), lifecycle `phase` on stops, `quarantined` (`cleanup-uncertain`), `degraded` (`cleanup-retried`) |
 | `execution_effects` | `progressed` for each acknowledged effect, with its duration |
-| `execution_failures` | the exit code of a stop (`worker-exit-22`, `worker-exit-25`) |
+| `execution_failures` | the exit code of a stop (`worker-exit-22`, `worker-exit-25`), and on a `generation-no-change` stop the attributes `noChange` and `noChangeCounts`, its [no-change diagnostic](executor-failure-diagnostics.md#no-change-diagnostic) (columns `no_change_cause` and `no_change_counts`, migration 0076; a console role provisioned before their grant reads the stop without them), and on a model-failure exit 27 its model call stop, as the diagnostic `model-<stop>` (column `model_stop`, migration 0091), and on a syntax-invalid exit 29 the `failed` diagnostic `generation-syntax` with the attributes `syntaxFile` (base name) and `syntaxLine` ([syntax gate](executor-failure-diagnostics.md#syntax-invalid-exit-29); columns `syntax_path` and `syntax_line`, migration 0106), and on a launcher budget's syntax-refused exit 30 or 31 the `stopped-safely` diagnostic `engine-budget-seconds` or `engine-budget-steps` with the same attributes ([engine budget exits](executor-failure-diagnostics.md#engine-budget-exits-30-and-31), migration 0110) |
 | `execution_candidates` | `changes` and `modelCalls` of the candidate, and `trace`, the counts of its [generation step trace](generation-step-trace.md) when it has one (column `generation_trace`, migration 0056) |
 | `execution_models`, `model_calls` | generator model calls: `progressed` with latency, `degraded` for a non-200 status or an `ambiguous` or `stopped` call |
 | `verification_requests`, `verification_effects` | verification `waiting`, `started`, `progressed`, `completed`, `failed` (`comparison-failed`, `rejected`) or `stopped-safely` (`expired`, `revoked`, `uncertain`), `quarantined` (`cleanup-uncertain`) |
-| `verification_stops` | the verifier's stop record of a verification (migration 0050): the stop's database time, used as the `failed` or `stopped-safely` verdict time, and, for a decision refusal (`comparison-failed`), the attribute `decision` naming the repository-tests or candidate rule that refused it: `candidate-failed`, `no-test-change`, `regression`, `test-deleted`, `harness-changed`, `invalid-delta`, `no-failing-test`, `baseline-failing`, `no-cross-report`, `incomplete-evidence`, `candidate-analysis`, `candidate-secret`, `out-of-publication-scope`, `delta-too-large` (the candidate is outside the manifest's publication scope, refused before any pod; migration 0058), `already-satisfied` (a test-only candidate whose new tests already pass on the base code, migration 0067; its verdict is `stopped-safely`, not `failed`) or `uncertain` (the rules' own uncertain decision, distinct from an uncertain stop); and, for an uncertain stop, only `candidate-dependencies-unavailable` (an infrastructure stop: the offline cache lacks an artifact the candidate's dependency update needs, migration 0069; the reader keeps a decision only on the stop reason that may carry it). Optional: read only when the console holds its column grant; a refusal recorded before 0050, an expiry and a rejection have no stop record and keep the times below |
-| `review_runs`, `review_effects`, `review_model_calls` | the same for review (`request-changes` is a verdict), with reviewer model call latency. A review that reached its step budget without a verdict stops `stopped-safely` with reason `review-budget-exhausted` ([forced verdict](review-model-guard.md#step-budget-forced-verdict)), so the bar reads *stopped at reviewed: review-budget-exhausted* instead of *uncertain* |
+| `verification_stops` | the verifier's stop record of a verification (migration 0050): the stop's database time, used as the `failed` or `stopped-safely` verdict time, and, for a decision refusal (`comparison-failed`), the attribute `decision` naming the repository-tests or candidate rule that refused it: `candidate-failed`, `no-test-change`, `regression`, `test-deleted`, `harness-changed`, `invalid-delta`, `no-failing-test`, `baseline-failing`, `no-cross-report`, `incomplete-evidence`, `candidate-analysis`, `candidate-secret`, `out-of-publication-scope`, `delta-too-large` (the candidate is outside the manifest's publication scope, refused before any pod; migration 0058), `already-satisfied` (a test-only candidate whose new tests already pass on the base code, migration 0067; its verdict is `stopped-safely`, not `failed`) or `uncertain` (the rules' own uncertain decision, distinct from an uncertain stop); and, for an uncertain stop, only `candidate-dependencies-unavailable` (an infrastructure stop: the offline cache lacks an artifact the candidate's dependency update needs, migration 0069), `verification-timeout` or `verification-out-of-memory` (infrastructure stops: the runner observed a run being killed by its timeout or by the out-of-memory killer, migration 0074) or `verification-window` (an infrastructure stop: the signed command's window ended while the runs were going, migration 0108; the reader keeps a decision only on the stop reason that may carry it). Optional: read only when the console holds its column grant; a refusal recorded before 0050, an expiry and a rejection have no stop record and keep the times below |
+| `review_runs`, `review_effects`, `review_model_calls` | the same for review (`request-changes` is a verdict, and so is `criterion-conflict`: the review found the acceptance criteria contradictory or unsatisfiable under verification and stopped without a repair, so the factory reads `review-refused` with that cause; see [criterion conflicts](independent-review-controller.md#criterion-conflicts)), with reviewer model call latency. A review that reached its step budget without a verdict stops `stopped-safely` with reason `review-budget-exhausted` ([forced verdict](review-model-guard.md#step-budget-forced-verdict)), so the bar reads *stopped at reviewed: review-budget-exhausted* instead of *uncertain*. A review stopped by its model provider stops `stopped-safely` with its model stop as the reason (`model-provider-rate-limited`, `model-provider`, ...; [model provider stops](review-model-guard.md#model-provider-stops), migration 0093, issue #1650), the same diagnostic a generation's model-failure stop shows, so the factory reads `review-stopped` with that cause and the funnel `review-provider-stopped`. A review whose model answer the response policy refused stops `stopped-safely` with the rule as the reason (`response-policy-verdict-last-line`, `response-policy-tool-arguments`, ...; [response-policy stops](review-model-guard.md#response-policy-stops), migration 0109, issue #1856), so the factory reads `review-stopped` with that cause and the funnel `review-rejected`, as for `uncertain` |
 | `publication_requests`, `publication_effects`, `published_records` | publication. A request refused at once before its claim ([terminal refusals](publication-controller.md#terminal-refusals-before-the-claim), migration 0058) is a `failed` verdict with reason `out-of-publication-scope`, `delta-too-large` or `tree-plan-refused`, so the bar reads *stopped at pr-published: out-of-publication-scope* instead of `expired`; `source-unavailable` (the pinned source stayed unreadable within the bounded attempts) and `base-moved` (`main` moved after the candidate's source was read, migration 0071, [main moved since the source](publication-controller.md#main-moved-since-the-source)) are `stopped-safely` like an expiry. Also `quarantined` (`unresolved-effect`) when a failed publication has an effect that was neither acknowledged nor sealed as not sent: the same condition that blocks the release manager. An effect of a failed publication that was resolved more than 120 s after its claim ended was resolved by [reconciliation](publication-reconciliation.md). It is shown as `progressed`, step `reconciled`, diagnostic `completed` or `not-sent`, with attributes `effect` and `reason`. A reconciliation that keeps the quarantine changes no row, so it stays the `quarantined` event. |
-| `merge_requests`, `merge_effects` | merge, with the same quarantine rule, and step `reconciled` (attribute `effect=merge`) for an effect resolved by [merge reconciliation](merge-reconciliation.md) more than 120 s after its claim ended. A merge stopped because a required check on the pull request's head concluded as failed is a `failed` verdict (`required-check-failed`, [merge controller](merge-controller.md#a-required-check-failed)), so the bar reads *stopped at merged: required-check-failed*; `expired`, `revoked`, `uncertain` and `not-sent` stay `stopped-safely` |
-| `tool_calls` (through `execution_models`) | each finished generator tool run (a catalog Tekton pipeline the generator requested): execution `progressed`, step `tool-call`, with its run time as `durationMs` and attributes `sequence` and `status` (`passed`, `failed`, `error`, `timeout`, `abandoned`). Failed builds or tests are a result the generator reads, not a stage failure; an `error`, `timeout` or `abandoned` run is also `degraded` (`tool-error`, `tool-timeout`, `tool-abandoned`). `timeout` (migration 0070, #1194) is a run the controller cancelled because its deadline passed (the tool window, or the generation's remaining time) before the PipelineRun finished; repeated timeouts mean the window is too short for the platform ([generator tools](candidate-runtime.md#generator-tools)). Before 0070 such a run is journaled as `error`. A started run has no event until it finishes. The journal keeps no tool kind, target module or test counts (the run summary is stored by digest only), so none are shown; today `maven-build-test` is the only offered tool |
+| `merge_requests`, `merge_effects` | merge, with the same quarantine rule, and step `reconciled` (attribute `effect=merge`) for an effect resolved by [merge reconciliation](merge-reconciliation.md) more than 120 s after its claim ended. A merge stopped because a required check on the pull request's head concluded as failed is a `failed` verdict (`required-check-failed`, [merge controller](merge-controller.md#a-required-check-failed)), so the bar reads *stopped at merged: required-check-failed*. Its request is inserted already failed, never queued, so it has no `queued` event (one dated at the verdict's own time could sort after the verdict and show the flow as in progress, issue #1299). [CI-failure repair](ci-failure-repair.md) in its current stage only decides and records no round, so it adds no event and the bar still reads *stopped at merged: required-check-failed*; `expired`, `revoked`, `uncertain` and `not-sent` stay `stopped-safely`. The [infrastructure retry](merge-controller.md#infrastructure-retry) record of a head (`required-check-infra-retry`) is step `infra-retry`, kind `retried`, with no verdict, so the flow stays in progress. A re-run that fails again is refused as `required-check-failed`, the `failed` verdict above, so a candidate defect is never hidden as a platform stop. Under `strictChecks`, a stop because checks that are not required failed for good ([merge controller](merge-controller.md#a-check-that-is-not-required-failed)) is inserted already failed too, with no `queued` event: `non-required-check-failed` (a real finding past the bounded wait) is a `failed` verdict, *stopped at merged: non-required-check-failed*, and `non-required-check-infra-failure` (infrastructure the head's one re-run could not clear) is `stopped-safely` |
+| `merge_strandings` | merge `blocked`, step `stranded`, diagnostic `merge-stranded`, attribute `reason` (`authority`, `intake`, `execution-profile`, `review-profile`, `review-configuration` or `recipe`), dated at the first observation, for a published pull request an upgrade stranded ([stranded publications](merge-controller.md#stranded-publications), migration 0084); once the release manager superseded it, merge `stopped-safely`, step `superseded`, diagnostic `merge-superseded` (or `merge-supersession-uncertain`), dated at the outcome, a terminal step of the Factory merge station (`merge-stopped`); or merge `completed`, step `merged-outside`, diagnostic `merge-merged-outside`, when the supersession found the pull request merged outside. The blocked event keeps its ID and is refreshed in place when the recorded reason changes. A publication recorded with reason `retried` ([retried publications](merge-controller.md#retried-publications), migration 0089) has no blocked event, only its outcome. The pull request, branch and comment ID are not readable. Optional: read only when the console holds its column grant |
+| `execution_engine_metrics` | one `execution/engine` event per listed execution with an [engine self-report](engine-telemetry.md) row (migration 0094, issue #1670), dated at its `observed_at`: the attempt's status and reason, the engine revision and exit kind, the reported and launcher budgets with their agreement, and the bounded counts, usage and time split. `pod_uid` and the stored record are not readable. Optional: read only when the console holds its column grant |
+| `review_findings` | on a failed review verdict (`request-changes` or `criterion-conflict`), the attributes `criteria` (the failed acceptance criterion indexes, ascending, joined by `:`) and `findings` (each distinct `category.severity` pair from closed sets, most severe first, joined by `:`, ending in `:more` when the 64-character bound cuts it), from the reviewer's enumerated finding lines ([enumerated findings](independent-review-controller.md#enumerated-findings), migration 0086, issue #1504); every finding of each listed review is read (at most eight per review), independent of the row limit, so a review never shows part of its findings; `/api/factory` shows them on a flow refused at review as `reviewFindings`, and the web console's flow detail lists the failed criteria and the category and severity chips. The reviewer's text (`review_feedback`) is not readable. Optional: read only when the console holds its column grant; a complete read after a partial one revises the published verdict with its findings |
+| `tool_calls` (through `execution_models`) | each finished generator tool run (a catalog Tekton pipeline the generator requested): execution `progressed`, step `tool-call`, with its run time as `durationMs` and attributes `sequence` and `status` (`passed`, `failed`, `error`, `timeout`, `abandoned`). Failed builds or tests are a result the generator reads, not a stage failure; an `error`, `timeout` or `abandoned` run is also `degraded` (`tool-error`, `tool-timeout`, `tool-abandoned`). `timeout` (migration 0070, #1194) is a run the controller cancelled because its deadline passed (the tool window, or the generation's remaining time) before the PipelineRun finished; repeated timeouts mean the window is too short for the platform ([generator tools](candidate-runtime.md#generator-tools)). Before 0070 such a run is journaled as `error`. A started run has no event until it finishes. The journal keeps no target module or test counts (the run summary is stored by digest only), and since migration 0076 it keeps the catalog pipeline only for the [no-change diagnostic](executor-failure-diagnostics.md#no-change-diagnostic), so none are shown; today `maven-build-test` is the only offered tool |
 | `external_review_rounds`, `external_repair_executions` | external review `started` (step `round`, attribute `round`) when a round is planned; `progressed` (step `child`, attribute `childAttempt`) when the orchestrator derives its child generation; `completed` when pushed, `stopped-safely` (`expired`, `stopped`) or `blocked` (`deadline-passed`) for a round still planned past its deadline, with attribute `status`. On the lane and attempt of the published candidate the round repairs |
-| `execution_repairs`, `verification_repair_handoffs` | the attribute `repair` (`verification` or `review`) on a repair child's `execution` `retried` event; a verification repair decision as `verification` step `repair` on the refused attempt: `progressed` when forwarded, `failed` for `terminal-rejection`, `stopped-safely` for any other outcome (diagnostic and attribute `status` name it), with attribute `repair` ([verification-repair](verification-repair.md)). Optional: read only when the console holds their column grants |
+| `execution_repairs`, `verification_repair_handoffs` | the attribute `repair` (`verification` or `review`) on a repair child's `execution` `retried` event; a verification repair decision as `verification` step `repair` on the refused attempt: `progressed` when forwarded, `failed` for `terminal-rejection`, `stopped-safely` for any other outcome (diagnostic and attribute `status` name it), with attribute `repair` ([verification-repair](verification-repair.md)). A `terminal-rejection` of a repair child's candidate is the spent [repair budget](verification-repair.md#repair-budgets): diagnostic `repair-budget-spent`, attribute `spent` (the repairs that spent it in attempt order: `verification`, `review`, `verification:review` or `review:verification`). Optional: read only when the console holds their column grants |
+| `review_repair_handoffs` | a review refusal whose [repair budget](verification-repair.md#repair-budgets) was spent (`terminal-rejection` of a repair child's candidate) as `review` step `repair`, `failed`, diagnostic `repair-budget-spent` with attributes `repair` (`review`), `status` and `spent`; every other review repair decision stays unshown (a forwarded one shows as the child attempt). The flow ends at the repair station with that cause, triggered by the review verdict, and keeps the verdict's findings. Optional (migration 0112 grants the console a SELECT policy; provisioning grants columns `review_id`, `work_item_uuid`, `outcome`, `created_at`) |
 | `external_review_replies` | external review `progressed` (step `reply`, attributes `reply` = `addressed` or `not-applicable`, `reason` = its code, `round` when addressed by a round) for each sent reply and (step `resolve`) each resolved thread, `degraded` (`reply-uncertain`, `resolve-uncertain`) for an unknown outcome; an intent has no event yet. The opaque thread ID only keys the event id and is never shown; thread content, comment and reply body are never read |
 
 The journal records state, not a log, so a few timings are derived:
@@ -899,7 +1309,8 @@ The console accepts only `GET` and `HEAD`:
 | `/api/snapshot` | JSON (`ai-sdlc.flow-snapshot/v2`): one page of retained events after `?since=<cursor>` (from the oldest without it), at most `?limit=` events (default 1,000, maximum 5,000), with `next` (the cursor for the following page), `more`, the newest `cursor` and the source status. At most four snapshot requests run at once; further ones get 503. |
 | `/api/contract` | The contract `version`, the versions a fixture may use (`accepts`), `stages`, `kinds`, `work` classes, the attribute keys, the `generative` stage/step pairs (every other event is automated) and `workSplit`, how the split is computed. |
 | `/api/work` | JSON (`ai-sdlc.flow-work/v1`): the generative and automated split of the retained history, `overall` and per lane (`lanes`, keyed `<repository>#<issue>` or `work-item/<uuid>`): `modelCalls`, `generativeMs`, `automatedSteps`, `automatedMs`, `toolRuns`, `activeMs` (see [What it shows](#what-it-shows)). It shares the snapshot concurrency bound. |
-| `/api/factory` | JSON (`ai-sdlc.flow-factory/v1`): the [factory view](#factory-view) of the retained history, read at the source's last observation: `window`, `yield` (counts and the success, first-pass and repair recovery rates), `failures` (failed flows grouped by `category`, `station` and `cause`), `flows` (at most 1,000, newest first, each with its outcome, category, cause, trigger, state, attempts, repair origins, station `path` and the `decided` event), `stations` (completed, refused, stopped, WIP, queue and processing p50/p90 and totals, work class), `bottleneck`, `lots` (buckets, deliveries with their merge event id and lead time, lead p50/p90) and `incidents` (total, open, at most 500 items, the held modules `blocked` and the runs `awaitingApproval`, each absent when empty). Each flow carries its [progress bar](#progress-bar) (`milestones`, `progress`); `outerLoop` says whether the bars count the outer loop and `productionUrl` is the configured production link (absent when not set). `?lane=<lane>` (a flow lane, for example `os-santiago/quarkus-super-heroes#14`, URL-encoded) returns one flow instead: `{version, window, outerLoop, productionUrl, flow}`, the window covering that lane's events; an invalid lane is 400 and a lane without retained events 404. Only enumerated values, counts, durations, times and the lane, issue and event ids the events already carry. It shares the snapshot concurrency bound. |
+| `/api/factory` | JSON (`ai-sdlc.flow-factory/v1`): the [factory view](#factory-view) of the retained history, read at the source's last observation: `window`, `yield` (counts, the success, first-pass and repair recovery rates, and the delivered flows by production state `inProduction`, `deliveryInProgress` and `deliveryStopped`), `failures` (failed flows grouped by `category`, `station` and `cause`), `flows` (at most 1,000, newest first, each with its outcome, category, cause, trigger, state, attempts, repair origins, station `path` and the `decided` event), `stations` (completed, refused, stopped, WIP, queue and processing p50/p90 and totals, work class), `bottleneck`, `lots` (buckets, deliveries with their merge event id and lead time, lead p50/p90) and `incidents` (total, open, at most 500 items, the held modules `blocked` and the runs `awaitingApproval`, each absent when empty). `funnel` is the [delivery funnel](#delivery-funnel) of every retained flow (`total` and per repository `repositories`), counted before the flow list is bounded; each flow also carries its own `funnel` (`dispatched`, `reached`, and once decided `costMs`, `resolved`, and for a failed flow `class`, `phase` and the no-change `detail`). Each flow carries its [progress bar](#progress-bar) (`milestones`, `progress`), a delivered flow with the outer loop its `production` state, an incident of a delivery stopped after the merge `deliveryStop: true`, and a flow that failed as `generation-no-change` its `noChange` diagnostic when the stop recorded one, and a flow refused at review its `reviewFindings` when the review recorded any, and a flow whose attempts carry an engine self-report its `engine` blocks (each `"selfReported": true`; the document's `engine` totals them, and `engine.efficiency` is the [engine efficiency panel](#engine-efficiency-panel)); `outerLoop` says whether the bars count the outer loop and `productionUrl` is the configured production link (absent when not set). `?lane=<lane>` (a flow lane, for example `os-santiago/quarkus-super-heroes#14`, URL-encoded) returns one flow instead: `{version, window, outerLoop, productionUrl, flow}`, the window covering that lane's events; an invalid lane is 400 and a lane without retained events 404. Only enumerated values, counts, durations, times and the lane, issue and event ids the events already carry. It shares the snapshot concurrency bound. |
+| `/api/funnel` | JSON (`ai-sdlc.flow-funnel/v1`): the [delivery funnel](#delivery-funnel) of the retained flows: `{version, window, filter, funnel}`. Optional parameters, each at most once: `repository` (`owner/name`, lowercase, as in a lane), `from` and `to` (RFC 3339; flows dispatched at or after `from` and before `to`; `from` must be before `to`). An invalid or unknown parameter is 400. `funnel` has the counts (`dispatched`, `delivered`, `alreadySatisfied`, `stopped`, `inProgress`, `held`, `decided`), the rates (`rate`, `decidedRate`, `earlyShare`), `earlyStops`, `lateStops`, `earlyCostMs`, `lateCostMs`, `stages` (each with `reached`) and `stops` (every class, in order, with `count`, `early`, `late`, `costTotalMs`, `costP50Ms`, `costP90Ms` and `causes`). It shares the snapshot concurrency bound. |
 | `/healthz`, `/readyz` | Liveness, which answers as soon as the process listens, including while it waits for the database; readiness after the first successful journal read. While the journal database has never been reached, `/readyz` returns 503 `journal database not reachable yet; retrying`; once connected and until the first successful read, `source not ready`. |
 
 Every response carries a strict Content-Security-Policy (`default-src 'none'`;
@@ -1072,10 +1483,34 @@ To expose it further, add explicit `console.accessFrom` peers (for example an
 authenticating proxy's namespace) and put authentication in front of it. The
 console itself has no login: anyone who reaches it can read the timeline.
 
+The port-forward reaches the console container itself, on port 8091, so it
+needs no login also when `console.route` is set: the Route and its
+oauth-proxy sit in front of the proxy port only (`console.route.proxyPort`,
+default 8443), and the console port never
+answers 401. If a request through the forward returns
+`401 {"error": {"message": "authentication required"}}`, it did not reach
+the console: another process on your workstation already listens on that
+local port (for example a local model service), and `kubectl port-forward`
+reports `address already in use`. Choose a free local port, and check
+that kubectl prints `Forwarding from 127.0.0.1:<port> -> 8091`.
+
 On OpenShift, `console.route` exposes it through a Route behind the
 OpenShift oauth-proxy sidecar, restricted to one group, and `./install.sh
 console` then prints the Route URL
-([openshift.md](openshift.md#flow-console-route)).
+([openshift.md](openshift.md#flow-console-route)). Only members of the
+group named in `console.route.group` (required, no default) and cluster administrators
+pass the proxy; anyone else who logs in gets 403. `./install.sh openshift up`
+creates that group with no members unless `console.route.members` lists
+them, so nobody can sign in through the Route until a cluster administrator
+adds a user:
+
+```bash
+oc adm groups add-users <console.route.group> <user>
+```
+
+The access review runs at login only: a user who got 403 before being added
+signs in again, and a removed user keeps access until the session
+cookie expires (`console.route.cookieExpireHours`).
 
 ## Development and demo mode
 
@@ -1107,6 +1542,19 @@ go run ./components/flow-console/cmd -fixture-synthetic 500 -replay 50000 -liste
 # open http://127.0.0.1:8091/?perf=1 for a timing readout under the timeline
 ```
 
+For offline classification, `-fixture-documents` replays a fixture exactly
+as fixture mode does and writes the console's `/api/factory` and `/api/work`
+answers as one JSON object (`{"factory": ..., "work": ...}`) to standard
+output, then exits without listening. The documents are read at the newest
+fixture event, or at `-fixture-now <RFC 3339 time>`, so the same fixture
+always gives the same bytes. The [flow archive](flow-archive.md) uses it to
+classify archived flows with this code instead of a copy of it:
+
+```bash
+go run ./components/flow-console/cmd \
+  -fixture components/flow-console/fixtures/reopened-issue.jsonl -fixture-documents
+```
+
 Measured on the reference laptop with headless Chrome at 1600×1000
 (software rendering): 500 work items and 23,452 events load in about 0.1 s
 after navigation, the first full render takes about 45 ms (60 ms with the
@@ -1124,8 +1572,9 @@ deterministically, and stops are named the way the journal collector names
 them (for example a log's `model-provider` stop appears as `uncertain` at phase
 `start-ready` with a `model-status-502` degradation). Lanes with the attribute
 `source=illustrative` (issues 223–228) add states the batteries did not reach:
-a quarantined publication, a stale queue wait with uncertain cleanup, a
-person-blocked admission and in-flight work.
+a quarantined publication, a stale queue wait with uncertain cleanup, an
+admission awaiting its author (`needs-clarification`, read as an
+`admission-refused` stop since issue #1356) and in-flight work.
 
 The fixture `components/flow-console/fixtures/factory-live-2026-12-01.jsonl`
 is the live console's snapshot of the evaluation cluster on 2026-12-01: 182
@@ -1215,6 +1664,16 @@ verification looked like a 6-second step (see
   `model-provider` or `export`) are not in the journal and are not shown.
 - Pauses that are installation settings (`runtime.paused`, an intake pause or
   a policy freeze) are not journal rows and are not shown as events.
+- The status line names an unbound installation (issue #1757). The chart
+  passes `AI_SDLC_FLOW_CONSOLE_BOUND_REPOSITORY` (`-bound-repository`): the
+  authority policy's repository (any name the policy admits, such as
+  `example/.github`), or empty when `runtime.unbound` is set, and then also
+  `AI_SDLC_FLOW_CONSOLE_UNBOUND=true` (`-unbound`). In journal mode only that
+  explicit signal is shown as "no bound repository"; an empty repository
+  without it (an older chart) is an unknown binding and shows nothing. The
+  status carries them as `boundRepository` and `unbound`; an unbound console
+  naming a repository refuses to start. The console does not filter or scope
+  anything by it; that is #1647.
 - Repair, build, provenance, promotion and deployment stages are not derived
   yet; their journals can be added to the contract as new stages.
 - Tool runs show state and run time only: the tool kind, its target module
@@ -1291,7 +1750,12 @@ ready.
   or stop published from a partial read (a read that is still partial never
   revises, so it never downgrades a copy from a complete read): it is sent again under the same id, with
   a new cursor, at its stop time and with its `decision`, and the page
-  replaces its copy (no console restart needed). No other event is revised.
+  replaces its copy (no console restart needed). The same first complete
+  read also revises a failed review verdict published without its findings
+  (`review_findings`, issue #1504) and a failed repair decision published
+  without the repair lineage (`execution_repairs`, so without its spent
+  [repair budget](verification-repair.md#repair-budgets), issue #1876). No
+  other event is revised.
   A verifier without the grant still records its stop (the record is
   written under a savepoint and never blocks the stop).
 - **Migration `0051_verification_stop_writer.sql`** narrows the verifier's
@@ -1337,6 +1801,63 @@ ready.
   verdict is derived as `stopped-safely` (category `verification-stopped`,
   cause `already-satisfied`); every other decision refusal stays `failed`.
   `/api/factory` is unchanged in shape.
+- **Migration `0076_no_change_diagnostic.sql`** adds the nullable
+  `no_change_cause` and `no_change_counts` columns to `execution_failures`
+  (issue #1331, the [no-change diagnostic](executor-failure-diagnostics.md#no-change-diagnostic)),
+  and a `pipeline` column (default empty) to `tool_calls`. That column is the
+  run's catalog pipeline, which only the diagnostic reads; the console does
+  not show it. It adds no table, role or policy. Role provisioning extends
+  the worker's column insert grant on `execution_failures` and its column
+  update grant on `tool_calls`, and grants the console the two diagnostic
+  columns. The
+  configuration upgrade fence admits a source without it by its own reviewed
+  list (`store.NoChangeDiagnosticMigrations`). A console whose role predates
+  the grant reads every stop as before, without the `noChange` and
+  `noChangeCounts` attributes. The event contract stays v3 and only gains
+  those two optional attributes; `/api/factory` stays
+  `ai-sdlc.flow-factory/v1` and only gains the optional `flows[].noChange`,
+  so the eval-report fixtures are unchanged.
+- **Migration `0086_review_findings.sql`** adds the `review_findings`
+  record (issue #1504, [enumerated findings](independent-review-controller.md#enumerated-findings))
+  with a `flow_console_reader` policy; role provisioning grants the console
+  its five enumerated columns. The configuration upgrade fence admits a
+  source without it by its own reviewed list
+  (`store.ReviewFindingMigrations`). A console whose role predates the grant
+  reads the journal as partial and every review verdict as before. The
+  event contract stays v3 and only gains the optional `criteria` and
+  `findings` attributes; `/api/factory` stays `ai-sdlc.flow-factory/v1` and
+  only gains the optional `flows[].reviewFindings`, so the eval-report
+  fixtures are unchanged.
+- **Migration `0094_execution_engine_metrics.sql`** adds the
+  `execution_engine_metrics` record ([engine telemetry](engine-telemetry.md),
+  issue #1670). It has a `flow_console_reader` policy, and role provisioning
+  grants the console every column except `pod_uid` and `record`. The
+  configuration upgrade fence admits a source without it through its own
+  reviewed list (`store.EngineMetricsMigrations`). A console whose role
+  predates the grant reads the journal as partial and shows no engine
+  events. The event contract stays v3 and only gains the optional
+  `execution/engine` event and its attributes. `/api/factory` stays
+  `ai-sdlc.flow-factory/v1` and gains the optional `flows[].engine` and the
+  document's `engine` totals. The eval-report factory fixtures and the
+  input digests of their golden reports changed only by that block.
+- **Engine efficiency panel (issue #1672)** adds `engine.efficiency`
+  (`ai-sdlc.flow-factory.engine-efficiency/v1`) to `/api/factory`, derived
+  from the same engine blocks. It adds no migration, role, grant, event or
+  attribute. `/api/factory` stays `ai-sdlc.flow-factory/v1`. The
+  eval-report factory fixtures, regenerated by the console, and the input
+  digests of their golden reports changed only by that block.
+- **Migration `0091_model_stop_diagnostic.sql`** adds the nullable
+  `model_stop` column to `execution_failures` (issue #1634): the model call
+  stop a [model-failure exit 27](executor-failure-diagnostics.md#model-failure-exit-27)
+  followed, from a fixed set. It adds no table, role or policy. Role
+  provisioning extends the worker's column insert grant and grants the
+  console and the release manager the column. The configuration upgrade
+  fence admits a source without it by its own reviewed list
+  (`store.ModelStopDiagnosticMigrations`). A console whose role predates the
+  grant reads every stop as before (`worker-exit-27`). The event contract
+  stays v3 and `/api/factory` stays `ai-sdlc.flow-factory/v1`: only the
+  diagnostic and cause of such a stop change, to `model-<stop>`, so the
+  eval-report fixtures are unchanged.
 - **Event contract v2**: events now carry `ai-sdlc.flow-event/v2` and the
   `/api/snapshot` document is `ai-sdlc.flow-snapshot/v2`; v1 fixtures still
   replay.
@@ -1359,3 +1880,11 @@ ready.
   `productionUrl`) and the `?lane=` query; the eval-report fixtures were
   regenerated for the new fields. Timeline lanes are 4 px taller to fit the
   bar.
+- **Delivery funnel (issue #1341).** `/api/factory` gains the additive
+  `funnel` field and `flows[].funnel`; `/api/funnel` is new. Both read only
+  the retained events: no migration, journal column, role, grant or policy.
+  The class table is fixed; an older client ignores the new fields. The
+  no-change cause (#1331) and the criterion-conflict verdict (#1022) are
+  read from events once their changes are deployed; before that, those
+  stops fall in `generation-no-change` (without detail) and
+  `review-rejected`.

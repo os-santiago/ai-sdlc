@@ -25,10 +25,13 @@ credential:
 - Every command it runs passes a guard (`tools/install_doctor.py`,
   `readonly`). The guard admits only these commands:
   - `kubectl get` with the doctor's own kubeconfig and context;
-  - two pinned `kubectl logs` commands. The first is `logs -n ai-sdlc-runtime
+  - three pinned `kubectl logs` commands. The first is `logs -n ai-sdlc-runtime
     --tail=300 --timestamps deployment/ai-sdlc-intake`; the intake logs only
     bounded scan steps, never a URL, credential or issue content
-    ([intake-cursor](#intake-cursor)). The second is `logs -n
+    ([intake-cursor](#intake-cursor)). The second is `logs -n ai-sdlc-runtime
+    --tail=1000 --timestamps deployment/ai-sdlc-worker`; the worker logs one
+    bounded line per repository readiness attempt
+    ([repository-readiness](#repository-readiness)). The third is `logs -n
     ai-sdlc-runtime pod/<ai-sdlc-...> -c model-gateway --limit-bytes=65536`,
     the beginning of a restarted gateway's current log, read only to find
     its passed-benchmark event ([model-upstream](#model-upstream)). No other
@@ -74,7 +77,7 @@ to the cluster. Its only credential is a `--model-credential-file` that you pass
   "cluster": "ai-sdlc-quarkus",
   "inspected": true,
   "healthy": true,
-  "summary": {"ok": 17, "warn": 0, "fail": 0},
+  "summary": {"ok": 19, "warn": 0, "fail": 0},
   "checks": [
     {"id": "nodes", "status": "ok", "reason": "nodes-ready", "detail": {"nodes": 3}, "remedy": null}
   ]
@@ -100,13 +103,14 @@ installation report that is unreadable or names another cluster fails
 | `host-tools` | pinned kind, helm and kubectl in the tool cache, by SHA-256 | `tools-pinned` | | `tool-missing`, `tool-digest-mismatch`, `platform-unsupported` |
 | `container-runtime` | the recorded provider, `<provider> info` | `container-runtime-ready` | | `container-runtime-missing`, `container-runtime-unavailable`, `container-runtime-unrecognized` |
 | `host-resources` | host memory, CPUs and disk, the node containers' memory, against the recorded planning peak | `host-resources-fit`, `host-resources-no-estimate` | `host-memory-short`, `host-disk-low`, `host-cpus-short`, `host-memory-not-observed` | |
+| `verification-repair` | only with `--project-manifest`, on every platform: the manifest's `verification.result.junitPath` | `verification-repair-test-report` | `verification-repair-no-test-report`: verification repair is disabled, and a candidate whose test fails ends the flow as `no-test-report` ([verification repair](verification-repair.md)) | |
 | `kind-cluster` | `kind get clusters`, the `kube-system` UID against `ownership.json` | `cluster-owned` | `platform-not-supported` | `cluster-missing`, `kubeconfig-missing`, `cluster-unreachable`, `cluster-ownership-mismatch`, `cluster-not-inspectable` |
 | `nodes` | node `Ready` conditions | `nodes-ready` | | `nodes-not-ready` |
 | `node-addresses` | each kind node container's address on the kind network (`<provider> inspect`), against `nodeResources.nodeAddresses` in `installation.json` | `node-addresses-match` | `node-addresses-changed` (nothing depends on them), `node-addresses-not-recorded` | `node-addresses-changed` (the local model service allowlist or the production link depends on them) |
 | `cluster-egress` | from each kind node container: `getent hosts api.github.com` and one bounded HTTPS request to `https://api.github.com/zen` | `egress-ok` | `egress-not-checked` | `egress-dns-failed`, `egress-blocked` |
 | `runtime-workloads` | Deployments and StatefulSets in `ai-sdlc-runtime` | `runtime-workloads-available` | | `runtime-workloads-unavailable`, `runtime-not-installed` |
 | `runtime-images` | the six component Deployments against the recorded image lock digests | `image-digests-match` | `image-lock-not-recorded` | `image-digest-drift` |
-| `model-upstream` | the `model-gateway` containers' configuration (plain env values in the worker and verifier Deployments) and their state in `kubectl get pods`; with `--probe-model-upstream`, one request from the host | `model-gateway-running`, `model-gateway-recovered`, `model-upstream-reachable`, `model-gateway-not-installed` | `model-gateway-restarted`, `model-upstream-credential-unavailable`, `model-upstream-ambiguous`, `model-upstream-not-configured` | `model-upstream-unavailable`, `model-benchmark-failed`, `model-gateway-not-ready`, `model-upstream-target-mismatch`, `model-upstream-target-unsafe` |
+| `model-upstream` | the `model-gateway` containers' configuration (plain env values in the worker and verifier Deployments) and their state in `kubectl get pods`; with `--probe-model-upstream`, one request from the host | `model-gateway-running`, `model-gateway-recovered`, `model-upstream-reachable`, `model-gateway-not-installed` | `model-gateway-restarted`, `model-upstream-credential-unavailable`, `model-upstream-private-ca`, `model-upstream-ambiguous`, `model-upstream-not-configured` | `model-upstream-unavailable`, `model-benchmark-failed`, `model-gateway-not-ready`, `model-upstream-target-mismatch`, `model-upstream-target-unsafe` |
 | `flow-console` | its Deployment and ready EndpointSlice endpoints, when installed | `console-serving`, `console-not-enabled` | | `console-missing`, `console-not-ready`, `console-no-endpoints` |
 | `tekton-ci` | the Tekton controllers, hardened flags, pipelines and tasks (the same observation as `status --tekton-ci`), when installed | `tekton-ready`, `tekton-not-enabled` | | `tekton-not-ready` |
 | `repository-manager` | the in-cluster Nexus Deployment and the consumer contract ConfigMap name, when configured | `repository-manager-ready`, `repository-manager-not-enabled` | | `repository-manager-missing`, `repository-manager-not-ready`, `repository-manager-contract-missing` |
@@ -114,6 +118,7 @@ installation report that is unreadable or names another cluster fails
 | `delivery` | workloads in the delivery namespace, when the delivery station is installed | `production-workloads-available`, `delivery-not-enabled` | `production-not-deployed` | `production-workloads-unavailable`, `delivery-namespace-unknown` |
 | `production-url` | the console's configured production link; otherwise the installer's derivation rule ([A6](project-manifest-installation.md#delivery)) | `production-url-configured`, `production-url-not-applicable` | `production-url-derivable`, `production-url-unset`, `production-url-no-node-port`, `production-url-not-kind` | |
 | `intake-cursor` | the newest 300 lines of the intake's log (`kubectl logs`), when the intake runs | `intake-scanning`, `intake-inactive` | `intake-backing-off`, `intake-log-unavailable`, `intake-not-installed` | |
+| `repository-readiness` | the newest 1000 lines of the worker's log (`kubectl logs`), when the worker runs | `repository-ready`, `repository-readiness-unknown`, `worker-inactive` | `repository-readiness-retrying`, `repository-readiness-error`, `worker-log-unavailable`, `worker-not-installed` | `repository-not-ready`, `repository-readiness-error-held` |
 
 Any check whose read-only command fails reports `fail` with reason
 `check-error`.
@@ -168,6 +173,17 @@ fails with `model-upstream-unavailable`. A reachable one gives
 `--model-credential-file`. Without it the probe is skipped with
 `model-upstream-credential-unavailable`, because the doctor never reads the
 Secret.
+If the installation recorded a
+[private CA bundle](bring-your-own-model.md#private-ca-internal-endpoints)
+(`modelUpstreamCA` in `installation.json`), or any gateway declares one, the
+probe is skipped with `model-upstream-private-ca` before the credential file
+is read: the doctor does not
+read the bundle, so a host probe would not test the gateways' trust. Their
+startup benchmark checks the endpoint from the cluster. The doctor inspects
+kind installations only: on OpenShift, where a private CA endpoint is the
+usual case, it reports `platform-not-supported` and none of the
+`model-upstream` checks run. Use `./install.sh status` and the gateways'
+termination messages there.
 
 The probe target comes from the live Deployment, which anyone able to patch it
 could redirect. The doctor therefore probes only the reviewed endpoint forms
@@ -276,6 +292,72 @@ It never execs into the pod and never reads the database.
   restart starts a new log, so this check sees only the current pod.
 - `intake-inactive`: the intake is scaled to zero (maintenance).
 
+### repository-readiness
+
+Before issues are dispatched, the worker checks that the repository's base
+revision builds and passes its tests in the sandbox, offline, with the CI
+dependency cache (see [repository readiness](repository-readiness.md)). Each
+attempt logs one bounded line:
+
+```text
+repository readiness example/app <base revision>: repository-not-ready attempt=1/3 cause=baseline-red failingTests=1 flakyTests=2 flaky=FooTest#bar,BazTest#qux
+```
+
+The doctor reads the newest 1000 log lines of the worker Deployment and
+reports the newest readiness line. It never execs into the pod and never
+reads the database. The detail gives the `repository`, `baseRevision`,
+`attempt`, `attempts` and `checkedAt`.
+
+- `repository-ready`: the newest attempt found the base revision ready.
+- `repository-ready-flaky-tests` (warning): the base revision is ready, but
+  some tests passed and failed on the same base code. The detail adds
+  `flakyTests` and `flakyTestCount`; the remedy is to fix or quarantine
+  them. Issues are not held on them. Verification discards a flaky test that
+  fails on the base code in its own runs, but one that fails only in a
+  candidate's runs can still refuse that candidate.
+- `repository-not-ready` (failure): issues are held. The detail adds the
+  `cause`, `failingTests` and, when the worker named them, `flakyTests` (the
+  test names) and `flakyTestCount`. The remedy depends on the cause:
+  - `baseline-red`: fix the failing build, build check or tests on the base branch;
+  - `cache-incomplete`: refill the CI dependency cache (rerun the install or
+    the fill, see [dependency cache](dependency-cache.md)); right after an
+    install the intake re-checks it by itself every 30 minutes, at most 4
+    times;
+  - `verification-unrunnable`: make the build run offline in the sandbox.
+
+  Each remedy ends with the `recheck-readiness` command, bound to this
+  installation's kubeconfig and context:
+  `kubectl ... exec deploy/ai-sdlc-intake -- /component recheck-readiness
+  --actor <you> --note "<why the cause is fixed>"`.
+- `repository-readiness-retrying` (warning): an attempt hit an
+  infrastructure error and is retried with backoff (`cause=infrastructure`).
+  When the line carries `effective=<cause>` (detail `heldUnder`), the base
+  revision's earlier not-ready cause still holds issues while it retries.
+- `repository-readiness-error` (warning): all three attempts failed for an
+  infrastructure reason and the base revision had no earlier not-ready
+  cause. The intake then records issues with a warning (fail open). Check
+  Tekton CI (the `tekton-ci` check), then re-check.
+- `repository-readiness-error-held` (failure): all three attempts of a
+  re-check failed for an infrastructure reason, and the base revision's
+  earlier not-ready cause (`effective=<cause>`, detail `heldUnder`) still
+  holds issues; nothing proceeds. Fix that cause and Tekton CI (the
+  `tekton-ci` check), then re-check. A `cache-incomplete` cause is also
+  re-checked automatically by time, within its bound.
+- `repository-readiness-unknown`: no readiness attempt in the tail.
+  Readiness does not apply to a manifest without a `maven-build-test` tool,
+  or no attempt has run yet. A pod restart starts a new log, so this check
+  sees only the current worker pod.
+- `worker-inactive`: the worker is scaled to zero.
+
+After a successful `./install.sh local` with Tekton CI, the installer runs the
+same check, through the same guard, and prints one `Repository readiness:`
+line. It also records the result under `repositoryReadiness` (`status`,
+`reason`, `detail`, `remedy`) in the installation report. The result never
+fails the install; a read error is a `check-error` warning. Right after an
+install the result is usually `repository-readiness-unknown`: readiness runs
+with the first eligible issue or within 30 minutes, so run `./install.sh
+doctor` later.
+
 ## Scope and limits
 
 - Only kind installations are inspected. Konflux and OpenShift installations
@@ -285,7 +367,8 @@ It never execs into the pod and never reads the database.
   database and need an exec into the delivery controller
   (`delivery-controller list-quarantines`), which the doctor does not do.
 - The intake cursor is read from the intake's log, not from the database, so
-  it covers the current intake pod only.
+  it covers the current intake pod only. The repository readiness result is
+  read from the worker's log the same way.
 - Not part of this slice (still open in #435): database migrations, GitHub App
   scopes, issue-correlated status, metrics and support bundles. Model
   connectivity is covered by `model-upstream`, and cluster egress to GitHub by

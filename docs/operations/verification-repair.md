@@ -9,16 +9,24 @@ data. A refusal for missing tests (`no-test-change` or `no-failing-test`) is
 repairable the same way, once, with fixed feedback instead of a summary
 ([below](#missing-tests-refusals), #975), and so is a refusal of a candidate
 outside the repository's publication scope (`out-of-publication-scope` or
-`delta-too-large`, [below](#publication-scope-refusals), #982). Its calls and bytes come only from the original work item budget's
+`delta-too-large`, [below](#publication-scope-refusals), #982) and of one that
+changes only modules other than the one its issue declares (`module-mismatch`,
+[below](#module-mismatch-refusals), #1353), and a refusal because an analysis
+command newly fails (`candidate-analysis`, with an analysis summary,
+[below](#analysis-refusals), #1872). Its calls and bytes come only from the original work item budget's
 remaining capacity, which always includes the
 [repair reserve](review-repair.md#repair-reserve) the first attempt could not
-use (its step budget is clamped below its allocation, so it still ends with a
-captured candidate; the repair child's step budget is clamped to its remaining
-calls the same way), under the original authority; it runs in its own window of at most
+use (the model mailbox ends it on its step budget at its call allocation, so
+it still ends with a captured candidate; the repair child is ended at its
+remaining calls the same way), under the original authority; it runs in its own window of at most
 55 minutes, like a review repair child. The repaired candidate goes through full verification and
-a fresh independent review. Exactly one repair is possible per issue, of
-either kind: a verification repair and a [review repair](review-repair.md)
-share the single `maxRepairs: 1`. Any later refusal ends the work, failing
+a fresh independent review. How many repairs an issue gets is its
+[repair budget](#repair-budgets): under the **per-kind** budget (the default
+of a new installation, `maxRepairs: 2`) one verification repair and one
+[review repair](review-repair.md), at most three attempts, and a repair never
+follows a repair of the same kind; under the **shared** budget
+(`maxRepairs: 1`, every installation before issue #1876) exactly one repair of
+either kind. A refusal after the budget is spent ends the work, failing
 closed.
 
 The feature is **off by default**.
@@ -34,10 +42,12 @@ New installations opt in with `--verification-repair` on `install.py plan` or
 `install.py local`. It requires `--review-repair` (and so
 `--independent-review`) and the verification profile, and:
 
-- adds `verificationRepair: true` to the generation profile next to review
-  repair's `maxRepairs: 1`. The profile digest binds it into each original
-  signed generation, so the option is **not retroactive**: a candidate
-  generated before it was enabled is never repaired this way;
+- adds `verificationRepair: true` to the generation profile next to the
+  [repair budget](#repair-budgets)'s `maxRepairs` (2 for per-kind, the
+  default of a first installation; 1 for shared). The profile digest binds it
+  into each original signed generation, so the option is **not
+  retroactive**: a candidate generated before it was enabled is never
+  repaired this way;
 - enables verification failure summaries (`verificationFailureSummary.enabled`)
   and sets the chart value `verificationRepair.enabled`, which renders
   `AI_SDLC_VERIFICATION_REPAIR=true` for the components and the migrator (the
@@ -51,6 +61,69 @@ can tell a weakened test from a fixed one, so the refusal is not repaired
 (outcome `no-test-report`). Schema 49 (`0049_verification_repair.sql`) and
 matching component and mailbox images are required; missing-tests refusals
 also need schema 55 (`0055_verification_repair_missing_tests.sql`).
+
+## Repair budgets
+
+`--repair-budget` (`install.repairBudget` in an OpenShift beta
+configuration) selects how many repairs an issue gets. It requires
+`--verification-repair`.
+
+| Budget | `maxRepairs` | Repairs per issue | Attempts |
+| --- | --- | --- | --- |
+| `per-kind` | 2 | one verification repair and one review repair, in either order; the second repairs the first repair's candidate | at most 3 |
+| `shared` | 1 | one repair of either kind | at most 2 |
+
+- **Default.** A first installation with `--verification-repair` and no
+  `--repair-budget` gets `per-kind`. Re-running `install.py local` (or
+  `./install.sh openshift up`) on an existing installation without
+  `--repair-budget` **keeps the recorded budget**: an installation recorded
+  with `maxRepairs: 1` renders exactly the same generation profile and
+  digest as before, and keeps the shared budget. Turning verification repair
+  on later on an installation that did not have it takes the default.
+- **Switching an existing installation, without `openshift down`.** Run the
+  same `install.py local` (or `openshift up`, with
+  `"repairBudget": "per-kind"` in `install`) once with
+  `--repair-budget per-kind`; `shared` switches back. The generation profile
+  and its digest change in place, the components reload it, and no
+  reinstallation is needed. The change is **not retroactive** and does not
+  carry the old budget over: a repair derives only under the profile its
+  original generation was signed under, so a repair that work in flight
+  would still need after the switch is not derived: its hand-off is
+  recorded `stale` (`terminal-rejection` when the new budget no longer
+  allows that repair at all), and the work stops safely without a repair,
+  failing closed.
+  Switch when no work is in flight (let active work finish first); new work
+  gets the new budget. Schema 112 (`0112_per_kind_repair_budget.sql`) and matching images are
+  required; an upgrade applies the migration before the profile can be
+  switched (an older image refuses a `maxRepairs: 2` profile, failing closed).
+- **Bounds.** Each bound of a single repair still holds for each repair:
+  the signed hand-off and inbox, the original authority and profile, its own
+  window of at most 55 minutes, full verification and a fresh independent
+  review of the repaired candidate. The three attempts share the one work
+  item budget: the first repair gets the budget's remaining capacity (the
+  [repair reserve](review-repair.md#repair-reserve) plus the first attempt's
+  leftover); the second gets what is then left, the remaining capacity minus
+  the first repair's allowance use, so all three attempts together never
+  exceed the budget. The database repeats the chain rules
+  (`execution_repairs`: one row per attempt and per kind; an attempt-3 row
+  must chain onto an attempt-2 row of the same work item derived under the
+  per-kind budget).
+- **When the budget is spent.** A refusal of a candidate whose budget is
+  spent (the shared budget's one repair, a second repair's candidate, or a
+  repair's candidate refused by the kind it already used) records
+  `terminal-rejection`, and the orchestrator closes the work through the
+  signed stop, as before. The flow console names that stop
+  `repair-budget-spent`, with the repairs that spent the budget in the
+  attribute `spent` (`verification`, `review`, `verification:review` or
+  `review:verification`, in attempt order), on the verification or review stage that refused it
+  ([flow console](#flow-console)). The stored outcome does not tell a spent
+  budget from an integrity mismatch of the refused candidate (its payload
+  not binding its record, which also records `terminal-rejection`), so a
+  repair child's mismatch is shown as `repair-budget-spent` too; both stop
+  the work the same way.
+- **Model upstream runtime transition.** The reviewed transition
+  (`tools/model_upstream_runtime_upgrade.py`) still requires `maxRepairs: 1`
+  and refuses a per-kind profile; switch the budget after it.
 
 ## How a repair is derived
 
@@ -88,8 +161,9 @@ also need schema 55 (`0055_verification_repair_missing_tests.sql`).
    (`execution_repairs.parent_verification_id`), the child allowance
    (`repair_model_budgets`) and the filtered summary for the child, with the
    refusal's reason (`verification_repair_feedback`). It also appends the signed `execute-work`
-   command. The work item key in `execution_repairs` allows one repair of
-   either kind per issue. The derivation must happen before the original
+   command. `execution_repairs` allows one repair per attempt and per kind,
+   and a second repair only under the per-kind budget
+   ([repair budgets](#repair-budgets)). The derivation must happen before the original
    request expires, while the original generation, the refused verification
    and the signed handoff are valid. The child then runs in its own window, a
    full generation lifetime from the derivation (`execution.RepairExpiry`, at
@@ -98,7 +172,11 @@ also need schema 55 (`0055_verification_repair_missing_tests.sql`).
    the repository's bound manifest) fewer than three remaining calls is
    `exhausted`; a repository without CI tools keeps the one-call floor. No
    refund is possible, and the original budget, allocation and request
-   deadlines never change.
+   deadlines never change. A parent captured after a
+   [model-failure exit 27](executor-failure-diagnostics.md#model-failure-exit-27)
+   is repaired like any other: its failed call (the allocation's last,
+   abandoned unanswered) stays reserved, so the repair's capacity excludes
+   it, and every other call must have been answered and handed off.
 4. **Worker.** The worker starts from the refused candidate's tree. It reads
    only its own child's filtered summary and filters it again with the bound
    manifest's secret literals (dropping, never rewriting). The summary goes
@@ -112,6 +190,15 @@ also need schema 55 (`0055_verification_repair_missing_tests.sql`).
    or an independent request for changes (review repair's own
    `terminal-rejection`) cannot derive another repair. A refusal for any other
    reason leaves the work as any refusal does.
+
+Before #1015 the capacity read refused a model-failure parent as
+unobservable, because its failed call was not answered. The reconciler then
+retried every cycle (`repair handoff stopped safely`, stage `unclassified`,
+13 times in 60 s on the OpenShift beta) until the original request expired,
+and the work item's one repair never ran. Now that parent is read as above,
+and a capacity read that still fails is named
+`repair handoff stopped safely: repair-allowance-unavailable` (see
+[metrics](metrics.md)); it is never taken as exhaustion.
 
 Every terminal outcome, and a forwarded repair whose child can no longer reach
 the worker (its own window ended without an execution request, or no child was
@@ -130,8 +217,7 @@ capacity.
 `no-test-change` (the candidate changed no test file) and `no-failing-test`
 (no candidate test was shown to fail on the base code, which also covers
 timeouts, skipped tests and new tests missing from the cross report) mean
-the same thing:
-the change may be right, but its tests do not demonstrate it. A generation
+the same thing: the change may be right, but its tests do not demonstrate it. A generation
 that ran out of steps before writing its tests ends this way. The fix is
 clear and needs nothing from the candidate, so with verification repair
 enabled these refusals are repairable too, through exactly the same route:
@@ -165,6 +251,25 @@ enabled these refusals are repairable too, through exactly the same route:
   after the first rule. No candidate-derived text, no fence and no context
   pack focus are added.
 
+  The `no-failing-test` text also names the cause of issue #1870, worded
+  for every language: when a test file cannot even be loaded on the base
+  code (for example, a Python test module that imports a name only the
+  change adds), only its new tests count, and only when every test file that
+  fails to load is one the change adds or modifies. A sentence marked for
+  pytest says that only module-level test functions count, not tests inside
+  a class or existing tests of that module, and referring to the new code
+  inside the test makes the test fail on the base code on its own. Like the rest
+  of the feedback, this text is fixed. It names the cause in every
+  `no-failing-test` repair, because the refusal carries no candidate-derived
+  detail to the child.
+
+**Tests that do not load on the base code.** Since `decide/v14`, new
+module functions of a Python test module that did not import on the base
+code count as failing there, under the
+[collection-failure rule](../architecture/generic-inner-loop.md#verification-with-the-repositorys-own-tests-repository-testsv1).
+Before, they were missing from the cross report and the candidate was
+refused `no-failing-test` (issue #1870).
+
 **Trade-off.** A refusal that only means "missing tests" now costs one more
 model round, from the same work item budget (the repair reserve and the
 first attempt's leftover), instead of ending the work. In exchange, a
@@ -173,11 +278,12 @@ chance it needs. The repaired candidate must still pass `Decide` in full
 (fail-to-pass with a per-test report, no regression, no harness change, no
 test deletion) and a fresh independent review, so the repair cannot weaken
 the bar. It cannot loop either: any refusal of the repaired candidate is
-terminal. A missing-tests repair also uses up the work item's single repair
-slot, which every verification repair shares with review repair
-(`maxRepairs: 1`): a repaired candidate that the independent review then
-answers with `request_changes` cannot get a review repair, and the work
-ends. `no-failing-test` is decided from one cross run; a test that
+terminal. A missing-tests repair also uses up the work item's verification
+repair: under the shared budget (`maxRepairs: 1`) it is the one repair, so a
+repaired candidate that the independent review then answers with
+`request_changes` cannot get a review repair, and the work ends; under the
+per-kind budget that refusal gets the one review repair
+([repair budgets](#repair-budgets)). `no-failing-test` is decided from one cross run; a test that
 passes on the base code by chance (a flaky test) can therefore make a
 correct candidate pay for one repair round, which the same rules bound.
 
@@ -185,9 +291,11 @@ correct candidate pay for one repair round, which the same rules bound.
 files, whose new tests pass on the base code and on the candidate, is refused
 `already-satisfied` instead of `no-failing-test`
 ([already-satisfied rule](#already-satisfied-by-the-base)). It is not a
-missing-tests refusal and is never repaired, unless the independent reviewer
-disagrees with it: it then becomes this repairable `no-failing-test`
-(issue #1102).
+missing-tests refusal and is never repaired. Since issue #1337 the verifier
+records it only on the independent reviewer's explicit confirmation (issue
+#1102); otherwise it records `no-failing-test`, not repaired for new-test
+evidence and repaired once (as before `decide/v12`) for evidence from test
+files modified by adding lines.
 
 **Dependency maintenance.** With the installation's
 [dependency maintenance rule](../architecture/generic-inner-loop.md#dependency-maintenance)
@@ -255,6 +363,288 @@ expired in the publication queue. Now:
   once ([terminal refusals](publication-controller.md#terminal-refusals-before-the-claim)).
 
 A verifier running against a schema without 0058 has the failure record and
+the stop decision refused and records a plain `comparison-failed` refusal,
+which is terminal.
+
+### Scope check before handoff
+
+Issue #1296 (quarkus-super-heroes #75, 2026-12-15). Attempt 1 changed 9 files
+where the scope allows `maxChangedFiles: 8`, and verification refused it as
+`delta-too-large`; the repair changed 9 files again and also touched a path
+outside `publication.allow`, a terminal `out-of-publication-scope`. The
+generator saw the scope only as prompt text and miscounted twice.
+
+So, for a first attempt with generator tools and a publication scope in its
+assignment, the executor launcher checks a clean SCC exit against the scope
+before the candidate is exported. It is deterministic, makes no model call of
+its own and changes no rule:
+
+1. **Count.** The launcher lists the workspace's changes against the baseline
+   commit (the original source) as `generatortools.GitCandidate` stages them,
+   with one hardened `git diff --cached --raw` against a private index: the
+   files the export holds once the launcher prunes the ignored ones
+   ([ignored files](#ignored-files-are-not-exported)). Each changed file's mode
+   and whole content are read from the repository as the export reads them,
+   through an `os.Root` that never follows a link. It applies
+   `project.Publication.Violations`, the same rules `publication.CheckScope`
+   applies to the exported delta, so the counts match what verification and
+   publication count for the same tree. A rename counts as a deletion and a
+   new file (`--no-renames`), and only the owner's execute bit makes a file
+   0755, as in the export. A link or a nested repository, which the export
+   refuses outright, counts as one changed path with a mode violation,
+   although the export of such a workspace fails as a whole. A regular file
+   with several hard links or a setuid, setgid or sticky bit is not detected
+   by the check (it reads as 0644 or 0755); the export refuses it instead. The check writes nothing to the repository. The baseline
+   commit holds the imported files' exact bytes (it is created without
+   attributes, like every trusted git call), so a CRLF file under a
+   normalizing `.gitattributes` rule is not counted as changed when the
+   generation left it alone.
+2. **Continuation.** When the candidate is outside the scope, and a
+   continuation fits the generation's budgets as the build check's first
+   continuation would (`buildNudge`: at least 3 steps after one model call
+   for the earlier run's final answer, and time for one tool window and one
+   model call window; unlike the build check it needs no `build_test` call
+   left, since reverting or consolidating files needs none), SCC runs once more on the same
+   workspace with the original prompt followed by a fixed note. The note
+   lists the violations found: each changed path outside the scope with the
+   rule it breaks (not allowed or denied, deleted, mode changed, empty or
+   binary), the changed-file count against `maxChangedFiles`, each file above
+   the per-file limit, the total against `maxChangedBytes`, and, when the
+   count or the total is over, every changed path. Its only repository text
+   is those paths: a path is listed only when it is a clean repository path in
+   the manifest's conservative character set (no spaces, quotes, angle
+   brackets, control or format characters), at most 20 per list, and the
+   others are counted ("and N more not listed here"). Its calls share the
+   generation's call limit (`executor.CallLimit`, which the model mailbox
+   enforces, #1292; see
+   [step-budget exit 25](executor-failure-diagnostics.md#step-budget-exit-25)):
+   a continuation that reaches it ends there, exported with what its
+   completed steps wrote, like a step-budget end.
+3. **Handoff.** There is at most one scope continuation per generation. A
+   candidate still outside the scope afterwards is not changed by the scope
+   check again (the build check after it may still start its own
+   continuations, which can edit it), and verification refuses it exactly as
+   before (and its repair, when enabled, proceeds as above).
+
+A candidate inside the scope is left exactly as it was: no file is written,
+SCC's summary stays in place and no continuation starts, so its exit code,
+candidate and trace are those of the same run before this change. The same
+holds when the check cannot tell (an unreadable summary, a Git directory with
+`info/attributes`, a changed file larger than the export accepts or more than
+32 MiB of changed content, an empty candidate) or no continuation fits.
+
+**Order with the build check.** The scope check runs first, then the
+[build check](#build-before-finishing-build-check) runs on its result. A
+scope continuation reverts or consolidates files, which then need a build:
+the build check counts its steps and its run, so its own continuations (at
+most 2, `executor.MaxBuildNudges`) still stay within the first run's steps.
+The build check's continuations are not checked against the scope again, so
+a generation has at most one continuation of the scope kind and at most two
+of the build kind. Like the build check's, the scope continuation keeps the
+finished candidate as a snapshot first: one that fails on its own, or that
+the run's own time cuts, gets it restored and is salvaged exactly as the
+build check's, exported labeled `unbuilt-final-edit` (exit 28), and no build
+check runs after it. A continuation cut by the run's own time therefore keeps
+the controller's bounded export of a cut generation (the claim-lapse check
+and the export bounded to the capture reserve). A restore that fails exports
+the workspace as it is, with the same label, and verification decides. A
+continuation's controller stop, budget or livelock exit maps as for the build
+check.
+
+**Repairs are not checked.** A verification or review repair's workspace
+starts from the refused candidate, and its baseline commit is that candidate,
+so its own changes are not the delta verification counts against the original
+source. A repair keeps the fixed feedback above; its prompt does not list the
+refused candidate's paths. Listing them would need the verifier to record
+candidate-derived paths for the repair, which the scope refusal deliberately
+does not (a follow-up can add it).
+
+Trust: the summary that sizes the continuation and the Git directory live in
+the generation's state directory, which a generation with a shell could
+rewrite. Doing so can only skip the continuation, start one the model call
+ledger then ends, or change the paths listed: verification still decides on
+the exported candidate. The same holds for the Git configuration in that
+directory: the check's git calls carry the trusted hardening options, but a
+setting they do not override (for example `diff.ignoreSubmodules`) can only
+hide changes from the check, which fails safe: no continuation starts, and
+verification counts the export itself. There is no flag; the check needs only the worker
+image of this change. With an older worker image, generations behave as
+before.
+
+## Analysis refusals
+
+A `candidate-analysis` refusal means an analysis command
+(`verification.analysis`, for example `ruff check` or `go vet`) passed on the
+base code and failed on the candidate, after every test rule passed. A lint
+finding (an unused import, a formatting difference) is the most mechanical
+failure a candidate can have, so with verification repair enabled it is
+repairable once (issue #1872), through the same route as `candidate-failed`:
+
+- the verifier records an analysis summary
+  ([verification-failure-summary](verification-failure-summary.md#analysis-summary),
+  record `v4`) and the refusal fact in the refusal's transaction, only when
+  the installation enables verification repair (schema 111,
+  `0111_candidate_analysis_repair.sql`, a relaxation). A schema without it,
+  or an installation without verification repair, records the plain refusal,
+  which stays terminal;
+- the same decision, outcomes (the per-test report requirement included),
+  signed command, orchestrator checks, reserve, budget, window, lineage, one
+  repair per work item and closure apply. The child's feedback row keeps the
+  reason and the summary; `repair.SummaryShape` binds the two wherever they
+  are read;
+- the child's prompt names each failed command by its manifest index, its
+  argv and directory (from the bound manifest, trusted) and its exit code,
+  then a fenced block of quoted locations and rule codes:
+
+  ```text
+  - verification.analysis.commands[0] (ruff check --no-cache ., run from the repository root) exited with code 1; it reported the locations below.
+  <untrusted-verification-failure>
+  analysis-command 0 exit-code 1
+  analysis-finding 0 "src/words.py:1:8" "F401"
+  truncated false
+  </untrusted-verification-failure>
+  ```
+
+  A command without locations is named alone. The section forbids
+  disabling, suppressing or reconfiguring the analysis;
+- the operator log names the failed commands and exit codes on every
+  installation:
+  `verification reconciliation stopped safely: refused-candidate-analysis analysis=commands[0]:exit=1`.
+
+**Prevention.** Every generation assignment of a repository with analysis
+carries its commands (`analysis`, omitted otherwise), and the prompt lists
+them as commands verification runs on the candidate. The commands have no
+size room of their own: when they alone would push an assignment over
+`MaxAssignmentBytes`, preparation drops them (the assignment is otherwise
+unchanged) and a repair then names each failed command by its index only.
+With the repository's
+toolchain the generator is told to run them once with `run_shell`; otherwise
+to follow their configuration. Running them in a separate pod after
+generation (like the format step) is not done.
+
+## Module mismatch refusals
+
+quarkus-super-heroes #92 (hb6dw battery, 2026-12-16) asked for the villain
+count on the UI home page and declared `Module: ui-super-heroes` and the
+title scope `feat(ui-super-heroes)`. The delivered pull request changed only
+`rest-villains` (a resource, its template and a test). Verification,
+independent review and merge all passed: nothing compared the modules of the
+changed files with the module the issue declared. Now, deterministically and
+without a model call:
+
+- **The declaration.** `scopefit.DeclaredModule` reads the issue's explicit
+  module declarations: each `Module:`/`Modules:` line and the first line of
+  the issue form's module field (never a fenced line, an excluded section such
+  as *Out of scope*, or a negated line). Together they must name exactly one
+  module. Without any such line, the title's conventional scope
+  (`feat(ui-super-heroes): ...`) must name exactly one; a line that names
+  no plain module (`Modules: (ui, api)`) is unreadable, not absent, so the
+  title never stands in for it and nothing is judged. A declaration's list
+  stops at anything but a plain name (`ui-super-heroes (the UI)` names one
+  module); several names, different names in different lines, or prose
+  (`Module: the UI home page`) are no single declaration, and nothing is
+  judged. A name is a clean relative path of one to four segments of
+  letters, digits, `.`, `_` and `-`.
+  The scope estimator deliberately does not treat `/ X` qualifiers as list
+  terminators. In `Modules: frontend / UI`, `UI` may name a module allowed
+  by a wildcard, so an unresolved `UI` prevents an early refusal based on
+  `frontend` alone.
+- **The module.** The verifier confirms the name against the pinned source
+  tree. The declaration must name a *module root*: a directory below the
+  repository root that holds its own build file (`pom.xml`,
+  `build.gradle(.kts)`, `package.json`, `go.mod`, `pyproject.toml`,
+  `setup.py`, `setup.cfg`, `Cargo.toml` — init-manifest's
+  `MODULE_BUILD_FILES` plus `setup.cfg`; init-manifest also counts the root
+  pom's `<module>` entries and Gradle `settings.gradle(.kts)` includes as
+  modules, which verification does not: only a directory with a build file
+  of its own is a module root). It matches the directory at exactly that
+  path when that is a module root, or a deeper module root whose path ends
+  with it (a nested module named by its last segments). A `Module:` line or
+  form field that names a directory inside a module root is anchored at the
+  nearest one (`Module: rest-villains/src/main/resources` is judged as
+  `rest-villains`), and one that names a directory no module root anchors
+  is judged by the exact directory itself beside any nested module root of
+  the same last segment (a plain `config/` and a nested `services/config`
+  module both answer to `Module: config`): a change inside either is
+  inside. A title scope alone counts only when it names a module root
+  itself: scopes such as `fix(config)`, `fix(api)`, `fix(cli)` or
+  `feat(ui)` usually name a plain directory or a category, and are never
+  judged unless that directory has its own build file — a plain directory
+  they name wins over a nested module root of the same last segment, and a
+  build file under an asset source root (`src/main/webui/package.json`,
+  Quinoa, or one under `src/main/resources`) is a module's asset tooling,
+  not a module a title scope names. A name in no module root below the
+  repository root (a category such as `security`, a plain directory of a
+  single-module repository) is not judged. When a `Module:` line declares
+  the module and the title's scope names something else that is also a
+  directory of the tree, the declaration is ambiguous and is not judged
+  either; a category title scope (`fix(security)`) is ignored.
+- **The rule.** After the publication scope check and before any pod
+  exists, the verifier refuses a candidate (`comparison-failed`, decision
+  `module-mismatch`) when no changed path is inside the declared module and
+  at least one changed file is code in some other directory. Tests (by
+  directory, by a conventional test file name, so tests beside the code
+  such as `api/count_test.go`, `test_count.py` or
+  `count.spec.ts` count too, or matched by the manifest's
+  `verification.testGlobs`) and
+  documentation accompany a change wherever they live, and root files (a
+  root build file, a README) name no module, so neither refuses on its own.
+  Neither does an ancestor build file of the declared module: a nested
+  module's parent or aggregator build file (`services/pom.xml` for
+  `services/rest-narration`) accompanies the change like a root file does.
+  Test-name detection is a heuristic, not an authorization boundary.
+  Publication allow globs still apply to every changed path.
+  Java `*Test.java` and `*IT.java`, Scala `*Spec.scala`, PHP `*Test.php`,
+  and Python `test_utils.py` need a test directory (such as `src/test/`,
+  `tests/` or `spec/`) or a matching test glob.
+  A candidate that changes the declared module, also beside other modules,
+  is never refused. The decision names the class only, never a path or the
+  module. It applies only to a repository with a bound manifest and no
+  reference recipe, like the publication scope check.
+- **The repair.** With verification repair enabled the refusal is
+  repairable once exactly like a publication scope refusal: the failure
+  record with the canonical empty summary, the same decision, command,
+  reserve and budget (migration 0081 admits `module-mismatch` in the stop record,
+  the failure record, the child's feedback row and the stop feedback
+  journal). The child's prompt holds the fixed text
+  `executor.ModuleMismatchFeedback`, which names the declared module as the
+  executor reads it from the child's own issue title and body with the same
+  `scopefit.DeclaredModule`; nothing comes from the candidate:
+
+  ```text
+  Verification refused the candidate before running it because it changes no
+  file of the module the issue declares ("module-mismatch"): the issue declares
+  the module ui-super-heroes, but every changed file is in another module. Tests that pass
+  in another module never show the requested change. Make the change in ui-super-heroes:
+  implement the requested behaviour there and add tests in ui-super-heroes that
+  demonstrate it. Restore every file of another module that the change does not
+  need; change another module only when the change in ui-super-heroes needs it.
+  ```
+
+  The workload compiler admits such a repair only when the issue still
+  declares exactly one module. Without verification repair, the refusal is
+  terminal, and the issue gets the `module-mismatch`
+  [stop comment](admission-feedback.md#stop-feedback).
+- **Earlier, at admission.** A manifest that lists the module in
+  `publication.outOfScopeModules` refuses such an issue before generation
+  (`scope-out-of-bounds`, [scope fit](admission-feedback.md#scope-fit-1338)).
+  The verification rule covers a manifest that does not list it, and a
+  declared module that publication does take.
+
+**Known limitation.** The rule trusts the declaration. An issue that
+declares one module but whose correct fix belongs only in a shared or
+sibling module (a common library, the API the declared UI calls) is refused,
+even though the candidate is right. With verification repair enabled the
+refusal is repairable once: the fixed feedback asks for the change in the
+declared module and lets the repair keep the other module's change it needs
+there, so a repair that also touches the declared module passes this rule.
+With verification repair off (the default) the refusal is terminal and the
+stop comment asks the author to correct the declaration. Declare the module the
+change belongs in, or none. Declaration names are also case-sensitive:
+`Module: UI-Super-Heroes` matches no directory named `ui-super-heroes`, so
+nothing is judged — a missed catch, never a false refusal.
+
+A verifier running against a schema without 0081 has the failure record and
 the stop decision refused and records a plain `comparison-failed` refusal,
 which is terminal.
 
@@ -446,9 +836,11 @@ the new tests failed). Now:
     drop it; a command substitution (`$(...)` or backquotes) anywhere in
     the script drops every exclusion.
 
-  The quarkus UI script, whose two Maven `test` runs both exclude `*IT` and
-  whose other commands are `[`, `exit`, `echo`, loop keywords and
-  `sed -e '1{/^<?xml/d}' -- "$f"`, keeps it. (Its earlier form
+  The former quarkus UI script, whose two Maven `test` runs both excluded
+  `*IT` and whose other commands are `[`, `exit`, `echo`, loop keywords and
+  `sed -e '1{/^<?xml/d}' -- "$f"`, kept it. The current one runs `verify`
+  with no `-Dtest`, integration tests included, and states no exclusion
+  ([required CI tests](project-manifest-installation.md#run-the-tests-of-the-required-ci-check-integration-tests)). (Its earlier form
   `sed '1{/^<?xml/d}' "$f"` passes an expanded file word before `--` and
   states no exclusion.) A backslash keeps the next character in the word, and an
   unquoted `#` that starts a word starts a comment. This is not a shell
@@ -505,8 +897,8 @@ differences are:
 | | `build_test` (catalog `maven-build-test`) | Verification (manifest `verification`) |
 |---|---|---|
 | Scope | One module, the generator's `target`, run from the module directory | The manifest command, here both `rest-villains` and `rest-heroes` with `-f <module>/pom.xml`, one after the other |
-| Maven goal | `verify` | `test` |
-| Test selection | The module's `tekton.modules.<module>.mavenArgs` | The `-Dtest` and other switches in `verification.command` |
+| Maven goal | `verify` | `verify` in the UI-tests example (Failsafe integration tests included, as the fork's required check runs them); `test` in the plain `rest-villains` example |
+| Test selection | The module's `tekton.modules.<module>.mavenArgs`, which select what verification runs (#1303): the UI-tests example passes `-Dtest=!*IT` without `-DskipITs`, so a call runs the integration tests too; the plain example passes `-DskipITs=true`, because its verification runs `test` | The `-Dtest` and other switches in `verification.command` (none in the UI-tests example) |
 | Toolchain image | The catalog's pinned Maven image; with `tekton.modules.<module>.browser`, the `-browser` pipeline's pinned Playwright Java image (#992) | `verification.image` |
 | Browser UI tests | Only with `browser`: then `mavenArgs` can include them (for example `-Dtest=!*IT`), and they run with the image's Chromium; without it they must stay excluded | Whatever `verification.command` selects, with the browser of `verification.image` (for example the Playwright `UIResourceTests`, #965) |
 | Services | Catalog sidecars by name: one `postgres` on `127.0.0.1:5432`, database and user `ci`, trust authentication | The manifest's `verification.services`, for example `villains-db` on 5432 and `heroes-db` on 5433, each with its own database and user |
@@ -632,9 +1024,11 @@ makes no model call of its own:
    left, at least 3 steps after one model call reserved for each earlier run's
    final answer (so the model call ledger still ends it on its step budget),
    and time for one tool window and one model call window before SCC's own
-   time budget ends. At most 2 continuations run per generation
+   time budget ends. At most 2 build check continuations run per generation
    (`executor.MaxBuildNudges`), so a generator that keeps editing after its
-   last build cannot loop. A continuation that changes nothing (SCC's exit 10)
+   last build cannot loop; a
+   [scope check continuation](#scope-check-before-handoff) before them counts
+   toward the steps, not toward this bound. A continuation that changes nothing (SCC's exit 10)
    counts as clean: the workspace holds the earlier run's change.
 4. **Label.** When no continuation fits, or the last one still ends with an
    unbuilt final edit, the launcher exits with its own code 28. The controller
@@ -713,9 +1107,11 @@ neither the tool's candidate nor the build check. The export used to read
 every file of the repository, so such a file reached verification, review and
 publication although no `build_test` run and no build check ever saw it.
 
-With generator tools offered, the launcher therefore aligns the export with
-`GitCandidate` before every exit the controller exports (0, 23, 25, 26, 27
-and 28): it removes each file the candidate's ignore rules ignore that is not
+The launcher therefore aligns the export with `GitCandidate` before every
+exit the controller exports (0, 23, 25, 26, 27 and 28). Since issue #1831 it
+does so with or without generator tools, because the
+[syntax gate](executor-failure-diagnostics.md#syntax-invalid-exit-29) lists
+the candidate with the same ignore rules: it removes each file the candidate's ignore rules ignore that is not
 in the baseline commit, and each directory left empty by a removal. The
 exported candidate then holds exactly the files `GitCandidate` stages:
 
@@ -817,7 +1213,9 @@ stop without a repair, for example `already-satisfied`.
 To retry:
 
 1. Read the cause in the flow console (`verification-stopped`, cause
-   `candidate-dependencies-unavailable`) and the artifact in the operator-only
+   `candidate-dependencies-unavailable`, or `verification-timeout` and
+   `verification-out-of-memory` for a [killed run](#a-killed-run-is-an-infrastructure-stop))
+   and the artifact in the operator-only
    excerpt that follows the stop line in the verifier log
    (`verification diagnostic (operator only, untrusted repository output)`).
 2. Complete the overlay for that artifact. With the trusted resolution stage
@@ -842,6 +1240,97 @@ Do not reset or edit database rows to retry: a stopped verification is never
 claimed again, and a work item's state changes only through these signed
 paths.
 
+The same runbook applies to a [killed run](#a-killed-run-is-an-infrastructure-stop)
+(`verification-timeout`, `verification-out-of-memory`): step 2 is then to
+raise the manifest's `timeoutSeconds` or `verification.memory` (a reviewed
+manifest change, bound by a new authority revision), or to wait for the
+cluster's load to ease, before the new revision of step 3. For
+`verification-out-of-memory`, first check whether the candidate itself
+exhausts memory (a leak, or a test that allocates without bound): the
+failed runs' excerpts show where the run was, and when the baseline run
+passed within the same limit, the change is the likely cause. A larger
+limit then only delays the kill: revise the issue so the next candidate
+avoids it, or close the issue.
+
+### A killed run is an infrastructure stop
+
+Issue #1303. The runner kills a test command that outlives the manifest's
+`timeoutSeconds` (at most 600) and reports exit code 124. Before
+`decide/v9` the rules read that like any failure: a killed candidate run
+was the repairable `candidate-failed`, so the issue's single repair was
+spent on feedback about a run that never finished, and the repair usually
+timed out the same way. A run killed by the out-of-memory killer (137 from a
+shell, or a Surefire fork that "terminated without properly saying goodbye")
+ended the same way. Since verification runs the required integration tests
+(two Maven modules plus Failsafe, inside Kata), a run can approach the
+600-second maximum, so this became likely.
+
+Since `decide/v9` (the [infrastructure kill rule](../architecture/generic-inner-loop.md#infrastructure-kill-rule-decidev9-issue-1303))
+a run the runner observed being killed decides nothing:
+
+- **What the runner observes.** A timeout is the runner's own deadline
+  firing while the command still runs: the result line carries
+  `timedOut: true` (exit 124). A command that exits 124 by itself, for
+  example through the coreutils `timeout` tool, is not marked. An
+  out-of-memory kill is the `oom_kill` counter of the tests container's
+  cgroup (`/sys/fs/cgroup/memory.events`, cgroup v2) growing across a failed
+  run: the result line carries `outOfMemory: true`. The counter counts every
+  process of the container that any out-of-memory killer killed (the
+  container's limit, or the whole sandbox VM's memory). An exit code alone
+  (137, or 125 for a command killed by a signal) never sets it, because a
+  repository's test can exit or kill itself that way. A sandbox that does
+  not expose the counter observes nothing, and such a run is decided as
+  before (`candidate-failed`).
+- **Which runs.** The baseline, the cross run and every candidate
+  repetition. Each produced a misleading verdict before: a killed candidate
+  was `candidate-failed`; a killed cross run, whose partial report shows no
+  failure, was the repairable `no-failing-test` or `no-cross-report`; and a
+  killed baseline left a partial report against which regressions were
+  counted, so a candidate could even pass. A killed run's evidence is
+  incomplete, so it is never a pass.
+- **The stop.** The verification stops as `uncertain` with decision
+  `verification-out-of-memory` (any run had `outOfMemory`) or
+  `verification-timeout` (any run had `timedOut`). No failure record or
+  refusal fact is recorded, so no repair decision is made and the issue
+  keeps its one repair. Since migration 0074 the stop record names the
+  decision (only on this uncertain stop), so the
+  [flow console](flow-console.md) shows the cause instead of the generic
+  `uncertain`. The delta refusals (`harness-changed`, `test-deleted`,
+  `no-test-change`, `invalid-delta`) still come first, since they do not
+  depend on the runs.
+- **The log** names the cause and the first killed run (baseline, cross,
+  then candidate repetitions in order), followed by the operator-only
+  excerpts of the failed baseline and candidate runs, which show where the
+  run was when it was killed:
+
+  ```text
+  verification reconciliation stopped safely: verification-timeout run=candidate repetition=1
+  verification diagnostic (operator only, untrusted repository output): run=candidate repetition=1 exitCode=124 output="..."
+  ```
+
+- **Repetitions.** The candidate pod runs the command `repeat` times in
+  sequence. After a killed repetition the runner stops repeating and writes
+  only the results up to that one: the verification stops anyway, so the
+  remaining repetitions would only spend up to another `timeoutSeconds`
+  each. The verifier accepts fewer result lines only when the last one, and
+  no other, carries a kill mark, and the rules accept fewer candidate runs
+  only in that case (otherwise `incomplete-evidence`). Nothing is retried
+  automatically: a retry is the operator's new issue revision
+  ([runbook](#retry-or-close-after-an-infrastructure-stop)), after raising
+  `timeoutSeconds` or `verification.memory`, so the number of runs stays
+  bounded by `repeat` and the work cannot loop on a candidate that hangs.
+
+A candidate's own code runs in the cross and candidate runs, so it can hang
+or exhaust memory, by accident or on purpose. The rule cannot make it pass:
+the stop never delivers the candidate. A genuine hang (an infinite loop in
+the change) is stopped instead of repaired once; the operator sees the
+cause and the excerpt, and asks again with a new revision. The 600-second
+schema maximum is not raised here: with the stop named, an operator can see
+whether the timeout or the build is at fault, and the options for a slow
+build stay those of the
+[manifest installation guide](project-manifest-installation.md) (faster
+storage, or the two modules built concurrently).
+
 ### Already satisfied by the base
 
 Issue #1100. In quarkus-super-heroes #43 the issue asked for an endpoint
@@ -856,7 +1345,12 @@ Since `decide/v7` the verifier names such a candidate `already-satisfied`
 The rule requires a JUnit report, a candidate that changes only test files
 (no non-test file, no dependency version update), a passing baseline, cross
 run and candidate, and at least one new test that passes on the candidate,
-with every such test also passing on the base code. The stop:
+with every such test also passing on the base code. Since `decide/v12`
+(issue #1337) a test file modified only by adding lines, whose tests all ran
+and passed on the candidate and on the base code, also counts without a new
+test: quarkus-super-heroes #94 added an assertion inside an existing test
+method and was refused `no-failing-test`, then repaired to the same shape.
+The stop:
 
 - is recorded as a decision refusal (`comparison-failed`, decision
   `already-satisfied`), but with no failure record and no refusal fact, so
@@ -868,6 +1362,10 @@ with every such test also passing on the base code. The stop:
   verification outcomes on the issue.
 
 A candidate with any non-test change keeps the repairable `no-failing-test`.
+So does, since `decide/v12` (issue #1337), a test-only candidate that
+weakened a test: it removed or disabled a test of the baseline report, or
+removed a line from a test file it modifies
+([weakened tests are no evidence](../architecture/generic-inner-loop.md#weakened-tests-are-no-evidence-added-assertions-are-decidev12-issue-1337)).
 
 The decision is evidence, not proof. For a test-only candidate the cross
 tree is identical to the candidate tree, so the condition that the new tests
@@ -877,25 +1375,41 @@ trivial new test next to `@Disabled` ones also qualify. Such a candidate
 costs at most the one repair and is never delivered: it is refused either
 way.
 
-**Reviewer confirmation** (issue #1102). With verification repair enabled,
-the verifier asks the independent reviewer one fixed question before it
-records the stop: *do the new tests exercise the issue's acceptance criteria
-against the existing code?* The reviewer reads the issue and the changed
-test files in one bounded call to the reviewer model
-([details](../architecture/generic-inner-loop.md#already-satisfied-rule-decidev7-issue-1100)).
+**Reviewer confirmation** (issue #1102). Only with verification repair
+enabled is a reviewer wired: the verifier asks it one fixed question before
+it records the stop: *does the candidate's change to the test files add
+tests or assertions that, run against the existing code, prove the issue's
+acceptance criteria hold?* The reviewer reads the issue and the changed test
+files, a modified file as diff hunks against the base, in one bounded call
+to the reviewer model. If the changes do not fit the bounds the reviewer is
+not asked and the answer is `uncertain`, so nothing is confirmed on lines it
+did not see ([details](../architecture/generic-inner-loop.md#already-satisfied-rule-decidev7-issue-1100)).
 
-- `ANSWER: YES` (`confirmed`) or no usable answer (`uncertain`) keeps the
-  `already-satisfied` stop.
-- `ANSWER: NO` (`disagreed`) records the stop as the repairable
-  `no-failing-test` refusal instead, with its failure record and refusal
-  fact, so this section's repair runs once with its fixed feedback.
+Since issue #1337 only `ANSWER: YES` (`confirmed`) records the
+`already-satisfied` stop, the one the flow console and the delivery funnel
+count as resolved. Every other case records `no-failing-test`:
 
-The reviewer can only disagree: its answer never makes a candidate pass and
-its text goes nowhere. The log line carries the outcome
-(`already-satisfied review=confirmed`, `refused-no-failing-test
-review=disagreed`) and `ai_sdlc_already_satisfied_reviews_total{outcome}`
-counts it. The operator's confirmation, before the issue is closed, stays the
-final safeguard for a confirmed stop.
+- new-test evidence (`evidence=new-tests`): `ANSWER: NO` (`disagreed`), no
+  usable answer (`uncertain`) or no reviewer (`not-asked`) record it with no
+  failure record and no refusal fact, so no repair runs. Before, a
+  disagreement was repaired once with the fixed missing-tests feedback, and
+  `uncertain` or no reviewer recorded the resolved `already-satisfied`. The
+  trade-off: an unmet requirement for which the generator wrote irrelevant
+  new tests no longer gets that one repair; the flow stops unresolved for an
+  operator to rewrite the issue;
+- evidence from test files modified by adding lines
+  (`evidence=modified-files`, the quarkus-super-heroes #94 shape): the
+  report cannot show that an added line ran or asserts anything, so an
+  unconfirmed one keeps the repairable `no-failing-test` exactly as before
+  `decide/v12`, and this section's repair runs once.
+
+The reviewer can only confirm: its answer never makes a candidate pass and
+its text goes nowhere. The log line carries the outcome and evidence kind
+(`already-satisfied review=confirmed evidence=new-tests`,
+`refused-no-failing-test review=uncertain evidence=modified-files`) and
+`ai_sdlc_already_satisfied_reviews_total{outcome}` counts each answer. The
+operator's confirmation, before the issue is closed, stays the final
+safeguard for a confirmed stop.
 
 ### Test order
 
@@ -920,8 +1434,9 @@ candidate (SCC exit 10, `engine.SCCNoChanges`), there is nothing to verify and
 the work ends. The worker logs the stop as `repair-no-change` (with
 `workerExitCode=10 failureRecorded=true`), and the flow console shows the
 child's `execution` stop with diagnostic `repair-no-change` instead of
-`worker-exit-10`. A review repair or an original generation that exits 10
-keeps `worker-exit-10`.
+`worker-exit-10`. An original generation that exits 10 stops as
+`generation-no-change` ([no-change exit 10](executor-failure-diagnostics.md#no-change-exit-10));
+a review repair that exits 10 keeps `worker-exit-10`.
 
 A repair can also edit files and still end where it started: its net tree
 equals the refused candidate's. SCC then exits 0 and the capture refuses the
@@ -989,14 +1504,14 @@ logs it with the generation's step trace, and the request's stop reason is
   a fixed text chosen by the reason, so replaying a derivation or a
   preparation yields the same bytes.
 - **Already-satisfied reviewer** (issue #1102). The reviewer's answer is
-  untrusted model output reduced to one of three outcomes, and only
-  `disagreed` changes anything: it selects the repairable `no-failing-test`
-  refusal over `already-satisfied`. Both refuse the candidate; the repair
-  that follows is re-verified and reviewed in full, and its feedback is the
-  fixed missing-tests text. The reviewer's text is never logged, stored or
-  passed to the generator. The question's issue and test text are delimited,
-  neutralized untrusted blocks; an injection can only move the outcome
-  between the two refusals.
+  untrusted model output reduced to one of three outcomes, and since issue
+  #1337 only `confirmed` changes anything: it selects the resolved
+  `already-satisfied` refusal over `no-failing-test`. Both refuse the
+  candidate. The reviewer's text is never logged, stored or passed to the
+  generator. The question's issue and test text are delimited, neutralized
+  untrusted blocks; an injection can at most make it confirm, a resolved
+  stop of a refused candidate that the operator confirms before closing the
+  issue.
 - **Missing-tests feedback.** It is trusted, reviewed text in the executor,
   never data: the verifier, orchestrator and worker each refuse a
   missing-tests record or feedback row whose summary is not exactly empty.
@@ -1017,9 +1532,15 @@ decide reason (`decision`), so a missing-tests or publication scope repair
 shows the same path as a `candidate-failed` one: verification, repair, then the child's generation.
 A repair child that ended without a change stops with diagnostic
 `repair-no-change` ([a repair without a change](#a-repair-without-a-change)).
-When the repaired candidate is refused, the flow ends in `terminal-rejection`
-and its trigger is that latest refusal (the child's own decide reason), not
-the refusal that started the repair. The child's model calls and captured
+When a repaired candidate is refused and the [repair budget](#repair-budgets)
+is spent, the decision is named `repair-budget-spent` (status
+`terminal-rejection`) with the attribute `spent` (the repairs that spent the
+budget, in attempt order: `verification`, `review`, `verification:review`
+or `review:verification`); a review refusal whose budget is spent shows the same
+`review` event with step `repair`. The flow ends at the repair station with
+that cause, and its trigger is that latest refusal (the child's own decide
+reason, or the review's verdict), not the refusal that started the repair.
+A `terminal-rejection` of an original candidate keeps its name. The child's model calls and captured
 candidate are generative work. Its pods, verification, decisions and closure
 are automated work.
 

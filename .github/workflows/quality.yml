@@ -15,6 +15,8 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Route Docker Hub pulls through mirror.gcr.io (issue #1175)
+        run: python3 tools/ci_docker_hub_mirror.py
       - name: Install pinned fixture dependencies
         run: |
           python3 -m venv "$RUNNER_TEMP/console-fixture-venv"
@@ -36,6 +38,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Route Docker Hub pulls through mirror.gcr.io (issue #1175)
+        run: python3 tools/ci_docker_hub_mirror.py
       - name: Acquire the pinned node image before the bounded startup test
         timeout-minutes: 4
         run: |
@@ -70,7 +74,9 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: actions/setup-go@802e89cd7394b98352d79117a8b463bbfc2fdacf
+      - name: Route Docker Hub pulls through mirror.gcr.io (issue #1175)
+        run: python3 tools/ci_docker_hub_mirror.py
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: runtime/k8s/go.mod
           cache-dependency-path: runtime/k8s/go.sum
@@ -95,31 +101,73 @@ jobs:
           python3 -m unittest discover -s runtime/k8s/tools -p 'test_*.py' -v
           python3 -m unittest discover -s tools -p 'test_model_fixture_*.py' -v
           python3 -m unittest discover -s tools/local_model_service -p 'test_*.py' -v
+  # Unit tests of tools no path-filtered workflow runs (issue #1599). This
+  # workflow has no paths: filter, so a change to the tests or to the
+  # modules they exercise always runs them.
+  tools-unit-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Install pinned test dependencies
+        run: |
+          python3 -m venv "$RUNNER_TEMP/tools-unit-venv"
+          "$RUNNER_TEMP/tools-unit-venv/bin/pip" install -r tools/quality-requirements.txt
+          echo "$RUNNER_TEMP/tools-unit-venv/bin" >> "$GITHUB_PATH"
+      - name: Test admission readiness, Saferus build fixtures, registry journal and controller verification
+        run: |
+          python3 -m unittest discover -s tools -p test_admission_readiness.py -v
+          python3 -m unittest discover -s tools -p test_build_slot_evidence.py -v
+          python3 -m unittest discover -s tools -p test_closed_build_journal_fixture.py -v
+          python3 -m unittest discover -s tools -p test_closed_build_provenance.py -v
+          python3 -m unittest discover -s tools -p test_fixture_cleanup.py -v
+          python3 -m unittest discover -s tools -p test_provenance_registry_state.py -v
+          python3 -m unittest discover -s tools -p test_real_controller.py -v
+      - name: Test the daily release notes and deck tool (issue #1821)
+        run: python3 -m unittest discover -s tools/release -p 'test_*.py' -v
+  # The flow archive (issue #1773) replays archived events through the flow
+  # console built from this checkout, so it needs Go; AI_SDLC_REQUIRE_GO makes
+  # a missing toolchain a failure instead of a skip.
+  flow-archive-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: runtime/k8s/go.mod
+          cache-dependency-path: runtime/k8s/go.sum
+      - name: Install pinned test dependencies
+        run: |
+          python3 -m venv "$RUNNER_TEMP/flow-archive-venv"
+          "$RUNNER_TEMP/flow-archive-venv/bin/pip" install -r tools/quality-requirements.txt
+          echo "$RUNNER_TEMP/flow-archive-venv/bin" >> "$GITHUB_PATH"
+      - name: Test the flow archive against the flow console
+        env:
+          AI_SDLC_REQUIRE_GO: "1"
+        run: python3 -m unittest discover -s tools -p test_flow_archive.py -v
   contract-tests:
     runs-on: ubuntu-latest
     # internal/execution holds most of the suite (real expiry and recovery
-    # waits); its tests are split into deterministic shards, each with its
-    # own disposable database. Shard 0 runs every other package, the build,
-    # vet and the portable contract validation.
+    # waits); its tests are split into deterministic slices sized by the
+    # committed timing table, each with its own disposable database. Every
+    # shard runs an execution slice, so the slack in the package shards (0:
+    # all remaining packages plus the build, vet and portable contract
+    # validation; storage: store and podtransport) absorbs execution load.
     timeout-minutes: 55
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1, 2, 3, 4]
-    services:
-      postgres:
-        image: postgres:17-alpine
-        env:
-          POSTGRES_USER: postgres
-          POSTGRES_PASSWORD: local-ci-only
-          POSTGRES_DB: ai_sdlc_test
-        ports: ['5432:5432']
-        options: >-
-          --health-cmd "pg_isready -U postgres"
-          --health-interval 5s --health-timeout 5s --health-retries 10
+        shard: [0, storage, 1, 2, 3, 4, 5]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: actions/setup-go@802e89cd7394b98352d79117a8b463bbfc2fdacf
+      - name: Route Docker Hub pulls through mirror.gcr.io (issue #1175)
+        run: python3 tools/ci_docker_hub_mirror.py
+      # A step, not a services: container, so the pull uses the mirror, the
+      # Docker Hub fallback and a bounded retry (issue #1175).
+      - name: Start the disposable PostgreSQL
+        run: python3 tools/ci_postgres_service.py
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: runtime/k8s/go.mod
           cache-dependency-path: runtime/k8s/go.sum
@@ -142,14 +190,19 @@ jobs:
           if [ "$SHARD" = 0 ]; then
             go build ./...
             go vet ./...
-            mapfile -t packages < <(go list ./... | grep -v '/internal/execution$')
-            go test -json -count=1 -p 1 -timeout=40m "${packages[@]}" | tee "$RUNNER_TEMP/runtime-tests.jsonl"
-          else
-            # Every top-level test lands in exactly one of shards 1-4.
-            tests="$(go test -list '.*' ./internal/execution | grep -E '^Test[A-Za-z0-9_]*$' | sort | awk -v n=4 -v s=$((SHARD - 1)) '(NR - 1) % n == s' | paste -sd'|')"
-            test -n "$tests"
-            go test -json -count=1 -timeout=40m -run "^(${tests})\$" ./internal/execution | tee "$RUNNER_TEMP/runtime-tests.jsonl"
+            # Measure the checkretry scanner once per run so a slowdown on the 8 MiB inputs is visible (#1398).
+            go test -run '^$' -bench '^BenchmarkScan(NoMatch|Match)$' -benchtime=1x ./internal/checkretry
           fi
+          go list ./... > "$RUNNER_TEMP/go-packages.txt"
+          go test -list '.*' ./internal/execution > "$RUNNER_TEMP/execution-tests.txt"
+          pattern="$(python3 ../../tools/execution_shards.py --shard "$SHARD" \
+            --go-list "$RUNNER_TEMP/go-packages.txt" < "$RUNNER_TEMP/execution-tests.txt")"
+          if [ "$SHARD" = 0 ] || [ "$SHARD" = storage ]; then
+            part="${SHARD/0/base}"
+            mapfile -t packages < <(python3 ../../tools/execution_shards.py --packages "$part" < "$RUNNER_TEMP/go-packages.txt")
+            go test -json -count=1 -p 1 -timeout=40m "${packages[@]}" | tee "$RUNNER_TEMP/runtime-tests.jsonl"
+          fi
+          go test -json -count=1 -timeout=40m -run "$pattern" ./internal/execution | tee -a "$RUNNER_TEMP/runtime-tests.jsonl"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
@@ -172,7 +225,7 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
       - run: node --test scripts/security-log.test.js scripts/flow-console-work.test.js scripts/flow-console-factory.test.js scripts/flow-console-progress.test.js
@@ -181,7 +234,7 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
           cache: npm

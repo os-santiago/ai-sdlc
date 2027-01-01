@@ -194,7 +194,15 @@ Every stop is fail-closed. The stage and diagnostic are shown in the row's
 label, next to its last bar, and in its events. Blocked or quarantined work
 also appears in "What is wrong now". The runtime does not start a second attempt by itself. To
 retry, remove the label, wait about 30 seconds (one intake poll) and add it
-again; the new label event becomes a fresh work item.
+again; the new label event becomes a fresh work item. When the earlier
+attempt left a pull request open (for example a merge stopped by
+`required-check-failed`), it stays open until the retry publishes its own
+pull request; the release manager then normally closes the earlier one with a
+comment that links the new one and deletes its ai-sdlc branch, leaving one
+open ai-sdlc pull request. It leaves the earlier one open when someone pushed
+to it or the new one was closed without merging; check the issue's pull
+requests then
+([retried publications](operations/merge-controller.md#retried-publications)).
 
 | You see | Meaning | What to do |
 |---|---|---|
@@ -202,9 +210,10 @@ again; the new label event becomes a fresh work item.
 | Admission `needs-clarification` | The issue does not meet the [issue format](try-it.md#issue-format), for example its criteria heading has no bullet list | Edit the issue; every edit is evaluated again. With [admission feedback](operations/admission-feedback.md) enabled, a comment on the issue names each problem |
 | The row stays queued before generation | The gateways have not benchmarked yet | Wait for the `model-benchmark` line in both gateways |
 | Gateways never benchmark (`model-benchmark-failed`, reason `model unavailable`; the gateway restarts) | The model endpoint is unreachable or refuses the gateway | Check the endpoint's allowlist or token. With the [local model service](../tools/local_model_service/README.md), a recreated kind node gets a new address, and the service must come from the same revision as the cluster |
+| Generation `generation-no-change` | The generator finished without proposing a change: it found nothing to edit for the criteria, or believes the change is already there | Make the criteria name an observable change (the behavior, endpoint or field and the result a test checks), then re-label. With [admission feedback](operations/admission-feedback.md#stop-feedback) enabled, a comment on the issue names this and every other terminal generation or verification stop |
 | `refused-candidate-failed` | The candidate's own new tests failed verification | Re-label. Without a generation toolchain (e.g. Python), the generator cannot run tests and sometimes miscomputes an expected value |
 | `refused-no-failing-test` | No new test fails on the old code | Make the criteria test new behavior. Avoid new top-level packages (Python). For a routine dependency upgrade, consider the opt-in [dependency maintenance rule](architecture/generic-inner-loop.md#dependency-maintenance) |
-| Review `request-changes` | The independent review rejected the change (after its repair, when repair is enabled and budget remains) | Re-label, or sharpen the criteria |
+| Review `request-changes` | The independent review rejected the change (after its repair, when repair is enabled and budget remains). Once no repair is left, admission feedback posts the `review-changes-requested` [stop comment](operations/admission-feedback.md#stop-feedback), and the flow console shows which criteria the review found unmet and the kinds of problems ([enumerated findings](operations/independent-review-controller.md#enumerated-findings)) | Re-label, or sharpen the criteria to cover the edge cases the findings name |
 | `...-helper-transport` | A transient pod-exec transport failure | Re-label |
 | `publication-quarantined` | A forge write's outcome is uncertain | The release manager observes GitHub and clears it itself when GitHub proves the write happened or did not (re-checked after 30 s, backing off to every 15 min). Other outcomes stay quarantined and need an operator ([publication reconciliation](operations/publication-reconciliation.md)) |
 | `merge-quarantined` | A merge's outcome is uncertain. Every later merge is blocked; publication and the release manager's readiness are not affected | The [merge reconciler](operations/merge-reconciliation.md) clears it by itself, about 2 minutes after the claim, when GitHub shows the pull request merged exactly as planned or still open and untouched; disabling merge does not clear it. If it stays (`ai_sdlc_quarantined{journal="merge"}` at 1), follow the [operator procedure](operations/merge-reconciliation.md#when-it-stays-quarantined-operator-procedure) |

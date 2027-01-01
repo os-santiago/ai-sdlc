@@ -5,7 +5,9 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/project"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/secretscan"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/syntaxgate"
 )
 
 // SCC's original termination (issue #1030). The launcher collapses every SCC
@@ -75,6 +77,22 @@ type SCCTermination struct {
 	// Tail is the sanitized last lines of SCC's stderr, "\n"-separated
 	// (at most MaxSCCTailLines lines and MaxSCCTailBytes bytes), or "".
 	Tail string
+	// SyntaxPath and SyntaxLine locate the first changed file the final
+	// syntax gate refused (issue #1831), for a syntax-refused exit only
+	// (candidate.SyntaxRefusedExitCode: 29, 30 or 31): a clean repository path (ValidSyntaxLocation) and its 1-based
+	// line (0 when the parser named none). SyntaxPath is "" otherwise.
+	SyntaxPath string
+	SyntaxLine int
+}
+
+// MaxSyntaxPathBytes bounds the termination record's syntax path.
+const MaxSyntaxPathBytes = 512
+
+// ValidSyntaxLocation reports a syntax location the record carries: a
+// clean repository path (project.CleanPath) of at most MaxSyntaxPathBytes
+// and a line within syntaxgate.MaxLine.
+func ValidSyntaxLocation(path string, line int) bool {
+	return len(path) <= MaxSyntaxPathBytes && project.CleanPath(path) == nil && line >= 0 && line <= syntaxgate.MaxLine
 }
 
 // SCCExitLabel is the label of an exit code; codes outside 0-255 are a wait
@@ -118,13 +136,19 @@ func FormatSCCTermination(t SCCTermination) []byte {
 		return nil
 	}
 	record := SCCTerminationSchema + " scc=" + t.Label + " runEnded=" + strconv.FormatBool(t.RunEnded)
+	if t.SyntaxPath != "" {
+		if !ValidSyntaxLocation(t.SyntaxPath, t.SyntaxLine) {
+			return nil
+		}
+		record += " syntax=" + t.SyntaxPath + ":" + strconv.Itoa(t.SyntaxLine)
+	}
 	if tail := SanitizeSCCTail(t.Tail); tail != "" {
 		record += "\n" + tail
 	}
 	return []byte(record)
 }
 
-var sccHeader = regexp.MustCompile(`^ai-sdlc\.scc-termination/v1 scc=([a-z0-9:A-Z-]+) runEnded=(true|false)$`)
+var sccHeader = regexp.MustCompile(`^ai-sdlc\.scc-termination/v1 scc=([a-z0-9:A-Z-]+) runEnded=(true|false)(?: syntax=([A-Za-z0-9._@+/-]+):(0|[1-9][0-9]{0,7}))?$`)
 
 // ParseSCCTermination accepts a worker container's termination message only
 // in exactly FormatSCCTermination's shape: a valid header and at most
@@ -141,6 +165,13 @@ func ParseSCCTermination(message string) (SCCTermination, bool) {
 		return SCCTermination{}, false
 	}
 	t := SCCTermination{Label: m[1], RunEnded: m[2] == "true"}
+	if m[3] != "" {
+		line, err := strconv.Atoi(m[4])
+		if err != nil || !ValidSyntaxLocation(m[3], line) {
+			return SCCTermination{}, false
+		}
+		t.SyntaxPath, t.SyntaxLine = m[3], line
+	}
 	if tail == "" {
 		if strings.Contains(message, "\n") {
 			return SCCTermination{}, false

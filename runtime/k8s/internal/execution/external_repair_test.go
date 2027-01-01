@@ -51,13 +51,19 @@ func enableExternalReviewGrants(t *testing.T, f execution.RepairFixtureForTest) 
 
 func deriveExternalChild(t *testing.T, f execution.RepairFixtureForTest, ttl time.Duration, mutate func(*execution.Command)) externalChild {
 	t.Helper()
+	return deriveExternalChildItems(t, f, ttl, mutate, []externalreview.Item{{Thread: "PRRT_fixture1", Path: externalAllowedPath, Line: 3, Text: "The assertion is vacuous."}})
+}
+
+// deriveExternalChildItems is deriveExternalChild for a round of the given
+// items: review threads, or the CI-failure check items of a check round.
+func deriveExternalChildItems(t *testing.T, f execution.RepairFixtureForTest, ttl time.Duration, mutate func(*execution.Command), items []externalreview.Item) externalChild {
+	t.Helper()
 	ctx := context.Background()
 	enableExternalReviewGrants(t, f)
 	var sourceTree, startTree string
 	if e := f.Admin.Pool.QueryRow(`SELECT source_tree_sha256,candidate_tree_sha256 FROM execution_candidates WHERE request_id=$1`, f.Command.ID()).Scan(&sourceTree, &startTree); e != nil {
 		t.Fatal(e)
 	}
-	items := []externalreview.Item{{Thread: "PRRT_fixture1", Path: externalAllowedPath, Line: 3, Text: "The assertion is vacuous."}}
 	digest, e := externalreview.FeedbackDigest(items)
 	if e != nil {
 		t.Fatal(e)
@@ -330,14 +336,14 @@ func TestExternalRepairChildRunsOnItsOwnAllowance(t *testing.T) {
 		t.Fatal(e)
 	}
 	rejected := execution.RejectRepairReviewForTest(t, f, verificationID)
-	next, e := f.Verifier.NextRepairFeedback(ctx)
+	next, e := f.Verifier.NextRepairFeedback(ctx, f.Policy.Repository)
 	if e != nil || next == rejected.ID || next != f.Review.ID {
 		t.Fatal("external rejection entered the review repair queue", next, e)
 	}
 	if _, e = f.Admin.Pool.Exec(`INSERT INTO review_repair_handoffs(review_id,work_item_uuid,outcome) VALUES($1,$2,'not-authorized')`, f.Review.ID, f.Command.WorkItemID); e != nil {
 		t.Fatal(e)
 	}
-	if next, e = f.Verifier.NextRepairFeedback(ctx); e != nil || next != "" {
+	if next, e = f.Verifier.NextRepairFeedback(ctx, f.Policy.Repository); e != nil || next != "" {
 		t.Fatal("external rejection selected for review repair", next, e)
 	}
 	var work string
@@ -480,7 +486,7 @@ func TestExternalRepairLedgerConstraints(t *testing.T) {
 	for name, statement := range map[string]string{
 		"second child of the round": `INSERT INTO external_repair_executions(child_request_id,round_id,work_item_uuid,start_candidate_id,child_allocation_id,attempt,handoff_digest,child_payload,expires_at)
  SELECT 'execution-'||repeat('f',64),round_id,work_item_uuid,start_candidate_id,gen_random_uuid(),3,handoff_digest,child_payload,expires_at FROM external_repair_executions`,
-		"attempt out of range": `UPDATE external_repair_executions SET attempt=6`,
+		"attempt out of range": `UPDATE external_repair_executions SET attempt=7`,
 		"second live allowance": `INSERT INTO external_repair_model_budgets(allocation_id,work_item_uuid,max_calls,max_input_bytes,max_output_bytes,response_limit,expires_at)
  SELECT child_allocation_id,work_item_uuid,1,1,1,1,expires_at FROM external_repair_executions`,
 		"allowance over bound":  `UPDATE external_repair_model_budgets SET max_calls=65`,
@@ -489,6 +495,18 @@ func TestExternalRepairLedgerConstraints(t *testing.T) {
 		if _, e := f.Admin.Pool.Exec(statement); e == nil {
 			t.Fatal("constraint missing:", name)
 		}
+	}
+	// The last external round after two per-kind repairs (attempt 6, issue
+	// #1876) is admitted.
+	tx, e := f.Admin.Pool.Begin()
+	if e != nil {
+		t.Fatal(e)
+	}
+	if _, e = tx.Exec(`UPDATE external_repair_executions SET attempt=6`); e != nil {
+		t.Fatal("attempt 6 refused", e)
+	}
+	if e = tx.Rollback(); e != nil {
+		t.Fatal(e)
 	}
 	if _, e := f.Worker.Pool.Exec(`INSERT INTO external_repair_executions(child_request_id,round_id,work_item_uuid,start_candidate_id,child_allocation_id,attempt,handoff_digest,child_payload,expires_at)
  VALUES('execution-'||repeat('b',64),$1,$2,$3,gen_random_uuid(),3,repeat('a',64),'{}',clock_timestamp()+interval '1 hour')`, round, child.command.WorkItemID, f.Command.ID()); e == nil {

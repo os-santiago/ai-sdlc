@@ -46,17 +46,22 @@ import time
 import host_resources
 import install
 import install_config
+import install_options
 import project_install
 
 API_VERSION = 'ai-sdlc.io/quickstart/v1'
 KIND = 'Quickstart'
 DEFAULT_CLUSTER = 'ai-sdlc-eval'
-DEFAULT_ENVIRONMENT = 'ai-sdlc-production'
+DEFAULT_ENVIRONMENT = install_options.value('--environment')
 MINIMUM_PYTHON = (3, 11)
 CONSOLE_PORT = 8080
 # The documented placeholder of a manifest whose merge rule does not exist
 # yet (examples/ai-sdlc-sample.project.json); the first local run replaces it.
 RULESET_PLACEHOLDER = 1
+# Maintenance opens no GitHub connection, but the LocalInstallation schema
+# (tools/install_config.py) requires an OWNER/REPO repository string: this
+# explicit placeholder fills it and names no repository to serve.
+NO_REPOSITORY = 'ai-sdlc/no-repository'
 READY_CHECKS = ('kind-cluster', 'nodes', 'runtime-workloads', 'flow-console')
 TRIGGER_LABEL = 'ai-sdlc:shadow'
 MAX_BYTES = 16384
@@ -73,7 +78,8 @@ REQUIRED = ('apiVersion', 'kind', 'cluster', 'repository', 'profile')
 OPTIONAL = {'provider': str, 'githubAuth': str, 'images': str, 'release': str, 'modelUpstream': str,
             'modelCredentialFile': str, 'modelPreset': str, 'projectManifest': str, 'generateManifest': bool,
             'flowConsole': bool, 'workers': int, 'timeout': str, 'skipModelProbe': bool, 'recorded': dict,
-            'allowReleaseMismatch': bool, 'resolvedRevision': str, 'bridgeConfig': str, 'modelUrl': str}
+            'allowReleaseMismatch': bool, 'resolvedRevision': str, 'bridgeConfig': str, 'modelUrl': str,
+            'admissionFeedback': bool}
 PATHS = ('images', 'modelUpstream', 'modelCredentialFile', 'projectManifest', 'bridgeConfig')
 
 # Seams to the generators of the other epic items (#1113). Each is optional:
@@ -82,10 +88,10 @@ PATHS = ('images', 'modelUpstream', 'modelCredentialFile', 'projectManifest', 'b
 #   Q2: resolve_image_lock(revision_or_tag_or_None, include_console, output_dir[, include_delivery]) -> Path of images.lock.json
 #       (None: the installer checkout's own commit, the default without --images or --release)
 #   Q4: install_model_presets.write_preset(preset, output_dir) -> {'modelUpstream': Path, 'modelCredentialFile': Path or None, ...}
-#   Q5: install_init_manifest.write_proposal(repository, output) -> Path of the proposed manifest
+#   Q5: install_init_manifest.prepare_proposal(repository, output) -> writer returning the proposed path
 SEAMS = {'images': ('install_images*', 'resolve_image_lock'),
          'model': ('install_model_presets', 'write_preset'),
-         'manifest': ('install_init_manifest', 'write_proposal')}
+         'manifest': ('install_init_manifest', 'prepare_proposal')}
 
 
 def seam(name):
@@ -150,6 +156,10 @@ def missing_inputs(answers):
             ('profile', '--profile', 'pass --profile delivery, shadow or maintenance'),
             ('repository', '--repository', 'pass --repository OWNER/REPO'
              + (' that you administer' if answers.get('profile') == 'delivery' else ''))):
+        # Maintenance runs without GitHub access; delivery and shadow still
+        # need a target before any repository connection.
+        if key == 'repository' and answers.get('profile') == 'maintenance':
+            continue
         if not answers.get(key):
             checks.append(check(key, 'fail', key + '-missing', 'no ' + key + ' was given (' + flag + ')', remedy))
     if answers.get('profile') == 'delivery':
@@ -229,6 +239,9 @@ def validate(answers, allow_missing=False):
                                  or any(key in recorded and (type(recorded[key]) is not str or not recorded[key])
                                         for key in ('recordedAt', 'receipt'))):
         raise ValueError('Invalid recorded quickstart result')
+    if answers.get('repository') == NO_REPOSITORY and answers.get('profile') not in (None, 'maintenance'):
+        raise ValueError('repository ' + NO_REPOSITORY + ' is the maintenance placeholder; '
+                         'choose a real OWNER/REPO or the maintenance profile')
     if answers.get('profile') == 'delivery':
         if answers.get('repository') and not project_install.REPOSITORY.fullmatch(answers['repository']):
             raise ValueError('The delivery profile needs a lowercase OWNER/REPO that you administer')
@@ -238,9 +251,14 @@ def validate(answers, allow_missing=False):
         if answers.get('repository') and not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', answers['repository']):
             raise ValueError('repository must be OWNER/REPO')
         for key in ('modelUpstream', 'modelPreset', 'modelCredentialFile', 'projectManifest', 'generateManifest',
-                    'bridgeConfig', 'modelUrl'):
+                    'bridgeConfig', 'modelUrl', 'admissionFeedback'):
             if answers.get(key):
                 raise ValueError(key + ' requires the delivery profile')
+        # githubAuth gh-cli would hand the repository — a placeholder when it
+        # was not given — to the GitHub client; maintenance connects to none.
+        if answers['profile'] == 'maintenance' and answers.get('githubAuth', 'none') != 'none':
+            raise ValueError('The maintenance profile has no repository access: githubAuth must be none '
+                             '(choose the delivery or shadow profile to connect to GitHub)')
     return answers
 
 
@@ -281,6 +299,15 @@ def confirm(question, prompt=input):
     return prompt(question + ' [y/N]: ').strip().lower() in ('y', 'yes')
 
 
+def _applies(when, profile):
+    """Whether a registry entry default applies to a quickstart profile:
+    the delivery bundle, or a LocalInstallation field the profile turns on.
+    None: quickstart computes the default in its own code."""
+    if when is None:
+        return False
+    return profile == 'delivery' if when == install_options.DELIVERY_BUNDLE else PROFILES[profile].get(when) is True
+
+
 def collect(args, interactive, prompt=input):
     """The answers: quickstart.json, then flags (which must agree), then
     prompts for what is still missing (interactive only)."""
@@ -295,6 +322,11 @@ def collect(args, interactive, prompt=input):
             raise ValueError('Flag --%s conflicts with %s in the quickstart configuration; edit the file or drop the flag'
                              % (flag.replace('_', '-'), key))
         answers[key] = value
+    if getattr(args, 'no_admission_feedback', False):
+        if answers.get('admissionFeedback') is True:
+            raise ValueError('Flag --no-admission-feedback conflicts with admissionFeedback in the quickstart '
+                             'configuration; edit the file or drop the flag')
+        answers['admissionFeedback'] = False
     if interactive:
         if 'cluster' not in answers:
             answers['cluster'] = ask('Cluster name (a new kind cluster on this host)', DEFAULT_CLUSTER, prompt=prompt)
@@ -302,7 +334,7 @@ def collect(args, interactive, prompt=input):
             answers['profile'] = ask('Profile: delivery (issue to merged PR), shadow (watch only), maintenance (no repository access)',
                                      'delivery', list(PROFILES), prompt=prompt)
         delivery = answers['profile'] == 'delivery'
-        if 'repository' not in answers:
+        if 'repository' not in answers and answers['profile'] != 'maintenance':
             answers['repository'] = ask('GitHub repository OWNER/REPO' + (' you administer' if delivery else ''),
                                         None if delivery else 'os-santiago/ai-sdlc', prompt=prompt)
         if delivery and not (answers.get('modelUpstream') or answers.get('modelPreset')):
@@ -331,9 +363,15 @@ def collect(args, interactive, prompt=input):
             answers['images'] = str(Path(ask('Image lock (images.lock.json from tools/install_images.py --include-console)',
                                              prompt=prompt)).expanduser().resolve())
     profile = answers.get('profile')
-    if profile == 'delivery':
-        answers.setdefault('githubAuth', 'gh-cli')
-        answers.setdefault('flowConsole', True)
+    if profile == 'maintenance' and not answers.get('repository'):
+        answers['repository'] = NO_REPOSITORY
+    # The quickstart's own defaults, named and justified in the option
+    # registry (install_options.ENTRY_DEFAULTS): with the delivery profile,
+    # gh-cli, the flow console and admission feedback (an issue admission
+    # blocks gets a comment naming the fix, docs/operations/admission-feedback.md).
+    for default in install_options.entry_defaults(install_options.QUICKSTART):
+        if profile in PROFILES and _applies(default.when, profile):
+            answers.setdefault(install_options.BY_FLAG[default.flag].quickstart, default.value)
     # Missing required values are reported with the prerequisites
     # (missing_inputs); main validates strictly before any effect.
     return validate(answers, allow_missing=True)
@@ -704,10 +742,30 @@ def write_json(path, document):
     Path(output.name).replace(path)
 
 
-def materialize(answers, workdir, notes=None):
+def materialize(answers, workdir, notes=None, *, mark_outputs=False):
     """Run the optional generators and return the concrete input files.
     notes, when a list, receives the model preset's next steps (paths and
     flags only, never a credential value)."""
+    # Resolve matrix choices before claiming the workdir or invoking generators.
+    write_proposal = None
+    if answers.get('generateManifest'):
+        proposed = workdir / 'project-manifest.proposed.json'
+        review = proposed.with_name(proposed.name + '.review.md')
+        # Only a complete pair (manifest and its notes) counts as proposed. A
+        # manifest whose notes are gone may hold the user's edits: never
+        # regenerate over it.
+        if (proposed.exists() or proposed.is_symlink()) and not review.is_file():
+            raise ValueError('The proposed project manifest ' + str(proposed) + ' exists but its review notes ' + str(review)
+                             + ' are gone; it may hold your edits, so it is not regenerated. Restore the notes to use it, '
+                             'or remove the manifest to generate a new proposal')
+        if not proposed.is_file():
+            # A form already there may hold the operator's edits: keep it.
+            write_proposal = seam('manifest')(answers['repository'], output=proposed,
+                                              force=True, keep_existing_form=True)
+    if mark_outputs:
+        workdir.mkdir(parents=True, exist_ok=True)
+        write_json(workdir / MARKER, {'writtenBy': 'install.sh quickstart', 'files': list(OUTPUTS)})
+
     files = {key: Path(answers[key]) for key in PATHS if answers.get(key)}
     if checkout_images(answers):
         # The installer checkout's own commit (#1123): the resolver verifies it
@@ -756,21 +814,21 @@ def materialize(answers, workdir, notes=None):
         if generated.get('modelCredentialFile'):
             files['modelCredentialFile'] = Path(generated['modelCredentialFile'])
     if answers.get('generateManifest'):
-        proposed = workdir / 'project-manifest.proposed.json'
-        review = proposed.with_name(proposed.name + '.review.md')
-        # Only a complete pair (manifest and its notes) counts as proposed. A
-        # manifest whose notes are gone may hold the user's edits: never
-        # regenerate over it.
-        if (proposed.exists() or proposed.is_symlink()) and not review.is_file():
-            raise ValueError('The proposed project manifest ' + str(proposed) + ' exists but its review notes ' + str(review)
-                             + ' are gone; it may hold your edits, so it is not regenerated. Restore the notes to use it, '
-                             'or remove the manifest to generate a new proposal')
-        if not proposed.is_file():
-            proposed = Path(seam('manifest')(answers['repository'], output=proposed, force=True))
+        if write_proposal is not None:
+            proposed = Path(write_proposal())
             # A generated manifest is a proposal: stop so it is reviewed before
             # anything is installed; the rerun reuses the (edited) proposal.
-            raise ReviewStop('REVIEW BEFORE USE: review and edit the proposed project manifest ' + str(proposed)
-                             + ' (notes: ' + str(review) + ')', [proposed, review])
+            # The generator also proposes the target repository's issue form
+            # (#1340), which the operator commits there; quickstart never does.
+            form = proposed.with_name(proposed.name + '.issue-form.yml')
+            message = ('REVIEW BEFORE USE: review and edit the proposed project manifest ' + str(proposed)
+                       + ' (notes: ' + str(review) + ')')
+            reviewed = [proposed, review]
+            if form.is_file():
+                message += ('; commit the proposed issue form ' + str(form) + ' to ' + answers['repository']
+                            + ' as .github/ISSUE_TEMPLATE/ai-sdlc.yml (docs/bring-your-own-repository.md#issue-form)')
+                reviewed.append(form)
+            raise ReviewStop(message, reviewed)
         files['projectManifest'] = proposed
     files.setdefault('images', install.LOCAL / 'images.lock.json')
     return files
@@ -891,6 +949,8 @@ def cli_options(answers, files, command):
         options += ['--github-auth', answers['githubAuth']]
     if answers.get('flowConsole'):
         options.append('--flow-console')
+    if answers.get('admissionFeedback'):
+        options.append('--admission-feedback')
     if files.get('modelUpstream'):
         options += ['--model-upstream', str(files['modelUpstream'])]
         if answers.get('skipModelProbe'):
@@ -945,6 +1005,9 @@ def plan_summary(plan):
                  ('independentReviewEnabled', 'publicationEnabled', 'mergeEnabled', 'flowConsoleEnabled')),
              'images: ' + str(((plan.get('images') or {}).get('image') or {}).get('tag', 'committed lock')),
              'GitHub access: ' + str(plan.get('githubAuth'))]
+    if plan.get('publicationEnabled'):
+        lines.append('admission feedback: ' + ('on (a blocked issue gets a comment naming the fix)'
+                                               if plan.get('admissionFeedbackEnabled') else 'off'))
     if plan.get('modelUpstream'):
         lines.append('model upstream: ' + json.dumps(plan['modelUpstream'], sort_keys=True))
     budget = (plan.get('resourceBudget') or {}).get('estimate')
@@ -1058,10 +1121,10 @@ def parser():
     result.add_argument('--plan-only', action='store_true', help='Write the reviewed files into the working directory and show the plan; no cluster, container or GitHub change')
     result.add_argument('--open-console', action='store_true', help='After a healthy install, port-forward the console in the foreground')
     result.add_argument('--cluster')
-    result.add_argument('--repository', help='GitHub OWNER/REPO the installation serves')
+    result.add_argument('--repository', help='GitHub OWNER/REPO the installation serves (delivery and shadow; maintenance uses none)')
     result.add_argument('--profile', choices=list(PROFILES), help='delivery (issue to merged pull request), shadow or maintenance')
     result.add_argument('--provider', choices=['auto', 'docker', 'podman'])
-    result.add_argument('--github-auth', choices=['none', 'gh-cli'])
+    result.add_argument('--github-auth', choices=['none', 'gh-cli'], help='GitHub credential source (maintenance: none only)')
     result.add_argument('--images', type=Path, help='Reviewed images.lock.json (with console-images.json beside it for the console); default for delivery or the console: the verified images of this checkout\'s own commit')
     result.add_argument('--release', help='Release tag or full commit SHA whose signed image lock is resolved automatically (default: this checkout\'s own commit)')
     result.add_argument('--allow-release-mismatch', action='store_true', default=None, help='Install --release images even when the release is not the commit this installer checkout is at (warns instead of refusing)')
@@ -1073,6 +1136,7 @@ def parser():
     result.add_argument('--project-manifest', type=Path, help='Reviewed ai-sdlc.project/v1 manifest; quickstart installs a copy')
     result.add_argument('--generate-manifest', action='store_true', default=None, help='Propose a manifest from the repository (when available)')
     result.add_argument('--flow-console', action='store_true', default=None, help='Install the read-only flow console (default with delivery)')
+    result.add_argument('--no-admission-feedback', action='store_true', help='Delivery: do not comment on an issue that admission did not start (on by default; docs/operations/admission-feedback.md)')
     result.add_argument('--workers', type=int)
     result.add_argument('--timeout', help='Rollout timeout passed to local (default 10m)')
     result.add_argument('--skip-model-probe', action='store_true', default=None)
@@ -1114,11 +1178,9 @@ def main(argv, prompt=input, interactive=None):
     if not args.yes and not interactive and not args.plan_only:
         raise ValueError('Confirmation needed: rerun with --yes to install non-interactively (or --plan-only)')
 
-    workdir.mkdir(parents=True, exist_ok=True)
-    write_json(workdir / MARKER, {'writtenBy': 'install.sh quickstart', 'files': list(OUTPUTS)})
     model_notes = []
     try:
-        files = materialize(answers, workdir, notes=model_notes)
+        files = materialize(answers, workdir, notes=model_notes, mark_outputs=True)
     except ValueError as error:
         if not (checkout_images(answers) and hasattr(error, 'reason')):
             raise

@@ -24,6 +24,7 @@ const (
 	paramRepository   = "repository"
 	paramRevision     = "revision"
 	paramModule       = "module"
+	paramPath         = "path"
 	paramBaseImage    = "base-image"
 	paramRegistry     = "registry-address"
 	resultCommit      = "commit"
@@ -52,7 +53,12 @@ type ImageRequest struct {
 	RunID      string
 	Repository string
 	Revision   string
-	Module     string
+	// Module names the image repository (a DNS label).
+	Module string
+	// Path is the module directory the pipeline builds: a tekton.modules
+	// key, "." for a root module (project.DeliveryModule.Source). Empty:
+	// Module.
+	Path string
 	// BaseImage is the manifest's runtime base, pinned by digest in Registry.
 	BaseImage string
 	// Registry is the pinned delivery registry (host:port, cluster DNS, for
@@ -75,9 +81,17 @@ func PipelineRunName(runID string) string {
 	return "delivery-" + strings.TrimPrefix(runID, "delivery-")[:24]
 }
 
+// directory is the module directory the pipeline builds.
+func (r ImageRequest) directory() string {
+	if r.Path != "" {
+		return r.Path
+	}
+	return r.Module
+}
+
 func (r ImageRequest) validate() error {
 	if !dnsLabel.MatchString(r.Name) || len(r.Name) > 40 || !strings.HasPrefix(r.RunID, "delivery-") || !repoPattern.MatchString(r.Repository) ||
-		!sha40.MatchString(r.Revision) || !dnsLabel.MatchString(r.Module) || r.Registry == "" || !strings.HasPrefix(r.BaseImage, r.Registry+"/") ||
+		!sha40.MatchString(r.Revision) || !dnsLabel.MatchString(r.Module) || !project.TektonTargetPath(r.directory(), true) || r.Registry == "" || !strings.HasPrefix(r.BaseImage, r.Registry+"/") ||
 		!strings.Contains(r.BaseImage, "@sha256:") || !r.validAddress() || !executor.ValidRuntimeClass(r.RuntimeClass) {
 		return ErrPipeline
 	}
@@ -125,7 +139,7 @@ func (r ImageRequest) PipelineRun() (map[string]any, error) {
 		"spec": map[string]any{
 			"pipelineRef": map[string]any{"name": ImagePipeline},
 			"params": []any{param(paramRepository, r.Repository), param(paramRevision, r.Revision), param(paramModule, r.Module),
-				param(paramBaseImage, r.BaseImage), param(paramRegistry, r.RegistryAddress)},
+				param(paramPath, r.directory()), param(paramBaseImage, r.BaseImage), param(paramRegistry, r.RegistryAddress)},
 			"timeouts":        map[string]any{"pipeline": pipelineTimeout},
 			"taskRunTemplate": map[string]any{"serviceAccountName": tektontasks.ServiceAccount, "podTemplate": pod},
 			"taskRunSpecs":    []any{map[string]any{"pipelineTaskName": sandboxedTask, "podTemplate": sandboxed}},

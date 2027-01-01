@@ -39,7 +39,8 @@ func (c Collector) Poll(ctx context.Context, now time.Time) (int, error) {
 		// granted while the console runs): a verification refusal or stop
 		// published from a partial read may have lacked its stop record
 		// (verification_stops), so it carried the last-effect time and no
-		// decision; revise it instead of waiting for a restart. A read that is
+		// decision, and a failed review verdict its findings
+		// (review_findings); revise them instead of waiting for a restart. A read that is
 		// still partial never revises, so it can never downgrade a copy taken
 		// from a complete read. Every other event keeps its first-read content
 		// (see admissions in derive.go).
@@ -49,7 +50,9 @@ func (c Collector) Poll(ctx context.Context, now time.Time) (int, error) {
 	// waitedMs, a release closes it. Refresh them every poll so a page sees
 	// the current hold instead of its first copy (Publish keeps an id's
 	// first content), even after the capacity bound evicted it.
-	c.Hub.Refresh(events, intakeHold)
+	// A stranded publication's blocked event changes in place when its
+	// recorded reason changes (issue #1508).
+	c.Hub.Refresh(events, func(e flowevent.Event) bool { return intakeHold(e) || strandingEvent(e) })
 	added := c.Hub.Publish(events)
 	current := make(map[string]bool, len(events))
 	for _, e := range events {
@@ -70,9 +73,18 @@ func (c Collector) Poll(ctx context.Context, now time.Time) (int, error) {
 	return added, nil
 }
 
-// stopVerdict reports a verification refusal or stop: the events a stop
-// record (verification_stops) changes.
+// stopVerdict reports a verification refusal or stop, the events a stop
+// record (verification_stops) changes, a failed review verdict, whose
+// enumerated findings (review_findings, issue #1504) a partial read lacked,
+// and a failed repair decision, which a read without the repair lineage
+// (execution_repairs) could not name a spent repair budget (issue #1876).
 func stopVerdict(e flowevent.Event) bool {
+	if e.Step == "repair" && (e.Stage == "verification" || e.Stage == "review") {
+		return e.Kind == flowevent.KindFailed
+	}
+	if e.Stage == "review" {
+		return e.Step == "verdict" && e.Kind == flowevent.KindFailed
+	}
 	return e.Stage == "verification" && e.Step == "verdict" && (e.Kind == flowevent.KindFailed || e.Kind == flowevent.KindStoppedSafely)
 }
 

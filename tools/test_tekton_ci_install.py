@@ -610,7 +610,7 @@ class OpenShiftCatalogTests(unittest.TestCase):
     def test_openshift_administrators_and_ca_publishers(self):
         docs = self.render()
         runs = '\n'.join(v['expression'] for v in self.policy(docs, 'ai-sdlc-ci-pipelineruns')['spec']['validations'])
-        self.assertEqual(runs.count("g == 'system:cluster-admins'"), 5)
+        self.assertEqual(runs.count("g == 'system:cluster-admins'"), 7)
         for name, subject in (('ai-sdlc-ci-candidate-configmaps', 'object'), ('ai-sdlc-ci-candidate-configmap-deletes', 'oldObject')):
             conditions = {c['name']: c['expression'] for c in self.policy(docs, name)['spec']['matchConditions']}
             self.assertIn("'system:cluster-admins'", conditions['not-cluster-admin'])
@@ -641,18 +641,18 @@ class OpenShiftCatalogTests(unittest.TestCase):
         def render(**options):
             return tekton.openshift_ci_files(committed_texts(), **options)['admission-policy.yaml']
         default = render()
-        self.assertEqual(counts(default, 'system:cluster-admins'), (5, 2))
+        self.assertEqual(counts(default, 'system:cluster-admins'), (7, 2))
         self.assertEqual(counts(default, 'ai-sdlc-admins'), (0, 0), 'no extra Group unless selected')
         self.assertEqual(default, render(admin_groups=[]))
         selected = render(admin_groups=['ai-sdlc-admins'])
-        self.assertEqual(counts(selected, 'system:cluster-admins'), (5, 0))
-        self.assertEqual(counts(selected, 'ai-sdlc-admins'), (5, 2))
+        self.assertEqual(counts(selected, 'system:cluster-admins'), (7, 0))
+        self.assertEqual(counts(selected, 'ai-sdlc-admins'), (7, 2))
         chosen = render(admin_groups=['platform-admins', 'ops.Admins_1'])
         self.assertEqual(counts(chosen, 'ai-sdlc-admins'), (0, 0))
-        self.assertEqual(counts(chosen, 'platform-admins')[0], 5)
-        self.assertEqual(counts(chosen, 'ops.Admins_1'), (5, 2))
+        self.assertEqual(counts(chosen, 'platform-admins')[0], 7)
+        self.assertEqual(counts(chosen, 'ops.Admins_1'), (7, 2))
         none = render(admin_groups=[])
-        self.assertEqual(counts(none, 'system:cluster-admins'), (5, 2))
+        self.assertEqual(counts(none, 'system:cluster-admins'), (7, 2))
         self.assertEqual(counts(none, 'ai-sdlc-admins'), (0, 0))
         self.assertEqual(tekton.openshift_admin_groups(), tekton.OPENSHIFT_ADMIN_GROUPS)
         plan = tekton.plan('openshift', admin_groups=['platform-admins'])
@@ -682,8 +682,8 @@ class OpenShiftCatalogTests(unittest.TestCase):
         self.assertNotIn(INSTALLER_USER, default)
         self.assertEqual(default, render(admin_users=[]))
         selected = render(admin_users=[INSTALLER_USER], admin_groups=['ai-sdlc-admins'])
-        self.assertEqual(selected.count(named), 7)
-        self.assertEqual(selected.count('(request.userInfo.groups.exists(g, ' + "g == 'system:masters'"), 5)
+        self.assertEqual(selected.count(named), 9)
+        self.assertEqual(selected.count('(request.userInfo.groups.exists(g, ' + "g == 'system:masters'"), 7)
         self.assertEqual(selected.count('!(request.userInfo.groups.exists(g, g in ['), 2)
         # Without it the groups are rendered exactly as before.
         self.assertEqual(selected.replace(' || ' + named + ')', '').replace('(request.userInfo.groups', 'request.userInfo.groups')
@@ -716,7 +716,7 @@ class OpenShiftCatalogTests(unittest.TestCase):
     def test_identity_rewrite_counts_and_spares_scripts(self):
         texts = committed_texts()
         texts['task-source-checkout.yaml'] += '\n---\n# extra\nsecurityContext:\n  runAsUser: 1000\n'
-        with self.assertRaisesRegex(ValueError, 'Expected 26 fixed identity'):
+        with self.assertRaisesRegex(ValueError, 'Expected 34 fixed identity'):
             tekton.openshift_ci_files(texts)
         script = 'steps:\n  - script: |\n      echo x\n      runAsUser: 5\n    securityContext:\n      runAsUser: 7\n'
         rewritten, count = tekton.openshift_manifests.without_fixed_identity(script)
@@ -823,14 +823,44 @@ class OpenShiftCatalogTests(unittest.TestCase):
         self.assertIn('./install.sh local --platform openshift --tekton-ci', plan['installer'])
 
 
+# #1394: the TektonConfig addon parameters of OpenShift Pipelines 1.17
+# (tektoncd/operator v0.74: no communityResolverTasks; the webhook refuses
+# unknown names) and the refusal of the templates installer set on 1.25.
+PARAMS_1_17 = [{'name': 'clusterTasks', 'value': 'true'}, {'name': 'communityClusterTasks', 'value': 'true'},
+               {'name': 'pipelineTemplates', 'value': 'true'}, {'name': 'resolverTasks', 'value': 'true'}]
+TEMPLATES_REFUSED = ('admission webhook "validation.webhook.pipeline.tekton.dev" denied the request: validation failed: '
+                     'resolver params requires "enable-api-fields" feature gate to be "alpha" or "beta" but it is "stable"')
+
+
+def tekton_config_item(params, blocked):
+    """TektonConfig config: not Ready while the templates addon is blocked."""
+    templates_on = {'name': 'pipelineTemplates', 'value': 'false'} not in (params or [])
+    item = {'kind': 'TektonConfig', 'metadata': {'name': 'config', 'resourceVersion': '7'},
+            'status': {'conditions': [{'type': 'Ready', 'status': 'False' if blocked and templates_on else 'True'}]}}
+    if params is not None:
+        item['spec'] = {'addon': {'params': params}}
+    return item
+
+
+def installer_sets(blocked, message=TEMPLATES_REFUSED):
+    sets = [{'metadata': {'name': 'pipeline-main-static-abcde'}, 'status': {'conditions': [{'type': 'Ready', 'status': 'True'}]}}]
+    if blocked:
+        sets.append({'metadata': {'name': 'addon-custom-pipelinestemplate-x7k2p'},
+                     'status': {'conditions': [{'type': 'Ready', 'status': 'False', 'message': message}]}})
+    return json.dumps({'items': sets})
+
+
 class OpenShiftPipelinesPreflightTests(unittest.TestCase):
-    def preflight(self, ready=1, established='True', flags=None, missing=(), unserved=(), version='v0.68.2'):
+    def preflight(self, ready=1, established='True', flags=None, missing=(), unserved=(), version='v0.68.2',
+                  addon=None, blocked=False):
         lock = {'customResourceDefinitions': ['pipelineruns.tekton.dev', 'tasks.tekton.dev']}
         config = tekton.configuration()[0]
 
         def run(command, **kwargs):
             self.assertEqual(command[1], 'get', 'the preflight only reads')
             kind, name = command[2], command[3]
+            if kind == tekton.TEKTON_INSTALLER_SET:
+                return completed(installer_sets(blocked))
             if name in missing:
                 return completed('')
             if kind == 'customresourcedefinition':
@@ -841,6 +871,8 @@ class OpenShiftPipelinesPreflightTests(unittest.TestCase):
                 return completed(json.dumps({'spec': {'replicas': 1}, 'status': {'readyReplicas': ready}}))
             if name == 'pipelines-info':
                 return completed(json.dumps({'data': {'version': version}}))
+            if kind == tekton.TEKTON_CONFIG:
+                return completed(json.dumps(tekton_config_item(addon, blocked)))
             data = dict(tekton.openshift_configuration(config)['openshift-pipelines/' + name])
             data.update((flags or {}).get(name, {}))
             return completed(json.dumps({'data': data}))
@@ -856,13 +888,22 @@ class OpenShiftPipelinesPreflightTests(unittest.TestCase):
                  {'missing': ('feature-flags',)}, {'flags': {'feature-flags': {'disable-inline-spec': 'pipeline'}}},
                  {'flags': {'resolvers-feature-flags': {'enable-hub-resolver': 'true'}}},
                  {'unserved': ('tasks.tekton.dev',)}, {'version': 'v0.59.3'}, {'missing': ('pipelines-info',)},
-                 {'version': 'devel'})
+                 {'version': 'devel'}, {'addon': PARAMS_1_17, 'blocked': True}, {'addon': None, 'blocked': True})
         for case, expected in zip(cases, ('deployment', 'CRD', 'tekton-pipelines-webhook', 'feature-flags',
                                           'disable-inline-spec', 'enable-hub-resolver', 'tasks.tekton.dev does not serve v1',
                                           r'Tekton Pipelines version v0.59.3 \(needs v0.65 or later\)',
-                                          'Tekton Pipelines version unknown', 'Tekton Pipelines version devel')):
+                                          'Tekton Pipelines version unknown', 'Tekton Pipelines version devel',
+                                          r'configuration TektonConfig config addon \(pipelineTemplates\)',
+                                          r'configuration TektonConfig config addon \(pipelineTemplates\)')):
             with self.subTest(case=case), self.assertRaisesRegex(ValueError, expected):
                 self.preflight(**case)
+
+    def test_the_templates_addon_is_no_gap_unless_it_blocks_tekton_config(self):
+        # M1: on 1.24, where the templates install, the addon is informational.
+        for case in ({'addon': PARAMS_1_17}, {'addon': None}, {'missing': ('config',)},
+                     {'addon': tekton.openshift_addon_params(PARAMS_1_17), 'blocked': True}):
+            with self.subTest(case=case):
+                self.assertTrue(self.preflight(**case)['hardenedConfiguration'])
 
 
 
@@ -875,8 +916,11 @@ class FakeCluster:
     """kubectl for an OpenShift cluster whose OpenShift Pipelines operator
     is installed; records every command, apply and patch."""
 
-    def __init__(self, ready=1, flags=None, tekton_config=True, reconcile=True, version='v0.68.2', nodes='node/worker-0'):
+    def __init__(self, ready=1, flags=None, tekton_config=True, reconcile=True, version='v0.68.2', nodes='node/worker-0',
+                 addon=None, blocked=False, stuck=False):
         self.calls, self.applied, self.dry_runs, self.patches = [], [], 0, []
+        # stuck: TektonConfig stays Ready False after any patch.
+        self.stuck = stuck
         self.ready, self.tekton_config, self.reconcile, self.nodes = ready, tekton_config, reconcile, nodes
         self.runtime_classes = {'kata', 'ai-sdlc-offline'}
         self.version = version
@@ -884,6 +928,9 @@ class FakeCluster:
                      for name, data in tekton.openshift_configuration(tekton.configuration()[0]).items()}
         for name, data in (flags or {}).items():
             self.data[name].update(data)
+        # TektonConfig spec.addon.params (None: absent), and whether the
+        # templates installer set is refused (#1394) while the addon is on.
+        self.addon, self.blocked = addon, blocked
 
     def names(self, kind):
         return '\n'.join(kind.split('.')[0] + '.tekton.dev/' + i['metadata']['name']
@@ -895,6 +942,9 @@ class FakeCluster:
         verb = argv[0]
         if verb == 'get':
             kind, name = argv[1], argv[2]
+            if kind == tekton.TEKTON_INSTALLER_SET:
+                templates_on = {'name': 'pipelineTemplates', 'value': 'false'} not in (self.addon or [])
+                return completed(installer_sets(self.blocked and templates_on))
             if kind == 'customresourcedefinition':
                 return completed(json.dumps({'spec': {'versions': [{'name': 'v1', 'served': True}]},
                                              'status': {'conditions': [{'type': 'Established', 'status': 'True'}]}}))
@@ -909,7 +959,14 @@ class FakeCluster:
             if kind == 'nodes':
                 return completed(self.nodes)
             if kind == tekton.TEKTON_CONFIG:
-                return completed(tekton.TEKTON_CONFIG + '/config' if self.tekton_config else '')
+                if not self.tekton_config:
+                    return completed('')
+                if argv[-1] == 'json':
+                    item = tekton_config_item(self.addon, self.blocked)
+                    if self.stuck:
+                        item['status']['conditions'][0]['status'] = 'False'
+                    return completed(json.dumps(item))
+                return completed(tekton.TEKTON_CONFIG + '/config')
             if kind in ('pipeline.tekton.dev', 'task.tekton.dev'):
                 return completed(self.names(kind))
             return completed('')
@@ -924,9 +981,16 @@ class FakeCluster:
         if verb == 'patch':
             patch = json.loads(argv[argv.index('-p') + 1])
             self.patches.append(patch)
+            if (patch.get('metadata') or {}).get('resourceVersion', '7') != '7':
+                return SimpleNamespace(stdout='', returncode=1, stderr=(
+                    'Error from server (Conflict): Operation cannot be fulfilled on tektonconfigs.operator.tekton.dev '
+                    '"config": the object has been modified; please apply your changes to the latest version and try again'))
             if self.reconcile:
                 for name, value in patch['spec']['pipeline']['options']['configMaps'].items():
                     self.data[name].update(value['data'])
+            if 'addon' in patch['spec']:
+                # A merge patch replaces the list wholesale.
+                self.addon = patch['spec']['addon']['params']
             return completed()
         return completed('')
 
@@ -984,6 +1048,123 @@ class OpenShiftConfigurationTests(unittest.TestCase):
         self.assertIn('deployment openshift-pipelines/tekton-pipelines-controller', str(raised.exception))
         self.assertNotIn('oc patch', str(raised.exception), 'an operator that is not ready is not fixed by a patch')
 
+    def test_the_patch_only_turns_off_pipeline_templates_and_keeps_every_other_param(self):
+        # #1394 (H1): read-modify-write of addon.params, a list a merge patch
+        # replaces wholesale. A 1.17 list keeps clusterTasks and
+        # communityClusterTasks (its webhook refuses unknown names).
+        self.assertEqual(tekton.openshift_addon_params(PARAMS_1_17),
+                         [{'name': 'clusterTasks', 'value': 'true'}, {'name': 'communityClusterTasks', 'value': 'true'},
+                          {'name': 'pipelineTemplates', 'value': 'false'}, {'name': 'resolverTasks', 'value': 'true'}])
+        self.assertEqual(PARAMS_1_17[2]['value'], 'true', 'the current list is not changed in place')
+        # Absent (or unknown, unreadable): only pipelineTemplates; the operator defaults the rest.
+        self.assertEqual(tekton.openshift_addon_params(None), [{'name': 'pipelineTemplates', 'value': 'false'}])
+        self.assertEqual(tekton.openshift_tekton_config_patch()['spec']['addon']['params'],
+                         [{'name': 'pipelineTemplates', 'value': 'false'}])
+        # Missing from a list: appended, the others kept in their order.
+        extra = [{'name': 'resolverStepActions', 'value': 'false'}, {'name': 'custom', 'value': 'x', 'note': 1}]
+        self.assertEqual(tekton.openshift_addon_params(extra), extra + [{'name': 'pipelineTemplates', 'value': 'false'}])
+        self.assertEqual(tekton.openshift_addon_params(tekton.openshift_addon_params(PARAMS_1_17)),
+                         tekton.openshift_addon_params(PARAMS_1_17))
+        command = tekton.tekton_config_command(addon=PARAMS_1_17)
+        self.assertEqual(json.loads(command.split(" -p '", 1)[1][:-1])['spec']['addon']['params'],
+                         tekton.openshift_addon_params(PARAMS_1_17))
+        self.assertIn('"addon":{"params":[{"name":"pipelineTemplates","value":"false"}]}', tekton.tekton_config_command())
+        self.assertIn('every other addon param is kept', tekton.TEKTON_CONFIG_WARNING)
+        self.assertFalse(hasattr(tekton, 'OPERATOR_ADDON_DEFAULTS'))
+
+    def test_the_templates_addon_is_a_gap_only_when_it_blocks_tekton_config(self):
+        # M1: on, but installing (1.24): no gap, hardened, no patch printed.
+        healthy = FakeCluster(addon=PARAMS_1_17)
+        self.assertEqual(tekton.openshift_pipelines_gaps(healthy, ['kubectl']), [])
+        self.assertTrue(tekton.observe_openshift(healthy, ['kubectl'])['hardenedConfiguration'])
+        tekton.openshift_pipelines_preflight(healthy, ['kubectl'])
+        # Blocked (1.25 with enable-api-fields stable): named, with the command
+        # for the TektonConfig's own list.
+        blocked = FakeCluster(addon=PARAMS_1_17, blocked=True)
+        self.assertEqual(tekton.openshift_pipelines_gaps(blocked, ['kubectl']),
+                         ['configuration TektonConfig config addon (pipelineTemplates)'])
+        with self.assertRaises(ValueError) as raised:
+            tekton.openshift_pipelines_preflight(blocked, ['kubectl'])
+        self.assertIn('configuration TektonConfig config addon (pipelineTemplates)', str(raised.exception))
+        self.assertIn(tekton.tekton_config_command(addon=PARAMS_1_17), str(raised.exception))
+        self.assertIn('{"name":"clusterTasks","value":"true"}', str(raised.exception))
+        # A templates installer set that is still installing is not blocked.
+        run = lambda command, **kwargs: (completed(installer_sets(True, 'reconcile again and proceed'))
+                                         if command[2] == tekton.TEKTON_INSTALLER_SET else blocked(command, **kwargs))
+        self.assertFalse(tekton.templates_addon_failing(run, ['kubectl'], tekton_config_item(PARAMS_1_17, True)))
+        # An identity that cannot list installer sets never sees it.
+        forbidden = lambda command, **kwargs: (completed('', 1) if command[2] == tekton.TEKTON_INSTALLER_SET
+                                               else blocked(command, **kwargs))
+        self.assertEqual(tekton.openshift_pipelines_gaps(forbidden, ['kubectl']), [])
+
+    def test_configure_patches_with_the_read_resource_version_so_a_concurrent_edit_conflicts(self):
+        # L-B: the addon list comes from the read; a change after it is refused.
+        cluster = FakeCluster(addon=PARAMS_1_17, blocked=True)
+
+        def stale(command, **kwargs):
+            result = cluster(command, **kwargs)
+            if command[1:3] == ['get', tekton.TEKTON_CONFIG] and command[-1] == 'json' and result.stdout:
+                item = json.loads(result.stdout)
+                item['metadata']['resourceVersion'] = '6'
+                return completed(json.dumps(item))
+            return result
+
+        with self.assertRaisesRegex(ValueError, r'changed after it was read \(409 Conflict: .*the object has been modified.*rerun'):
+            tekton.configure_openshift_pipelines(stale, ['kubectl'], sleep=Mock())
+        self.assertEqual(cluster.patches[0]['metadata'], {'resourceVersion': '6'})
+        self.assertEqual(cluster.addon, PARAMS_1_17, 'the refused patch changed nothing')
+        self.assertNotIn('resourceVersion', tekton.tekton_config_command(addon=PARAMS_1_17))
+
+    def test_an_addon_patch_reports_tekton_config_readiness_without_claiming_it(self):
+        # The addon gap clears with spec; Ready comes from the operator.
+        cluster = FakeCluster(addon=PARAMS_1_17, blocked=True, stuck=True)
+        sleep = Mock()
+        self.assertEqual(tekton.configure_openshift_pipelines(cluster, ['kubectl'], sleep=sleep, attempts=3),
+                         {'patched': True, 'reconcileChecks': 3, 'tektonConfigReady': False})
+        self.assertEqual(sleep.call_count, 3, 'it kept checking the status within the attempts')
+        # A configuration-only patch does not wait for TektonConfig.
+        drifted = FakeCluster(flags={'feature-flags': {'coschedule': 'workspaces'}}, stuck=True)
+        self.assertEqual(tekton.configure_openshift_pipelines(drifted, ['kubectl'], sleep=Mock()),
+                         {'patched': True, 'reconcileChecks': 1})
+
+    def test_a_refused_tekton_config_patch_names_a_conflict_only_for_a_conflict(self):
+        cases = (('Error from server (Conflict): Operation cannot be fulfilled on tektonconfigs.operator.tekton.dev '
+                  '"config": the object has been modified; please apply your changes to the latest version\x1b[31m',
+                  r'changed after it was read \(409 Conflict: Error from server \(Conflict\).*rerun'),
+                 ('Error from server (Forbidden): tektonconfigs.operator.tekton.dev "config" is forbidden\x07',
+                  r'Cannot patch TektonConfig "config" \(kubectl exit 1\): Error from server \(Forbidden\)'))
+        for stderr, expected in cases:
+            cluster = FakeCluster(addon=PARAMS_1_17, blocked=True)
+
+            def run(command, **kwargs):
+                if command[1] == 'patch':
+                    return SimpleNamespace(stdout='', returncode=1, stderr=stderr)
+                return cluster(command, **kwargs)
+
+            with self.subTest(stderr=stderr[:30]), self.assertRaises(ValueError) as raised:
+                tekton.configure_openshift_pipelines(run, ['kubectl'], sleep=Mock())
+            message = str(raised.exception)
+            self.assertRegex(message, expected)
+            self.assertNotIn('\x1b', message)
+            self.assertNotIn('\x07', message)
+            if 'Forbidden' in stderr:
+                self.assertNotIn('409', message)
+                self.assertNotIn('rerun', message)
+
+    def test_configure_closes_a_blocking_addon_with_the_current_list_once(self):
+        cluster = FakeCluster(addon=PARAMS_1_17, blocked=True)
+        self.assertEqual(tekton.configure_openshift_pipelines(cluster, ['kubectl'], sleep=Mock()),
+                         {'patched': True, 'reconcileChecks': 1, 'tektonConfigReady': True})
+        self.assertEqual(cluster.patches, [dict(tekton.openshift_tekton_config_patch(addon=PARAMS_1_17),
+                                                metadata={'resourceVersion': '7'})])
+        self.assertEqual(cluster.addon, tekton.openshift_addon_params(PARAMS_1_17))
+        self.assertEqual(tekton.configure_openshift_pipelines(cluster, ['kubectl'], sleep=Mock()), {'patched': False})
+        self.assertEqual(len(cluster.patches), 1)
+        # Another gap on a TektonConfig without addon.params: a single entry.
+        drifted = FakeCluster(flags={'feature-flags': {'coschedule': 'workspaces'}})
+        tekton.configure_openshift_pipelines(drifted, ['kubectl'], sleep=Mock())
+        self.assertEqual(drifted.patches[0]['spec']['addon'], {'params': [{'name': 'pipelineTemplates', 'value': 'false'}]})
+
     def test_configure_is_idempotent_and_only_patches_the_configuration(self):
         healthy = FakeCluster()
         self.assertEqual(tekton.configure_openshift_pipelines(healthy, ['kubectl'], sleep=Mock()), {'patched': False})
@@ -992,7 +1173,7 @@ class OpenShiftConfigurationTests(unittest.TestCase):
                                      'resolvers-feature-flags': {'enable-hub-resolver': 'true'}})
         result = tekton.configure_openshift_pipelines(drifted, ['kubectl'], sleep=Mock())
         self.assertEqual(result, {'patched': True, 'reconcileChecks': 1})
-        self.assertEqual(drifted.patches, [tekton.openshift_tekton_config_patch()])
+        self.assertEqual(drifted.patches, [dict(tekton.openshift_tekton_config_patch(), metadata={'resourceVersion': '7'})])
         # Again: nothing left to patch.
         self.assertEqual(tekton.configure_openshift_pipelines(drifted, ['kubectl'], sleep=Mock()), {'patched': False})
         self.assertEqual(len(drifted.patches), 1)
@@ -1061,7 +1242,7 @@ class OpenShiftInstallTests(unittest.TestCase):
         with patch.object(tekton.time, 'sleep'):
             report = self.install(cluster, configure=True)
         self.assertEqual(report['openshiftPipelinesConfiguration'], {'patched': True, 'reconcileChecks': 1})
-        self.assertEqual(cluster.patches, [tekton.openshift_tekton_config_patch()])
+        self.assertEqual(cluster.patches, [dict(tekton.openshift_tekton_config_patch(), metadata={'resourceVersion': '7'})])
         self.assertTrue(report['ready'])
 
     def test_placement_operator_user_and_repository_manager_follow_the_options(self):
@@ -1336,16 +1517,20 @@ class PrerequisiteTests(unittest.TestCase):
         self.assertEqual((cluster.reviews, cluster.sleeps), (1, []))
 
     def test_a_group_that_never_shows_is_refused_within_the_bounded_window(self):
+        # #1245: no review ever showed the Group, so the cluster does not
+        # resolve Group objects (external OIDC); the refusal is early, as
+        # openshift up's unseen bound.
         cluster = self.LaggingCluster([False])
         with self.assertRaisesRegex(ValueError, r'"alice" is in none of the administrator groups.*Nothing was changed\. '
                                                 r'Group ai-sdlc-admins lists "alice", but 3 consecutive reviews did not '
-                                                r'show it within 600 s.*external OIDC'):
+                                                r'show it within %d s.*external OIDC' % tekton.ADMIN_IDENTITY_UNSEEN_SECONDS):
             self.require(cluster)
-        self.assertLessEqual(sum(cluster.sleeps), tekton.ADMIN_IDENTITY_RETRY_SECONDS)
+        self.assertLessEqual(sum(cluster.sleeps), tekton.ADMIN_IDENTITY_UNSEEN_SECONDS)
         self.assertGreater(cluster.reviews, 2)
-        # Flapping until the deadline is refused too.
+        # A review that did show the Group keeps the full window: the
+        # cluster resolves Group objects, one instance may still be stale.
         cluster = self.LaggingCluster([False, True] * 100)
-        with self.assertRaisesRegex(ValueError, 'did not show it within 600 s'):
+        with self.assertRaisesRegex(ValueError, 'did not show it within %d s' % tekton.ADMIN_IDENTITY_RETRY_SECONDS):
             self.require(cluster)
         self.assertLessEqual(sum(cluster.sleeps), tekton.ADMIN_IDENTITY_RETRY_SECONDS)
 

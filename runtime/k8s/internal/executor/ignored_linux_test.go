@@ -19,7 +19,7 @@ const pruneSourceSHA = "0123456789abcdef0123456789abcdef01234567"
 // workspace (the view of build_test and the build check).
 func (f snapshotFixture) candidatePaths() []string {
 	f.t.Helper()
-	diff, err := generatortools.GitCandidate("/usr/bin/git", filepath.Join(f.parent, "git"), f.repo, filepath.Join(f.parent, "tmp"))(f.ctx)
+	diff, err := generatortools.GitCandidate("/usr/bin/git", filepath.Join(f.parent, "git"), f.repo, filepath.Join(f.parent, "tmp"), f.baseline)(f.ctx)
 	if err != nil {
 		f.t.Fatal(err)
 	}
@@ -89,7 +89,7 @@ func TestPruneIgnoredExportsWhatGitCandidateSees(t *testing.T) {
 	if got := f.candidatePaths(); strings.Join(got, ",") != strings.Join(want, ",") {
 		t.Fatal("GitCandidate view", got)
 	}
-	removed, err := pruneIgnored(f.ctx, f.parent)
+	removed, err := pruneIgnored(f.ctx, f.parent, f.baseline)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -108,7 +108,7 @@ func TestPruneIgnoredExportsWhatGitCandidateSees(t *testing.T) {
 		}
 	}
 	// A second prune finds nothing.
-	if removed, err := pruneIgnored(f.ctx, f.parent); err != nil || removed != 0 {
+	if removed, err := pruneIgnored(f.ctx, f.parent, f.baseline); err != nil || removed != 0 {
 		t.Fatal(removed, err)
 	}
 }
@@ -119,7 +119,7 @@ func TestPruneIgnoredKeepsDirectoriesWithCandidateFiles(t *testing.T) {
 	f := newSnapshotFixture(t, map[string]string{".gitignore": "*.class\n", "m/src/A.java": "class A {}\n"})
 	f.write("m/src/A.class", "x")
 	f.write("m/src/D.java", "class D {}\n")
-	if _, err := pruneIgnored(f.ctx, f.parent); err != nil {
+	if _, err := pruneIgnored(f.ctx, f.parent, f.baseline); err != nil {
 		t.Fatal(err)
 	}
 	f.equal(f.files(), map[string]string{"m/": "", "m/src/": "", "m/src/A.java": "class A {}\n", "m/src/D.java": "class D {}\n", ".gitignore": "*.class\n"})
@@ -136,18 +136,18 @@ func TestAlignExportLabelsACleanExitWhosePruneFailed(t *testing.T) {
 		}
 	}
 	ctx := context.Background()
-	if got := alignExport(ctx, broken, 0); got != UnbuiltFinalEditExitCode {
+	if got := alignExport(ctx, broken, 0, pruneSourceSHA); got != UnbuiltFinalEditExitCode {
 		t.Fatal("clean exit with a failed prune", got)
 	}
 	for _, code := range []int{StepBudgetExitCode, TimeBudgetExitCode, 23, ModelFailureExitCode, UnbuiltFinalEditExitCode, 1, 10, 124} {
-		if got := alignExport(ctx, broken, code); got != code {
+		if got := alignExport(ctx, broken, code, pruneSourceSHA); got != code {
 			t.Fatal(code, got)
 		}
 	}
 	f := newSnapshotFixture(t, map[string]string{".gitignore": "target/\n", "a.txt": "a\n"})
 	f.write("a.txt", "b\n")
 	f.write("target/out", "o\n")
-	if got := alignExport(f.ctx, f.parent, 0); got != 0 {
+	if got := alignExport(f.ctx, f.parent, 0, f.baseline); got != 0 {
 		t.Fatal("clean exit", got)
 	}
 	if _, err := os.Lstat(filepath.Join(f.repo, "target")); !os.IsNotExist(err) {
@@ -155,7 +155,7 @@ func TestAlignExportLabelsACleanExitWhosePruneFailed(t *testing.T) {
 	}
 	// A code the controller does not export is not pruned.
 	f.write("target/out", "o\n")
-	if got := alignExport(f.ctx, f.parent, 1); got != 1 {
+	if got := alignExport(f.ctx, f.parent, 1, f.baseline); got != 1 {
 		t.Fatal(got)
 	}
 	if _, err := os.Lstat(filepath.Join(f.repo, "target/out")); err != nil {

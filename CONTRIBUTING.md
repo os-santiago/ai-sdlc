@@ -4,6 +4,13 @@
 runtime. GitHub Actions runtime contributions are out of scope; see
 [DEPRECATION.md](DEPRECATION.md).
 
+## Beta testers
+
+Testing the `v0.2.0-beta.1` pre-release? Start with the
+[beta testing guide](docs/beta-testing.md), and report results with the
+beta feedback and beta bug issue forms. Report vulnerabilities privately as
+described in [SECURITY.md](SECURITY.md).
+
 ## Contribution path
 
 1. Open or reference a scoped issue.

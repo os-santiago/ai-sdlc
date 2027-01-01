@@ -4,7 +4,7 @@ The doctor inspects what `./install.sh local` recorded and what the cluster
 reports, and prints one JSON document of checks, each with a stable reason
 code and, when it is not ok, a remedy. It never changes the host or the
 cluster: every command passes a guard that admits only `kubectl get`, one
-argument-pinned `kubectl logs` of the intake, `kind get`, the container
+argument-pinned `kubectl logs` each of the intake and the worker, `kind get`, the container
 runtime's `info` and `stats`, one argument-pinned `inspect` of each of the
 cluster's own node containers' network addresses, and two argument-pinned
 egress probes (getent and curl) in those containers, and refuses any Secret, so no
@@ -62,6 +62,14 @@ INTAKE_DEPLOYMENT = 'ai-sdlc-intake'
 INTAKE_LOG_TAIL = 300
 INTAKE_LOG_READ = ('logs', '-n', install.NAMESPACE, '--tail=%d' % INTAKE_LOG_TAIL, '--timestamps',
                    'deployment/' + INTAKE_DEPLOYMENT)
+# The worker's own log, read for the repository-readiness check: the newest
+# lines of one fixed Deployment in the runtime namespace (the worker logs one
+# bounded line per readiness attempt: repository, base revision, result,
+# cause and test names, never a URL, credential or issue content).
+WORKER_DEPLOYMENT = 'ai-sdlc-worker'
+WORKER_LOG_TAIL = 1000
+WORKER_LOG_READ = ('logs', '-n', install.NAMESPACE, '--tail=%d' % WORKER_LOG_TAIL, '--timestamps',
+                   'deployment/' + WORKER_DEPLOYMENT)
 # A restarted model gateway's current log, read only to find the event it
 # writes once its startup benchmark passed (#1126): the beginning of the
 # model-gateway container of one runtime pod, never its content in a report.
@@ -97,7 +105,8 @@ def node_networks_read(provider, node):
 
 def readonly(run, kubectl_prefix, kind, provider, cluster=None):
     """run, restricted to read-only commands: kubectl get (never a Secret, a
-    raw API path or another cluster or identity), the pinned intake log read,
+    raw API path or another cluster or identity), the pinned intake and worker
+    log reads,
     the pinned beginning of one runtime pod's model-gateway log,
     kind get clusters and kind get nodes, the container runtime's info and
     stats, and, with cluster, the pinned network-address inspect of and the
@@ -106,7 +115,7 @@ def readonly(run, kubectl_prefix, kind, provider, cluster=None):
         args = [str(a) for a in args]
         if kubectl_prefix and args[:len(kubectl_prefix)] == [str(a) for a in kubectl_prefix]:
             rest = args[len(kubectl_prefix):]
-            if tuple(rest) == INTAKE_LOG_READ or (
+            if tuple(rest) in (INTAKE_LOG_READ, WORKER_LOG_READ) or (
                     len(rest) == 7 and rest[3].startswith('pod/') and GATEWAY_POD.fullmatch(rest[3][4:])
                     and tuple(rest) == gateway_log_read(rest[3][4:])):
                 kwargs.setdefault('timeout', COMMAND_TIMEOUT)
@@ -469,19 +478,33 @@ def gateway_configuration(deployments):
                 continue
             env = {v.get('name'): v.get('value') for v in container.get('env') or [] if 'value' in v}
             if 'AI_SDLC_MODEL_UPSTREAM_URL' not in env:
-                configured[name] = {'adapter': 'agent-cli'}
+                # A private CA flag is kept even without a URL (drift): any
+                # gateway declaring one skips the host probe (#1594).
+                configured[name] = dict({'adapter': 'agent-cli'},
+                                        **({'privateCA': True} if PRIVATE_CA_ENV in env else {}))
                 continue
             configured[name] = {'adapter': env.get('AI_SDLC_MODEL_ADAPTER'), 'url': env.get('AI_SDLC_MODEL_UPSTREAM_URL'),
                                 'model': env.get('AI_SDLC_MODEL_UPSTREAM_MODEL'),
                                 'seconds': env.get('AI_SDLC_MODEL_UPSTREAM_SECONDS'),
-                                'credential': CREDENTIAL_FILE_ENV in env}
+                                'directAnswers': env.get('AI_SDLC_MODEL_UPSTREAM_DIRECT_ANSWERS') == 'true',
+                                # omitSamplingParameters (#1603): the host probe sends what the gateways send.
+                                'omitSamplingParameters': env.get(OMIT_SAMPLING_ENV) == 'true',
+                                'credential': CREDENTIAL_FILE_ENV in env,
+                                # A private CA bundle (#1594) the doctor does not read.
+                                'privateCA': PRIVATE_CA_ENV in env}
     return configured
 
 
+PRIVATE_CA_ENV = 'AI_SDLC_MODEL_UPSTREAM_CA_FILE'
+OMIT_SAMPLING_ENV = 'AI_SDLC_MODEL_UPSTREAM_OMIT_SAMPLING'
+PRIVATE_CA = 'model-upstream-private-ca'
 TARGET_MISMATCH = 'model-upstream-target-mismatch'
 TARGET_UNSAFE = 'model-upstream-target-unsafe'
 SKIP_REMEDIES = {
     install_model_probe.CREDENTIAL_UNAVAILABLE: 'pass --model-credential-file to probe it from the host',
+    PRIVATE_CA: ('the gateways trust only the installation\'s private CA bundle (ConfigMap '
+                 'ai-sdlc-model-upstream-ca), which the doctor does not read, so a host probe would not test the same '
+                 'trust; the gateways\' startup benchmark checks the endpoint from the cluster'),
     TARGET_MISMATCH: ('the gateways call another url or model than the installation recorded; review the worker and '
                       'verifier Deployments, then ' + LOCAL_REMEDY),
     TARGET_UNSAFE: ('the gateways call an endpoint outside the reviewed forms (HTTPS to a DNS name, or plain HTTP to '
@@ -504,8 +527,17 @@ def host_probe(configured, credential_file, probe, read_credential, record=None)
     live Deployment, which someone able to patch it could redirect: it must
     be one of the reviewed endpoint forms (TARGET_UNSAFE otherwise), and the
     operator's credential is sent only when url and model also equal the
-    installation record (TARGET_MISMATCH otherwise)."""
-    upstreams = {(c['url'], c['model']): c for c in configured.values() if c.get('url')}
+    installation record (TARGET_MISMATCH otherwise). A private CA bundle,
+    recorded by the installation (modelUpstreamCA) or declared by ANY live
+    gateway, skips the probe before anything is read or sent: the host
+    would probe with its system trust, not the reviewed bundle, and a live
+    gateway missing the CA flag (drift) must not make it look public."""
+    if (record or {}).get('modelUpstreamCA') or any(c.get('privateCA') for c in configured.values()):
+        return {'status': 'skipped', 'reason': PRIVATE_CA}
+    # Gateways that share url and model but differ on omitSamplingParameters
+    # send different requests: one probe cannot stand for both (#1603).
+    upstreams = {(c['url'], c['model'], bool(c.get('omitSamplingParameters'))): c
+                 for c in configured.values() if c.get('url')}
     if not upstreams:
         return {'status': 'skipped', 'reason': 'model-upstream-not-configured'}
     if len(upstreams) != 1:
@@ -513,7 +545,11 @@ def host_probe(configured, credential_file, probe, read_credential, record=None)
     [upstream] = upstreams.values()
     seconds = upstream.get('seconds')
     target = {'url': upstream['url'], 'model': upstream['model'],
-              'seconds': int(seconds) if isinstance(seconds, str) and seconds.isdigit() else None}
+              'seconds': int(seconds) if isinstance(seconds, str) and seconds.isdigit() else None,
+              'directAnswers': bool(upstream.get('directAnswers'))}
+    if upstream.get('omitSamplingParameters'):
+        # The gateways never send temperature (#1603): neither does the probe.
+        target['omitSamplingParameters'] = True
     if not install_model_probe.safe_target(target['url']):
         return {'status': 'skipped', 'reason': TARGET_UNSAFE}
     credential = None
@@ -670,6 +706,138 @@ def intake_cursor_check(run, kubectl, deployments, kubeconfig, cluster):
                  + ' (docs/operations/intake-backoff.md)')
 
 
+READINESS_NAME = r'[A-Za-z0-9_.$#-]{1,100}'
+READINESS_LINE = re.compile(r'repository readiness ([A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}) ([0-9a-f]{40}): '
+                            r'(ready|repository-not-ready|retrying|error) attempt=([0-9]{1,2})/([0-9]{1,2})'
+                            r'(?: cause=([a-z-]{1,40}))?(?: effective=([a-z-]{1,40}))?(?: failingTests=([0-9]{1,6}))?'
+                            r'(?: flakyTests=([0-9]{1,6})(?: flaky=(' + READINESS_NAME + r'(?:,' + READINESS_NAME
+                            + r'){0,99}))?)?$')
+READINESS_DOCS = ' (docs/operations/repository-readiness.md)'
+READINESS_REMEDIES = {
+    'baseline-red': 'fix the failing build, build check or tests on the base branch',
+    'cache-incomplete': 'refill the CI dependency cache (docs/operations/dependency-cache.md; rerun the install or '
+                        'the fill)',
+    'verification-unrunnable': 'make the build run offline in the sandbox',
+}
+
+
+READINESS_INHERITED_LINE = re.compile(r'intake recorded issue #[0-9]{1,9}: readiness-inherited from base revision [0-9a-f]{40} '
+                                      r'\(base revision [0-9a-f]{40} is still checked\)$')
+
+
+def readiness_inherited_count(run, kubectl):
+    """How many issues the newest intake log lines recorded on inherited
+    readiness (readiness-inherited), or None when the log cannot be read.
+    The metric ai_sdlc_intake_readiness_inherited_total counts them over the
+    intake's lifetime; this is the doctor's recent window."""
+    try:
+        result = run(kubectl + list(INTAKE_LOG_READ), capture_output=True, check=False)
+    except (OSError, subprocess.SubprocessError):
+        # An optional count never hides the worker's readiness result.
+        return None
+    if result.returncode != 0:
+        return None
+    return sum(1 for line in result.stdout.splitlines() if READINESS_INHERITED_LINE.search(line.partition(' ')[2]))
+
+
+def recheck_command(kubeconfig, context):
+    """The readiness re-check, bound to this installation's kubeconfig and
+    context (the operator's default context may select another cluster)."""
+    return ('kubectl --kubeconfig ' + str(kubeconfig) + ' --context ' + context + ' -n ' + install.NAMESPACE
+            + ' exec deploy/' + INTAKE_DEPLOYMENT
+            + ' -- /component recheck-readiness --actor <you> --note "<why the cause is fixed>"')
+
+
+def repository_readiness_check(run, kubectl, deployments, kubeconfig, context):
+    """The newest repository readiness result, read from the worker's own
+    newest log lines (the doctor never execs into a pod or reads the
+    database). Shared with the installer's post-install report."""
+    item = deployments.get(WORKER_DEPLOYMENT)
+    if item is None:
+        return check('repository-readiness', 'warn', 'worker-not-installed', 'the worker Deployment is absent',
+                     LOCAL_REMEDY)
+    if not item.get('spec', {}).get('replicas', 1):
+        return check('repository-readiness', 'ok', 'worker-inactive', 'the worker is scaled to zero')
+    result = run(kubectl + list(WORKER_LOG_READ), capture_output=True, check=False)
+    if result.returncode != 0:
+        return check('repository-readiness', 'warn', 'worker-log-unavailable', 'the worker log could not be read',
+                     'check the worker pod with kubectl -n ' + install.NAMESPACE + ' get pods')
+    latest = None
+    for line in result.stdout.splitlines():
+        stamp, _, message = line.partition(' ')
+        match = READINESS_LINE.search(message)
+        if match:
+            latest = (stamp, match)
+    if latest is None:
+        return check('repository-readiness', 'ok', 'repository-readiness-unknown',
+                     'no repository readiness attempt in the last %d worker log lines (readiness does not apply to a '
+                     'manifest without a maven-build-test tool, or no attempt ran yet)' % WORKER_LOG_TAIL)
+    stamp, match = latest
+    repository, revision, result, attempt, attempts, cause, effective, failing, flaky_count, flaky = match.groups()
+    detail = {'repository': repository, 'baseRevision': revision, 'attempt': int(attempt), 'attempts': int(attempts),
+              'checkedAt': stamp}
+    inherited = readiness_inherited_count(run, kubectl) if INTAKE_DEPLOYMENT in deployments else None
+    if inherited:
+        # Issues recorded on an earlier base revision's ready result while
+        # their own base revision was checked (last INTAKE_LOG_TAIL lines).
+        detail.update(inheritedIssues=inherited, inheritedWindow='last %d intake log lines' % INTAKE_LOG_TAIL)
+    recheck = ', then re-check with: ' + recheck_command(kubeconfig, context) + READINESS_DOCS
+    if result == 'ready':
+        if flaky_count:
+            # Known-flaky tests are reported, never held on (issue #1339).
+            detail.update(flakyTests=flaky.split(',') if flaky else [], flakyTestCount=int(flaky_count))
+            return check('repository-readiness', 'warn', 'repository-ready-flaky-tests', detail,
+                         'the repository is ready; fix or quarantine the named flaky tests on the base branch (issues '
+                         'are not held on them, but a flaky failure in a candidate\'s runs can still refuse it)'
+                         + READINESS_DOCS)
+        return check('repository-readiness', 'ok', 'repository-ready', detail)
+    if result == 'repository-not-ready':
+        detail.update(cause=cause, failingTests=int(failing or 0))
+        if flaky:
+            detail['flakyTests'] = flaky.split(',')
+        elif flaky_count:
+            detail['flakyTests'] = []
+        if flaky_count:
+            detail['flakyTestCount'] = int(flaky_count)
+        remedy = READINESS_REMEDIES.get(cause, 'fix the cause on the base branch')
+        if cause == 'verification-unrunnable':
+            remedy += READINESS_DOCS
+        return check('repository-readiness', 'fail', 'repository-not-ready', detail, remedy + recheck)
+    detail['cause'] = cause
+    # A retry or an error that kept the base revision's earlier not-ready
+    # cause (its effective result): issues stay held under that cause.
+    held = ''
+    if effective:
+        detail['heldUnder'] = effective
+        held = ('; issues stay held under the previous cause %s until a result is recorded' % effective
+                + (' (it is re-checked automatically by time, within the bound)' if effective == 'cache-incomplete' else ''))
+    if result == 'retrying':
+        return check('repository-readiness', 'warn', 'repository-readiness-retrying', detail,
+                     'an infrastructure error; the worker retries with backoff' + held + '. If it persists, check '
+                     'Tekton CI (the tekton-ci check)' + recheck)
+    if effective:
+        return check('repository-readiness', 'fail', 'repository-readiness-error-held', detail,
+                     'every attempt failed for an infrastructure reason' + held + '; check Tekton CI (the tekton-ci '
+                     'check)' + recheck)
+    return check('repository-readiness', 'warn', 'repository-readiness-error', detail,
+                 'every attempt failed for an infrastructure reason, so issues proceed with a warning; check Tekton '
+                 'CI (the tekton-ci check)' + recheck)
+
+
+def installed_repository_readiness(run, kubectl, kubeconfig, context):
+    """The repository-readiness check for the installer's post-install
+    report: the same read-only check through the same guard; any read error is
+    a warning, never a failure of the install."""
+    guarded = readonly(run, kubectl, None, None)
+    try:
+        items = get_json(guarded, kubectl, 'deployments,statefulsets', '-n', install.NAMESPACE).get('items', [])
+        deployments = {i['metadata']['name']: i for i in items if i.get('kind', 'Deployment') == 'Deployment'}
+        return repository_readiness_check(guarded, kubectl, deployments, kubeconfig, context)
+    except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError) as error:
+        return check('repository-readiness', 'warn', 'check-error', failure_detail(error),
+                     'run ./install.sh doctor later')
+
+
 def egress_remedy(provider, nodes):
     if provider == 'podman':
         return ('restore the kind network\'s forwarding rules with: sudo podman network reload ' + ' '.join(nodes)
@@ -765,7 +933,8 @@ def not_checked(ids, why):
 
 
 CLUSTER_CHECKS = ('nodes', 'node-addresses', 'cluster-egress', 'runtime-workloads', 'runtime-images', 'model-upstream', 'flow-console', 'tekton-ci',
-                  'repository-manager', 'dependency-caches', 'delivery', 'production-url', 'intake-cursor')
+                  'repository-manager', 'dependency-caches', 'delivery', 'production-url', 'intake-cursor',
+                  'repository-readiness')
 
 
 def diagnose(cluster, state, cache, run=install.run, manifest=None, observe=host_resources.observe,
@@ -813,6 +982,8 @@ def diagnose(cluster, state, cache, run=install.run, manifest=None, observe=host
                 cluster_mib = install.cluster_memory(provider, binaries['kind'], cluster, env, guarded)
         return resources_check(record, observe({'containerStorage': storage, 'state': state}), cluster_mib)
     checks.append(attempt('host-resources', host))
+    if manifest is not None:
+        checks.append(verification_repair_check(manifest, record))
 
     if (record or {}).get('platform', 'kind') != 'kind':
         checks.append(check('kind-cluster', 'warn', 'platform-not-supported',
@@ -858,7 +1029,24 @@ def diagnose(cluster, state, cache, run=install.run, manifest=None, observe=host
     checks.append(attempt('production-url', production_url_check, guarded, kubectl, record, deployments, manifest,
                           cluster))
     checks.append(attempt('intake-cursor', intake_cursor_check, guarded, kubectl, deployments, kubeconfig, cluster))
+    checks.append(attempt('repository-readiness', repository_readiness_check, guarded, kubectl, deployments,
+                          kubeconfig, 'kind-' + cluster))
     return report(cluster, checks)
+
+
+def verification_repair_check(manifest, record):
+    """Whether verification repair can run for the installed project
+    manifest: it needs verification.result.junitPath, or every failing
+    candidate ends as no-test-report (#1867). Read from the manifest alone."""
+    detail = {'verificationRepairEnabled': bool((record or {}).get('verificationRepairEnabled'))}
+    warning = project_install.repair_disabled(manifest)
+    if warning:
+        return check('verification-repair', 'warn', 'verification-repair-no-test-report',
+                     dict(detail, reason=warning),
+                     'set verification.result.junitPath in the project manifest and reinstall it through reviewed '
+                     'configuration')
+    return check('verification-repair', 'ok', 'verification-repair-test-report',
+                 dict(detail, junitPath=manifest['verification']['result']['junitPath']))
 
 
 def cluster_check(run, binaries, provider, runtime_ready, cluster, kubeconfig, kubectl, ownership, env):
@@ -914,7 +1102,8 @@ def main(argv):
     parser = argparse.ArgumentParser(prog='install.sh doctor', description=__doc__.splitlines()[0])
     parser.add_argument('--cluster', default='ai-sdlc', help='The installed cluster to inspect (default ai-sdlc)')
     parser.add_argument('--project-manifest', type=Path,
-                        help='The installed project manifest, to tell whether a missing production link can be derived')
+                        help='The installed project manifest, to tell whether a missing production link can be derived '
+                             'and whether verification repair has the JUnit report it needs')
     parser.add_argument('--repository', help='The manifest repository (default: the installation report\'s)')
     parser.add_argument('--probe-model-upstream', action='store_true',
                         help='Also send one bounded completion request from this host to the model upstream the '

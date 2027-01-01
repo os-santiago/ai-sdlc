@@ -310,8 +310,11 @@ func TestFactoryClassifiesEveryCategory(t *testing.T) {
 			b.add(0, 0, "intake", "observed", C, "").add(time.Second, 0, "admission", "decision", F, "rejected", "decision", "rejected", "risk", "critical")
 		}, OutcomeFailed, "admission-refused", "rejected", "admission", "", nil, false},
 		{"admission needs a person", func(b *fb) {
-			b.add(0, 0, "intake", "observed", C, "").add(time.Second, 0, "admission", "decision", flowevent.KindBlocked, "needs-clarification", "decision", "needs-clarification")
+			b.add(0, 0, "intake", "observed", C, "").add(time.Second, 0, "admission", "decision", flowevent.KindBlocked, "needs-human", "decision", "needs-human")
 		}, OutcomeInProgress, CategoryInProgress, "", "admission", "blocked", nil, false},
+		{"admission awaits the author", func(b *fb) {
+			b.add(0, 0, "intake", "observed", C, "").add(time.Second, 0, "admission", "decision", flowevent.KindBlocked, "needs-clarification", "decision", "needs-clarification")
+		}, OutcomeFailed, "admission-refused", "needs-clarification", "admission", "", nil, false},
 		{"execution stopped", func(b *fb) {
 			b.admitted().stage(1, "execution", S, "worker-exit-22", "reason", "uncertain", "exitCode", "22")
 		}, OutcomeFailed, "generation-stopped", "worker-exit-22", "generation", "", nil, false},
@@ -322,6 +325,16 @@ func TestFactoryClassifiesEveryCategory(t *testing.T) {
 			b.admitted().stage(1, "execution", C, "").stage(1, "verification", C, "").stage(1, "review", C, "").stage(1, "publication", C, "").
 				stage(1, "merge", S, "revoked", "reason", "revoked")
 		}, OutcomeFailed, "merge-stopped", "revoked", "merge", "", nil, false},
+		{"stranded pull request superseded", func(b *fb) {
+			b.admitted().stage(1, "execution", C, "").stage(1, "verification", C, "").stage(1, "review", C, "").stage(1, "publication", C, "").
+				add(time.Minute, 1, "merge", "stranded", flowevent.KindBlocked, DiagnosticMergeStranded, "reason", "review-configuration").
+				add(time.Hour, 1, "merge", "superseded", S, DiagnosticMergeSuperseded, "reason", "review-configuration")
+		}, OutcomeFailed, "merge-stopped", DiagnosticMergeSuperseded, "merge", "", nil, false},
+		{"stranded supersession uncertain", func(b *fb) {
+			b.admitted().stage(1, "execution", C, "").stage(1, "verification", C, "").stage(1, "review", C, "").stage(1, "publication", C, "").
+				add(time.Minute, 1, "merge", "stranded", flowevent.KindBlocked, DiagnosticMergeStranded, "reason", "recipe").
+				add(time.Hour, 1, "merge", "superseded", S, DiagnosticMergeSupersessionUncertain, "reason", "recipe")
+		}, OutcomeFailed, "merge-stopped", DiagnosticMergeSupersessionUncertain, "merge", "", nil, false},
 		{"quarantined publication", func(b *fb) {
 			b.admitted().stage(1, "execution", C, "").stage(1, "verification", C, "").stage(1, "review", C, "").stage(1, "publication", S, "uncertain", "reason", "uncertain").
 				add(0, 1, "publication", "pull-request", flowevent.KindQuarantined, "unresolved-effect", "reason", "uncertain")
@@ -1093,7 +1106,7 @@ func TestFactoryBlocksBelongToTheirWorkItem(t *testing.T) {
 // A person needed at admission blocks the flow until work moves again.
 func TestFactoryLaneBlockEndsWithLaterWork(t *testing.T) {
 	b := newFB(t, 54).add(0, 0, "intake", "observed", flowevent.KindCompleted, "").
-		add(time.Second, 0, "admission", "decision", flowevent.KindBlocked, "needs-clarification", "decision", "needs-clarification")
+		add(time.Second, 0, "admission", "decision", flowevent.KindBlocked, "needs-human", "decision", "needs-human")
 	if f := classifyOne(t, b); f.State != "blocked" || f.Station != "admission" {
 		t.Fatalf("%+v", f)
 	}
@@ -1151,5 +1164,28 @@ func TestFactoryReplacedWorkItemsLateMergeIsADelivery(t *testing.T) {
 	f := doc.Flows[0]
 	if f.Outcome != OutcomeDelivered || f.Station != "merge" || doc.Yield.Delivered != 1 || doc.Lots.Count != 1 || len(doc.Lots.Deliveries) != 1 {
 		t.Fatalf("late merge of the replaced item %+v %+v", f, doc.Lots)
+	}
+}
+
+// Failure groups that tie on count, category and cause (unclassified stops at
+// two stations) are ordered by station, so every read gives the same bytes.
+func TestFactoryFailuresTieOnStation(t *testing.T) {
+	var events []flowevent.Event
+	for i, stage := range []string{"verification", "execution", "publication", "review"} {
+		b := newFB(t, 700+i)
+		b.admitted().stage(1, "execution", flowevent.KindCompleted, "").add(time.Minute, 1, stage, "probe", flowevent.KindFailed, "")
+		events = append(events, b.events...)
+	}
+	want := []string{"generation", "publication", "review", "verification"}
+	for run := 0; run < 50; run++ {
+		doc := Factory(events, Status{Source: "fixture"}, time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC))
+		if len(doc.Failures) != len(want) {
+			t.Fatalf("failures %+v", doc.Failures)
+		}
+		for i, f := range doc.Failures {
+			if f.Category != CategoryUnclassified || f.Cause != CauseUnknown || f.Count != 1 || f.Station != want[i] {
+				t.Fatalf("run %d: failures %+v", run, doc.Failures)
+			}
+		}
 	}
 }

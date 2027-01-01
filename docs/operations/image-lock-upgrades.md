@@ -192,6 +192,53 @@ Review the generated lock and evidence in a focused PR, retaining the workflow
 URL and source revision. Commit the reviewed lock to
 `runtime/k8s/deploy/local/images.lock.json` and its public publication record.
 
+### Third-party tool images of the Tekton CI catalog
+
+The CI catalog's own tool images are not part of this lock. Each is pinned by
+digest in its Task, and `tools/tekton_ci_install.py` (`ci_manifests`) refuses
+any `image:` without one. The image pipeline's tools are:
+
+| Step of `oci-image-append` | Image | Pin |
+|---|---|---|
+| `layer` | the catalog's Maven image (GNU tar) | digest, shared with the Maven tasks |
+| `push` | `gcr.io/go-containerregistry/crane` (debug, BusyBox shell) | digest |
+| `sbom` | `ghcr.io/anchore/syft:v1.58.0-debug-nonroot` | tag and multi-arch index digest |
+| `normalize` | the catalog's Python image (Python standard library only) | digest, shared with `dependency-overlay-claim` |
+| `attach` | `ghcr.io/oras-project/oras:v1.5.0` | tag and multi-arch index digest |
+
+GitHub Actions does not use this image. The `sbom` workflow and the
+`containers` images job install Syft with `tools/ci_install_syft.py`, the only
+Syft pin in `.github` (a release asset with its SHA-256, checked by
+`tools/check_syft_pins.py`). Its docstring describes how to move that pin.
+The CI pin and the Tekton pin are versioned separately.
+
+To move the syft or oras pin, take the index digest of the new release tag
+(`skopeo inspect --format '{{.Digest}}' docker://ghcr.io/anchore/syft:<v>-debug-nonroot`),
+replace tag and digest in `task-oci-image-append.yaml`, and check before
+merging:
+
+- syft: run the `sbom` and `normalize` steps' scripts over an OCI layout of a
+  delivered Quarkus image twice (the [delivery SBOM](tekton-ci.md#delivery-sbom)
+  section lists the environment). The two documents must be identical,
+  CycloneDX 1.5 with the image as `metadata.component`, with `pkg:maven` and
+  `pkg:rpm` counts close to the previous version's. The
+  `ai-sdlc:maven:coordinates` counts the normalize step logs (from Quarkus
+  fast-jar names, left as syft inferred them) must be close too: the
+  correction depends on syft's property names (`syft:package:foundBy`,
+  `syft:location:0:path`, `syft:metadata:virtualPath`,
+  `syft:metadata:-:groupID`). syft changes its
+  catalogers between releases, so a changed count is a review item, not
+  noise. Read the release notes for new network lookups and turn them off in
+  the step's environment.
+- oras: `oras attach --help`, `discover --help` and `manifest fetch --help`
+  still list every flag the step and `tools/delivery_registry.py` pass
+  (`--artifact-type`, `--annotation`, `--format go-template`, `--template`,
+  `--no-tty`, `--plain-http`, `--insecure`, `--registry-config`,
+  `login --password-stdin`), and an attach to an OCI layout (`--oci-layout`)
+  twice gives the same referrer digest.
+- `python3 -m unittest discover -s tools -p test_tekton_ci_pipeline.py` and
+  `-p test_delivery_registry_install.py` pass.
+
 ## Plan a transition before changing an installation
 
 The single entrypoint can compare two explicit, successful `containers` push

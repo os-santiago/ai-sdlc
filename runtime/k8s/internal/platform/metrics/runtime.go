@@ -14,13 +14,13 @@ var QueueStages = []string{"execution", "verification", "review", "publication",
 // Loops are the reconcilers that log a "stopped safely" line.
 var Loops = []string{
 	// worker
-	"candidate",
+	"candidate", "repository-readiness",
 	// verifier
 	"review", "verification", "publication-handoff", "repair-handoff",
 	// provenance verifier
 	"provenance", "promotion-dispatch",
 	// release manager
-	"publication", "merged-source-dispatch", "merge", "external-review", "admission-feedback", "terminal", "production-dispatch", "promotion", "planned-release-dispatch",
+	"publication", "merged-source-dispatch", "merge", "external-review", "ci-failure-repair", "admission-feedback", "stop-feedback", "readiness-feedback", "terminal", "production-dispatch", "promotion", "planned-release-dispatch",
 	// build controller
 	"build",
 	// deployer
@@ -47,15 +47,18 @@ const (
 	ModelStatusOther     = "status-other"     // any other non-200 status
 	ModelInvalidResponse = "invalid-response" // 200 with a refused body
 	ModelRejected        = "rejected"         // refused before any request
+	// The gateway answered 413: the request does not fit the upstream's
+	// request limit even with earlier tool results compacted (issue #1015).
+	ModelRequestTooLarge = "request-too-large"
 )
 
 // ModelOutcomes lists every model call outcome class.
-var ModelOutcomes = []string{ModelSuccess, ModelTimeout, ModelCanceled, ModelTransport, ModelStatus4xx, ModelStatus5xx, ModelStatusOther, ModelInvalidResponse, ModelRejected}
+var ModelOutcomes = []string{ModelSuccess, ModelTimeout, ModelCanceled, ModelTransport, ModelStatus4xx, ModelStatus5xx, ModelStatusOther, ModelInvalidResponse, ModelRejected, ModelRequestTooLarge}
 
 // DeliveryOutcomes are the results of one claimed publication or merge
 // attempt of the release manager. Quarantine is a standing state, not an
 // attempt, and is not counted.
-var DeliveryOutcomes = []string{"published", "publication-stopped", "merged", "merge-stopped", "required-check-failed"}
+var DeliveryOutcomes = []string{"published", "publication-stopped", "merged", "merge-stopped", "required-check-failed", "required-check-infra-retry", "non-required-check-infra-failure", "non-required-check-failed"}
 
 // ReconciliationEffects and ReconciliationOutcomes are the closed label sets of
 // one read-only reconciliation of an uncertain publication effect
@@ -109,17 +112,88 @@ var (
 		"1 while an unresolved uncertain effect quarantines a journal of the release manager, 0 when none does.",
 		OneOf("journal", QuarantineJournals...))
 	intakeHeld = Default.NewGauge("ai_sdlc_intake_held",
-		"Eligible issues the intake holds, by reason, after its latest complete scan (repository-busy: another issue's lane of the repository is not terminal).",
+		"Eligible issues the intake holds, by reason, after its latest complete scan (repository-busy: another issue's lane of the repository is not terminal; repository-not-ready: the base revision is not ready or its readiness is being checked; dependency-pending: a dependency disposition is deciding the issue; dependency-not-affected: the issue ended at intake as not affected).",
 		OneOf("reason", IntakeHoldReasons...))
 	intakeHoldReleaseFailures = Default.NewCounter("ai_sdlc_intake_hold_release_failures_total",
 		"Complete intake scans that could not release the repository lane holds they no longer renewed; ai_sdlc_intake_held keeps its previous value.")
+	mergeStranded = Default.NewCounter("ai_sdlc_merge_stranded_total",
+		"Published pull requests the merge loop no longer selects because an upgrade changed what their generation, review or verification was recorded under, or because a retry published a newer generation of the same issue (reason retried), by reason, counted once each (docs/operations/merge-controller.md#stranded-publications).",
+		OneOf("reason", MergeStrandedReasons...))
+	ciFailureRepairSteps = Default.NewCounter("ai_sdlc_ci_failure_repair_steps_total",
+		"CI-failure repair decisions of the release manager for a failed required check, by state (docs/operations/ci-failure-repair.md).",
+		OneOf("state", CIFailureRepairStates...))
 	intakeLaneCheckUnavailable = Default.NewCounter("ai_sdlc_intake_lane_check_unavailable_total",
 		"Eligible issue revisions the intake recorded without the repository lane check because it could not run (one lane per repository was not enforced for them).")
+	intakeReadinessFailOpen = Default.NewCounter("ai_sdlc_intake_readiness_fail_open_total",
+		"Eligible issue revisions the intake recorded without a ready repository, by warning: readiness-error (every readiness attempt ended in an infrastructure error), readiness-unclaimed, readiness-overdue, gate-unavailable (the gate could not run).",
+		OneOf("warning", IntakeReadinessWarnings...))
+	intakeAuthorizationUnavailable = Default.NewCounter("ai_sdlc_intake_authorization_unavailable_total",
+		"Eligible dependency advisory issues the intake skipped in a scan because their authorization could not be read completely, by reason: label-event (the authorizing label event), authorship (the GraphQL read), body-mismatch, updated-mismatch (docs/operations/metrics.md#intake-authorization).",
+		OneOf("reason", IntakeAuthorizationUnavailableReasons...))
+	intakeAuthorizationUnavailableIssues = Default.NewGauge("ai_sdlc_intake_authorization_unavailable_issues",
+		"Issues whose authorization was unavailable in at least 5 intake scans in a row (in memory: a restart resets it); each keeps its hold and its open dependency disposition until a scan reads it.")
+	candidateFormats = Default.NewCounter("ai_sdlc_candidate_format_total",
+		"Format step outcomes at candidate capture, by outcome and reason (docs/operations/metrics.md#candidate-format): skipped/infrastructure and skipped/formatter-unavailable mean the manifest's formatter could not run, so candidates reach verification unformatted.",
+		OneOf("outcome", CandidateFormatOutcomes...), OneOf("reason", CandidateFormatReasons...))
+	intakeReadinessInherited = Default.NewCounter("ai_sdlc_intake_readiness_inherited_total",
+		"Eligible issue revisions the intake recorded on an earlier base revision's recent ready result while their own base revision was checked for the first time (readiness-inherited, docs/operations/repository-readiness.md).")
 )
 
+// IntakeReadinessInherited counts n revisions recorded with
+// readiness-inherited; n below 1 records nothing.
+func IntakeReadinessInherited(n int) {
+	if n > 0 {
+		intakeReadinessInherited.Add(float64(n))
+	}
+}
+
+// IntakeAuthorizationUnavailableReasons is the closed label set of
+// unavailable authorization reads (intake.AuthorizationUnavailableReasons).
+var IntakeAuthorizationUnavailableReasons = []string{"label-event", "authorship", "body-mismatch", "updated-mismatch"}
+
+// IntakeAuthorizationUnavailable counts n issues skipped for reason;
+// reasons outside the closed set and n below 1 record nothing.
+func IntakeAuthorizationUnavailable(reason string, n int) {
+	for _, r := range IntakeAuthorizationUnavailableReasons {
+		if r == reason && n > 0 {
+			intakeAuthorizationUnavailable.Add(float64(n), r)
+		}
+	}
+}
+
+// IntakeAuthorizationUnavailableIssues records how many issues are past the
+// unavailable streak; negative counts record 0.
+func IntakeAuthorizationUnavailableIssues(n int) {
+	intakeAuthorizationUnavailableIssues.Set(float64(max(n, 0)))
+}
+
+// IntakeReadinessWarnings is the closed label set of readiness fail-open
+// warnings (readiness.WarnError, WarnUnclaimed, WarnOverdue, and the gate
+// itself unavailable).
+var IntakeReadinessWarnings = []string{"readiness-error", "readiness-unclaimed", "readiness-overdue", "gate-unavailable"}
+
+// IntakeReadinessFailOpen counts n revisions recorded with warning; warnings
+// outside the closed set and n below 1 record nothing.
+func IntakeReadinessFailOpen(warning string, n int) {
+	for _, w := range IntakeReadinessWarnings {
+		if w == warning && n > 0 {
+			intakeReadinessFailOpen.Add(float64(n), w)
+		}
+	}
+}
+
+// CIFailureRepairStates is the closed label set of CI-failure repair
+// decisions (cifailureflow.States).
+var CIFailureRepairStates = []string{"disabled", "round-open", "budget-exhausted", "lineage-refused", "plan-ready", "derived"}
+
+// CIFailureRepair counts one CI-failure repair decision by its state.
+// Values outside the closed set are recorded as "other".
+func CIFailureRepair(state string) { ciFailureRepairSteps.Inc(state) }
+
 // IntakeHoldReasons is the closed label set of intake holds
-// (store.LaneHoldReason).
-var IntakeHoldReasons = []string{"repository-busy"}
+// (store.LaneHoldReason, store.LaneHoldNotReady,
+// store.LaneHoldDispositionPending, store.LaneHoldNotAffected).
+var IntakeHoldReasons = []string{"repository-busy", "repository-not-ready", "dependency-pending", "dependency-not-affected"}
 
 // IntakeHeld records how many eligible issues the intake holds for reason
 // after a complete scan; reasons outside the closed set are dropped and
@@ -228,6 +302,24 @@ func ModelCall(role, outcome string, elapsed time.Duration) {
 	modelCallSeconds.Observe(elapsed.Seconds(), role, outcome)
 }
 
+// CandidateFormatOutcomes and CandidateFormatReasons are the closed label
+// sets of the format step's evidence at capture (candidateformat outcomes
+// and reasons; "none" for an outcome without a reason).
+var CandidateFormatOutcomes = []string{"applied", "unchanged", "failed", "refused", "skipped"}
+var CandidateFormatReasons = []string{"none", "formatter-exit", "formatter-timeout", "result-invalid", "not-idempotent", "removed-file", "truncated",
+	"unknown-path", "untouched-path", "outside-paths", "harness", "publication-scope", "publication-limits", "reverts-candidate", "installation", "time",
+	"dependencies-unavailable", "external-review", "infrastructure", "candidate-invalid", "formatter-unavailable"}
+
+// CandidateFormat counts one format step outcome at capture. An empty
+// reason is "none"; values outside the closed sets are recorded as
+// "other".
+func CandidateFormat(outcome, reason string) {
+	if reason == "" {
+		reason = "none"
+	}
+	candidateFormats.Inc(outcome, reason)
+}
+
 // AlreadySatisfiedReviewOutcomes is the closed label set of the independent
 // reviewer's confirmation of an already-satisfied verification decision
 // (verificationflow.ReviewConfirmed, ReviewDisagreed, ReviewUncertain).
@@ -248,6 +340,14 @@ func Reconciliation(effect, outcome string) { reconciliations.Inc(effect, outcom
 // MergeReconciliation counts one reconciliation step of an uncertain merge
 // effect. Values outside the closed set are recorded as "other".
 func MergeReconciliation(outcome string) { mergeReconciliations.Inc(outcome) }
+
+// MergeStrandedReasons is the closed reason set of stranded publications
+// (store.StrandingReasons).
+var MergeStrandedReasons = []string{"authority", "intake", "execution-profile", "review-profile", "review-configuration", "recipe", "retried"}
+
+// MergeStranded counts one publication newly stranded for reason. Values
+// outside the closed set are recorded as "other".
+func MergeStranded(reason string) { mergeStranded.Inc(reason) }
 
 // MergeAttemptsExhausted counts one publication whose last allowed merge
 // attempt stopped before any send. It needs an operator: the issue must be

@@ -73,6 +73,50 @@ type Runner struct {
 	// run with a report Classes (Run.Classes). Set only for the cross and
 	// candidate runs (Locates).
 	Locate bool
+	// MemoryEvents is the absolute path of the tests container's cgroup v2
+	// memory.events file (MemoryEventsPath in the pod), or "" to observe no
+	// out-of-memory kill. Run reads its oom_kill counter before and after
+	// the command: a failed run during which it grew gets Run.OutOfMemory.
+	// An unreadable counter observes nothing, so the run is decided as
+	// before (issue #1303).
+	MemoryEvents string
+}
+
+// MemoryEventsPath is the cgroup v2 memory.events file of the container's
+// own cgroup, as a container with a private cgroup namespace sees it. Its
+// oom_kill counter counts the processes of the cgroup and its descendants
+// that any out-of-memory killer killed (the cgroup's limit or the whole
+// node's or sandbox VM's memory).
+const MemoryEventsPath = "/sys/fs/cgroup/memory.events"
+
+// maxMemoryEventsBytes bounds the read of memory.events (a handful of short
+// counter lines).
+const maxMemoryEventsBytes = 4096
+
+// oomKills reads the oom_kill counter of a cgroup v2 memory.events file, or
+// reports false when it is unavailable or malformed.
+func oomKills(path string) (uint64, bool) {
+	if path == "" || !filepath.IsAbs(path) {
+		return 0, false
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return 0, false
+	}
+	defer f.Close()
+	raw, err := io.ReadAll(io.LimitReader(f, maxMemoryEventsBytes+1))
+	if err != nil || len(raw) > maxMemoryEventsBytes {
+		return 0, false
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		name, value, ok := strings.Cut(line, " ")
+		if !ok || name != "oom_kill" {
+			continue
+		}
+		n, err := strconv.ParseUint(value, 10, 64)
+		return n, err == nil
+	}
+	return 0, false
 }
 
 var errRunner = errors.New("repository test runner refused its input")
@@ -99,6 +143,8 @@ func RefusalReason(err error) string {
 
 // Run executes the command once. A non-zero exit or a timeout is a result,
 // not an error; only an invalid setup or an unreadable report is an error.
+// A run the timeout killed has Run.TimedOut, and a failed run during which
+// the out-of-memory killer killed a process has Run.OutOfMemory.
 func (r Runner) Run(ctx context.Context) (Run, error) {
 	v := r.Verification
 	var output *outputTail
@@ -110,11 +156,17 @@ func (r Runner) Run(ctx context.Context) (Run, error) {
 	if r.Diagnose || failure != nil {
 		output = &outputTail{failure: failure}
 	}
-	code, found, err := r.execute(ctx, v.Command, time.Duration(v.TimeoutSeconds)*time.Second, output)
+	killsBefore, observed := oomKills(r.MemoryEvents)
+	code, found, timedOut, err := r.execute(ctx, v.Command, time.Duration(v.TimeoutSeconds)*time.Second, output)
 	if err != nil {
 		return Run{}, err
 	}
-	result := Run{ExitCode: code}
+	result := Run{ExitCode: code, TimedOut: timedOut}
+	// Read after execute, which (with ReapAll) already killed and waited
+	// for every leftover process, so no kill of this run is still to come.
+	if killsAfter, ok := oomKills(r.MemoryEvents); observed && ok && code != 0 && killsAfter > killsBefore {
+		result.OutOfMemory = true
+	}
 	if code != 0 && r.Diagnose {
 		// Operator-only: see MaxDiagnosticBytes for the trust boundary.
 		result.Diagnostic = output.Diagnostic(SecretLiterals(v.Env))
@@ -124,17 +176,22 @@ func (r Runner) Run(ctx context.Context) (Run, error) {
 		if code != 0 && r.Summarize {
 			failing = failure.failingCase
 		}
-		var classes map[string]string
+		var classes, collections map[string]string
 		if r.Locate {
-			classes = map[string]string{}
+			classes, collections = map[string]string{}, map[string]string{}
 		}
-		tests, err := readReportClasses(r.Workspace, v.Result.JUnitPath, failing, classes)
+		tests, err := readReportClasses(r.Workspace, v.Result.JUnitPath, failing, classes, collections)
 		if err != nil {
 			return Run{}, err
 		}
 		result.Tests = tests
 		if len(classes) > 0 {
 			result.Classes = classes
+		}
+		// Only a failed run explains itself (issue #1870): a pytest
+		// collection error interrupts the session, so pytest exits 2.
+		if code != 0 && len(collections) > 0 {
+			result.CollectionErrorModules = collections
 		}
 	}
 	if code != 0 && failure != nil {
@@ -154,22 +211,51 @@ func (r Runner) Run(ctx context.Context) (Run, error) {
 
 // Analyze executes each reviewed analysis command once, in order, each with
 // the analysis timeout, and returns their exit codes (124 for a timeout, 125
-// for a command that could not run). Their output is discarded, and a
-// failing command is a result, not an error.
+// for a command that could not run). Their output is discarded (unless the
+// runner is given Summarize: AnalyzeWithFindings), and a failing command is a
+// result, not an error.
 func (r Runner) Analyze(ctx context.Context) ([]int, error) {
-	a := r.Verification.Analysis
-	if a == nil || len(a.Commands) == 0 {
-		return nil, refuse(RunnerFailureSetup)
+	codes, _, err := r.AnalyzeWithFindings(ctx)
+	return codes, err
+}
+
+// FormatNotFoundExitCode is Format's exit code for a formatter whose bare
+// program name is not on the reviewed PATH (nothing ran): a shell's 127
+// for "command not found", kept apart from 125, a command killed by a
+// signal (issue #1831), so the format step can name either.
+const FormatNotFoundExitCode = 127
+
+// Format causes: why a formatter produced no verdict of its own (issue
+// #1831). They come from the runner's own observation of the process, never
+// from the exit code alone, so a formatter that exits 125 or 200 by itself
+// is still a verdict.
+const (
+	// FormatCauseUnavailable: the program is not on the reviewed PATH, or
+	// could not be started (nothing ran).
+	FormatCauseUnavailable = "unavailable"
+	// FormatCauseSignal: the process did not exit; a signal killed it (an
+	// out-of-memory kill, say).
+	FormatCauseSignal = "signal"
+)
+
+// Format executes the manifest's formatter (project.Format) once in the
+// workspace with the format timeout and returns its exit code: 124 for a
+// timeout, FormatNotFoundExitCode (127) for a program not on the reviewed
+// PATH, 125 for a command that could not start or was killed by a signal.
+// cause names the runner's observation behind a code that is no verdict of
+// the formatter (FormatCauseUnavailable or FormatCauseSignal), "" for a
+// process that exited by itself or timed out. Its output is discarded, and
+// a failing formatter is a result, not an error (issue #1512).
+func (r Runner) Format(ctx context.Context) (code int, timedOut bool, cause string, err error) {
+	f := r.Verification.Format
+	if f == nil || len(f.Command) == 0 {
+		return 0, false, "", refuse(RunnerFailureSetup)
 	}
-	codes := make([]int, 0, len(a.Commands))
-	for _, command := range a.Commands {
-		code, _, err := r.execute(ctx, command, time.Duration(a.TimeoutSeconds)*time.Second, nil)
-		if err != nil {
-			return nil, err
-		}
-		codes = append(codes, code)
+	code, found, cause, timedOut, err := r.executeObserved(ctx, f.Command, time.Duration(f.TimeoutSeconds)*time.Second, nil)
+	if err == nil && !found {
+		return FormatNotFoundExitCode, false, FormatCauseUnavailable, nil
 	}
-	return codes, nil
+	return code, timedOut, cause, err
 }
 
 // lookup resolves a bare program name with the reviewed PATH, never the
@@ -193,27 +279,38 @@ func (r Runner) searchPath() []string {
 // execute runs one reviewed argv in the workspace with the fixed environment
 // and returns its exit code: 124 for a timeout, 125 when it could not run or
 // was killed by a signal. found is false when a bare program name is not on
-// the reviewed PATH (exit code 125, nothing ran). With output, the command's
-// stdout and stderr go to it (one pipe, read by this process); otherwise to
-// /dev/null.
-func (r Runner) execute(ctx context.Context, argv []string, timeout time.Duration, output *outputTail) (code int, found bool, err error) {
+// the reviewed PATH (exit code 125, nothing ran). timedOut is set only with
+// 124, when this runner's own timeout killed the command, never for a
+// command that exited 124 by itself. With output, the command's stdout and
+// stderr go to it (one pipe, read by this process); otherwise to /dev/null.
+func (r Runner) execute(ctx context.Context, argv []string, timeout time.Duration, output *outputTail) (code int, found, timedOut bool, err error) {
+	code, found, _, timedOut, err = r.executeObserved(ctx, argv, timeout, output)
+	return code, found, timedOut, err
+}
+
+// executeObserved is execute that also names the cause of a 125 the runner
+// itself produced: FormatCauseUnavailable for a command that could not be
+// started, FormatCauseSignal for one a signal killed; "" otherwise (an exit
+// of the command's own, a timeout, a refusal).
+func (r Runner) executeObserved(ctx context.Context, argv []string, timeout time.Duration, output *outputTail) (code int, found bool, cause string, timedOut bool, err error) {
 	v := r.Verification
 	if len(argv) == 0 || !filepath.IsAbs(r.Workspace) || !filepath.IsAbs(r.Scratch) {
-		return 0, false, refuse(RunnerFailureSetup)
+		return 0, false, "", false, refuse(RunnerFailureSetup)
 	}
 	dir := r.Workspace
 	if v.WorkingDir != "" {
 		if project.CleanPath(v.WorkingDir) != nil || noSymlinks(r.Workspace, v.WorkingDir) != nil {
-			return 0, false, refuse(RunnerFailureWorkingDir)
+			return 0, false, "", false, refuse(RunnerFailureWorkingDir)
 		}
 		dir = filepath.Join(r.Workspace, filepath.FromSlash(v.WorkingDir))
 	}
 	program := argv[0]
 	if !strings.Contains(program, "/") {
 		if program = r.lookup(argv[0]); program == "" {
-			return 125, false, nil
+			return 125, false, FormatCauseUnavailable, false, nil
 		}
 	}
+	parent := ctx
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, program, argv[1:]...)
@@ -245,10 +342,10 @@ func (r Runner) execute(ctx context.Context, argv []string, timeout time.Duratio
 	err = cmd.Run()
 	if r.ReapAll && reapAll(5*time.Second) != nil {
 		// Something the repository started survived: its result is untrusted.
-		return 0, true, refuse(RunnerFailureLeftoverProcess)
+		return 0, true, "", false, refuse(RunnerFailureLeftoverProcess)
 	}
 	if err == nil {
-		return 0, true, nil
+		return 0, true, "", false, nil
 	}
 	// The process's own status decides, not the output pipe or the clock: a
 	// leftover process that held the pipe past WaitDelay (exec.ErrWaitDelay),
@@ -256,12 +353,18 @@ func (r Runner) execute(ctx context.Context, argv []string, timeout time.Duratio
 	// command that had already exited. A command the timeout killed did not
 	// exit (it was signalled) and is a timeout.
 	if state := cmd.ProcessState; state != nil && state.Exited() && state.ExitCode() >= 0 && state.ExitCode() <= 255 {
-		return state.ExitCode(), true, nil
+		return state.ExitCode(), true, "", false, nil
 	}
 	if ctx.Err() != nil {
-		return 124, true, nil // timed out
+		// Timed out. Only this runner's own deadline is a timeout of the
+		// command; a cancelled parent (the runner being stopped) is not.
+		return 124, true, "", errors.Is(ctx.Err(), context.DeadlineExceeded) && parent.Err() == nil, nil
 	}
-	return 125, true, nil // could not run, or killed by a signal
+	// Could not run (the process never started), or killed by a signal.
+	if cmd.ProcessState == nil {
+		return 125, true, FormatCauseUnavailable, false, nil
+	}
+	return 125, true, FormatCauseSignal, false, nil
 }
 
 // noSymlinks reports whether every component of rel under root exists and
@@ -285,13 +388,14 @@ func noSymlinks(root, rel string) error {
 // enforces again on the bytes it reads. A missing report yields no tests.
 // Each refusal carries its enumerated reason (report-*).
 func readReport(workspace, rel string, failing func(classname, name string)) (map[string]string, error) {
-	return readReportClasses(workspace, rel, withoutFailure(failing), nil)
+	return readReportClasses(workspace, rel, withoutFailure(failing), nil, nil)
 }
 
 // readReportClasses is readReport that also records each case's ClassKey in
-// classes, when set (see Run.Classes), and reports each failing case's
-// caseFailure.
-func readReportClasses(workspace, rel string, failing func(classname, name string, failure caseFailure), classes map[string]string) (map[string]string, error) {
+// classes, when set (see Run.Classes), each pytest collection error's
+// module key in collections, when set (see Run.CollectionErrorModules), and
+// reports each failing case's caseFailure.
+func readReportClasses(workspace, rel string, failing func(classname, name string, failure caseFailure), classes, collections map[string]string) (map[string]string, error) {
 	if project.CleanPath(rel) != nil {
 		return nil, refuse(RunnerFailureReportPath)
 	}
@@ -333,7 +437,7 @@ func readReportClasses(workspace, rel string, failing func(classname, name strin
 	case info.Size() > MaxReportStreamBytes:
 		return nil, refuse(RunnerFailureReportTooLarge)
 	}
-	return parseJUnitClasses(f, failing, classes)
+	return parseJUnitReport(f, neutralizeChunk, failing, classes, collections)
 }
 
 // illegalPlaceholder replaces a character XML 1.0 does not allow.
@@ -895,12 +999,32 @@ func parseJUnitClasses(r io.Reader, failing func(classname, name string, failure
 // parseJUnitClassesChunk is parseJUnitClasses that reads the report in
 // chunks of chunk bytes.
 func parseJUnitClassesChunk(r io.Reader, chunk int, failing func(classname, name string, failure caseFailure), classes map[string]string) (map[string]string, error) {
+	return parseJUnitReport(r, chunk, failing, classes, nil)
+}
+
+// CollectionFailureMessage is the message attribute of the error element
+// pytest's junitxml plugin writes for a module it could not collect
+// (_NodeReporter.append_collect_error), for example a test module whose
+// import fails on the base code. The case has an empty classname and the
+// module's dotted path as its name ("tests.test_autoupdate" for
+// tests/test_autoupdate.py, relative to pytest's rootdir).
+const CollectionFailureMessage = "collection failure"
+
+// parseJUnitReport is parseJUnitClassesChunk that also records, when
+// collections is set, each pytest collection error (issue #1870) by its
+// identity: a case with an empty classname whose first failure or error
+// element is an error with the message CollectionFailureMessage, keyed to
+// the ClassKey of its name (the module path with '.' read as '/', so
+// "tests.test_autoupdate" has the key of "tests/test_autoupdate"). Like
+// classes it is filled only from cases that passed every bound, and is
+// meaningful only when the parse succeeds.
+func parseJUnitReport(r io.Reader, chunk int, failing func(classname, name string, failure caseFailure), classes, collections map[string]string) (map[string]string, error) {
 	limited := &io.LimitedReader{R: r, N: MaxReportStreamBytes + 1}
 	clean := &neutralizingReader{src: limited, chunk: chunk}
 	decoder := xml.NewDecoder(clean)
 	decoder.Strict = true
 	decoder.Entity = map[string]string{}
-	stream := junitStream{failing: failing, out: map[string]string{}, classes: classes}
+	stream := junitStream{failing: failing, out: map[string]string{}, classes: classes, collections: collections}
 	syntaxErr := stream.decode(decoder)
 	// The rest is read, not parsed, as before: it still counts toward the
 	// byte bound and its replacements toward the name rule.
@@ -931,6 +1055,9 @@ type junitFrame struct {
 	scope           [32]byte
 	classname, name string
 	fail, skip      bool
+	// collection: the case's first failure or error element is a pytest
+	// collection error (CollectionFailureMessage).
+	collection bool
 	// failure and body capture the case's first failure or error element,
 	// only with a failing callback.
 	failure caseFailure
@@ -943,6 +1070,7 @@ type junitStream struct {
 	capturing       bool // inside a case's first failure or error element
 	out             map[string]string
 	classes         map[string]string // ClassKey by identity, when set
+	collections     map[string]string // collection error module key by identity, when set
 	frames          []junitFrame      // open suites, then at most one case
 	cases           int
 	placeholderName bool  // a name contains illegalPlaceholder
@@ -1036,6 +1164,9 @@ func (s *junitStream) start(t xml.StartElement) bool {
 	if !top.suite {
 		switch t.Name.Local {
 		case "failure", "error":
+			if !top.fail {
+				top.collection = t.Name.Local == "error" && attribute(t, "message") == CollectionFailureMessage
+			}
 			if !top.fail && s.failing != nil {
 				kind, kindCut := cutCapture(attribute(t, "type"))
 				message, messageCut := cutCapture(attribute(t, "message"))
@@ -1116,6 +1247,13 @@ func (s *junitStream) end() {
 	if s.classes != nil {
 		if class := ClassKey(c.classname); class != "" {
 			s.classes[key] = class
+		}
+	}
+	// A collection error has no class, so its identity is never in
+	// classes: the two maps stay disjoint.
+	if s.collections != nil && c.collection && c.classname == "" {
+		if module := ClassKey(c.name); module != "" {
+			s.collections[key] = module
 		}
 	}
 }

@@ -41,6 +41,18 @@
   <div class="tiles fx-tiles" id="fx-tiles" data-i18n-aria-label="fx.tiles"></div>
   <p class="fx-dora-title muted" data-i18n="fx.dora.title"></p>
   <div class="tiles fx-tiles fx-dora" id="fx-dora" data-i18n-aria-label="fx.dora.title"></div>
+  <p class="fx-dora-title muted" data-i18n="fx.eng.title"></p>
+  <div class="tiles fx-tiles fx-eng" id="fx-eng" data-i18n-aria-label="fx.eng.title"></div>
+  <p class="muted fx-sub fx-eng-note" id="fx-eng-note"></p>
+  <details class="fx-more fx-eng-more" id="fx-eng-more" hidden>
+    <summary data-i18n="fx.eng.table"></summary>
+    <div class="fx-scroll">
+      <table class="fx-table">
+        <thead><tr><th scope="col" data-i18n="fx.eng.col.revision"></th><th scope="col" class="num" data-i18n="fx.eng.col.flows"></th><th scope="col" class="num" data-i18n="fx.eng.col.attempts"></th><th scope="col" class="num" data-i18n="fx.eng.tools"></th><th scope="col" class="num" data-i18n="fx.eng.budget"></th><th scope="col" class="num" data-i18n="fx.eng.nochange"></th><th scope="col" class="num" data-i18n="fx.eng.usage"></th><th scope="col" class="num" data-i18n="fx.eng.wait"></th></tr></thead>
+        <tbody id="fx-eng-revisions"></tbody>
+      </table>
+    </div>
+  </details>
   <div class="fx-outcomes-row">
     <div class="fx-outcomes" id="fx-outcomes" role="img"></div>
     <p class="fx-outcomes-text muted" id="fx-outcomes-text"></p>
@@ -62,6 +74,31 @@
           </tr></thead>
           <tbody id="fx-stations"></tbody>
         </table>
+      </div>
+    </section>
+    <section class="fx-card fx-wide" aria-labelledby="fx-dfn-title">
+      <h3 id="fx-dfn-title" data-i18n="fx.dfn"></h3>
+      <p class="muted fx-sub" data-i18n="fx.dfn.sub"></p>
+      <label class="fx-dfn-repo" id="fx-dfn-repo-label" hidden><span data-i18n="fx.dfn.repo"></span> <select id="fx-dfn-repo"></select></label>
+      <p class="fx-dfn-headline" id="fx-dfn-headline"></p>
+      <div class="fx-dfn-body">
+        <table class="fx-table fx-dfn-stages">
+          <thead><tr><th scope="col" data-i18n="fx.dfn.stage"></th><th scope="col" class="num" data-i18n="fx.dfn.reached"></th><th scope="col" data-i18n="fx.dfn.share"></th></tr></thead>
+          <tbody id="fx-dfn-stages"></tbody>
+        </table>
+        <div class="fx-scroll">
+          <table class="fx-table">
+            <thead><tr>
+              <th scope="col" data-i18n="fx.dfn.class"></th><th scope="col" data-i18n="fx.dfn.phase" data-i18n-title="fx.dfn.phase.help"></th>
+              <th scope="col" class="num" data-i18n="fx.dfn.count"></th>
+              <th scope="col" class="num" data-i18n="fx.dfn.early"></th><th scope="col" class="num" data-i18n="fx.dfn.late"></th>
+              <th scope="col" class="num" data-i18n="fx.dfn.cost" data-i18n-title="fx.dfn.cost.help"></th>
+              <th scope="col" data-i18n="fx.dfn.causes"></th>
+            </tr></thead>
+            <tbody id="fx-dfn-stops"></tbody>
+          </table>
+          <p class="muted" id="fx-dfn-empty" hidden data-i18n="fx.dfn.none"></p>
+        </div>
       </div>
     </section>
     <section class="fx-card" aria-labelledby="fx-failures-title">
@@ -103,11 +140,13 @@
       <li data-i18n="fx.def.outcome"></li>
       <li data-i18n="fx.def.rates"></li>
       <li data-i18n="fx.def.cause"></li>
+      <li data-i18n="fx.def.funnel"></li>
       <li data-i18n="fx.def.stations"></li>
       <li data-i18n="fx.def.times"></li>
       <li data-i18n="fx.def.bottleneck"></li>
       <li data-i18n="fx.def.lots"></li>
       <li data-i18n="fx.def.dora"></li>
+      <li data-i18n="fx.def.engine"></li>
       <li data-i18n="fx.def.incidents"></li>
       <li data-i18n="fx.def.window"></li>
     </ul>

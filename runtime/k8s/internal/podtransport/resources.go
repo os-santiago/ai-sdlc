@@ -82,8 +82,8 @@ func (r *Resources) request(ctx context.Context, method, kind, name string, inpu
 	if len(input) > 0 {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	if r.client.config.BearerToken != "" {
-		req.Header.Set("Authorization", "Bearer "+r.client.config.BearerToken)
+	if token := r.client.bearer(); token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
 	}
 	response, err := r.client.http.Do(req)
 	if err != nil {

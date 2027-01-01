@@ -36,6 +36,24 @@ line and the next hunk's header declares fewer new lines than old ones;
 otherwise it is judged when it ends. The request is then repeated with one
 short correction appended, inside the same call budget; one such retry per
 call in total, and a second refusal is passed through unchanged (fail open).
+
+Every upstream body is compact UTF-8 JSON (``encode_payload``), so it is at
+most the validated request plus the adapter's fixed framing
+(``UPSTREAM_OVERHEAD_BYTES``), and never larger than the upstream's limit: the
+installation's declared ``AI_SDLC_MODEL_UPSTREAM_MAX_REQUEST_BYTES``, bounded
+by ``MAX_UPSTREAM_REQUEST_BYTES`` (``Adapter.send``). A body over that limit
+has its earlier tool results replaced by a fixed marker, oldest first, as the
+mailbox does, except that the newest result is always kept (``fit_payload``);
+one that still does not fit is refused before
+anything is sent (``UpstreamRequestTooLarge``). An upstream refusal on size
+(HTTP 413, or a 400 recognizable as one) is retried once with the body
+compacted to three quarters of its size, inside the same call budget.
+
+An HTTPS upstream is verified against the image's system trust store, unless
+the installation declares a private CA bundle
+(``AI_SDLC_MODEL_UPSTREAM_CA_FILE``, ``upstream_tls_context``): that bundle is
+then the upstream connection's only trust pool. Hostname verification, TLS
+1.2 or later, no proxy and no redirects hold either way.
 """
 import http.client
 import ipaddress
@@ -43,6 +61,7 @@ import json
 import os
 import re
 import socket
+import ssl
 import threading
 import time
 import urllib.error
@@ -51,8 +70,19 @@ from collections import namedtuple
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
-from codexcli_openai_wrapper import MAX_RESPONSE_BYTES, assistant_message, validate_request
+from codexcli_openai_wrapper import (MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, MAX_UPSTREAM_REQUEST_BYTES,
+                                     UpstreamRequestTooLarge, assistant_message, encoded_size, validate_request)
+# Retry-After is read once, by the shared upstream policy (also the startup
+# benchmark's and the installer probe's); its names stay importable here.
+from upstream_policy import (ACCEPTED_STATUS, COMPLETION_STATUSES, COMPLETIONS_SUFFIX, FINISHED_202_ANTHROPIC,
+                             FINISHED_202_OPENAI, MESSAGES_SUFFIX, RETRY_AFTER_DIGITS,  # noqa: F401
+                             RETRY_AFTER_MAX, RETRY_AFTER_TOO_LONG, SAMPLING_PARAMETERS, STALL_FAILURE, endpoint_path,
+                             rate_limit_reset, retry_after)
 
+# The accepted answers, all SSE streams, an adapter must have seen before a
+# stall cap may apply to it (issue #1857, ``Adapter.streams_reliably``); the
+# startup benchmark alone gives six.
+STREAM_EVIDENCE = 3
 # The worker/verifier broker allows the gateway timeout + 30 s (bounded at 600).
 UPSTREAM_SECONDS_MAX = 570
 # The startup benchmark derives timeouts of at least 30 s.
@@ -64,6 +94,34 @@ MODEL_ALIAS = re.compile(r"[A-Za-z0-9._:/-]{1,128}\Z")
 # Some models emit an inline reasoning block even with thinking disabled.
 THINK = re.compile(r"\A\s*<think>.*?</think>\s*", re.S)
 MAX_CREDENTIAL_BYTES = 4096
+# The installation's private CA bundle (tools/install_model_upstream_ca.py
+# validates it at install with the same bounds).
+UPSTREAM_CA_ENV = "AI_SDLC_MODEL_UPSTREAM_CA_FILE"
+MAX_CA_BUNDLE_BYTES = 65536
+MAX_CA_CERTIFICATES = 16
+CA_BLOCK = re.compile(r"-----BEGIN CERTIFICATE-----[A-Za-z0-9+/=\s]+?-----END CERTIFICATE-----")
+# The upstream's largest request body, declared by the installation (optional;
+# issue #1015). Without it the gateway's own ceiling applies
+# (MAX_UPSTREAM_REQUEST_BYTES); a larger declaration is bounded by it. Below
+# the minimum the system prompt and tool definitions alone may not fit.
+UPSTREAM_MAX_REQUEST_ENV = "AI_SDLC_MODEL_UPSTREAM_MAX_REQUEST_BYTES"
+# The installation's omitSamplingParameters (issue #1603; optional, default
+# false): "true" never sends upstream_policy.SAMPLING_PARAMETERS.
+OMIT_SAMPLING_ENV = "AI_SDLC_MODEL_UPSTREAM_OMIT_SAMPLING"
+UPSTREAM_MAX_REQUEST_MIN = 32 * 1024
+UPSTREAM_MAX_REQUEST_MAX = 16 * 1024 * 1024
+# One more attempt after an upstream refusal on size, with the body compacted
+# to SIZE_RETRY_FRACTION of the refused size, only when at least this much of
+# the call budget remains (a size refusal comes back at once).
+SIZE_RETRIES = 1
+SIZE_RETRY_FRACTION = 0.75
+SIZE_RETRY_MIN_SECONDS = 30
+# An upstream 400 is a size refusal when its first bytes say so, or when the
+# body was larger than MAX_REQUEST_BYTES: the remote model bridge kit before
+# #1015 (Caddy ``request_body max_size 128KiB``) refuses such a body with a
+# bare 400.
+SIZE_ERROR_BYTES = 512
+SIZE_REFUSAL = re.compile(rb"too large|too big|max_size|maximum size|size limit|body limit|request entity", re.I)
 # Hunk-count repair (``recount_edit_patches``). The tool-argument bound of
 # ``assistant_message`` is 32 KiB, so this never skips a call it admitted.
 EDIT_TOOL = "edit_file"
@@ -169,6 +227,9 @@ class Completion:
     copy_passed: int = 0
     delete_retries: int = 0
     delete_passed: int = 0
+    # The upstream HTTP status that answered this message (200 or 202, issue
+    # #1829); None when no HTTP upstream did (the agent CLI).
+    upstream_status: int = None
 
 
 def _hunks(lines):
@@ -703,6 +764,32 @@ class _Call:
         self.deadline = deadline
         self.degenerate_retries = 0
         self.rewrite = None
+        # The last upstream body sent (bytes), how many tool results it had
+        # compacted to fit, and the size retries spent (``Adapter.send``).
+        self.request_bytes = None
+        self.compacted = 0
+        self.size_retries = 0
+        # The HTTP status of the answer to the last upstream post, when it
+        # was accepted (``_exchange``: one of ``COMPLETION_STATUSES``), else
+        # None; and whether that answer was a stream (``post_completion``).
+        # Both are reset at the start of every post, so neither ever names
+        # an earlier attempt's answer.
+        self.upstream_status = None
+        self.upstream_streamed = False
+        # Whether that answer's headers named a buffered (non-SSE) body,
+        # known before the body is read (``_read_completion``).
+        self.upstream_buffered = False
+        # The completion events that answer's stream delivered (``_Stream``).
+        self.upstream_events = 0
+        # The caller's stall admission (issue #1857,
+        # ``upstream_policy.stall_admitted`` bound to its call): ``stall(now)``
+        # is the cap in seconds for a streamed post starting at ``now``, or
+        # None. None for every call that passes no cap.
+        self.stall = None
+        # The payload whose compaction ``compacted`` counts, and the ids of
+        # its tool result holders compacted so far.
+        self.fitted = None
+        self.compacted_holders = set()
 
 
 class RewriteGuard:
@@ -1111,11 +1198,14 @@ def validate_parameters(request, names):
     raise ValueError("invalid tool choice")
 
 
-def fixed_url(url, path):
+def fixed_url(url, suffix):
     """One installation URL: https anywhere, or plain http only to a literal
-    private address (a local bridge), never a hostname DNS could redirect."""
+    private address (a local bridge), never a hostname DNS could redirect.
+    Its path is any clean path ending in the adapter's ``suffix``
+    (``upstream_policy.endpoint_path``), so a provider serving under a
+    prefix such as ``/oai/v1/chat/completions`` is accepted (#1603)."""
     parts = urlsplit(url or "")
-    if (not url or len(url) > 512 or parts.path != path or parts.query or parts.fragment
+    if (not url or len(url) > 512 or not endpoint_path(parts.path, suffix) or parts.query or parts.fragment
             or parts.username or parts.password or parts.scheme not in ("http", "https") or not parts.hostname):
         raise RuntimeError("model upstream unavailable")
     if parts.scheme == "http":
@@ -1142,21 +1232,122 @@ def read_credential(path):
     return value
 
 
+def upstream_tls_context(path):
+    """The upstream connection's TLS context for a declared private CA
+    bundle: only the bundle's certificates are trusted (the system store is
+    never loaded), each one a trust anchor, so the root or the issuing
+    intermediate may be declared. The certificate must still be valid for
+    the URL's host. ``None`` (no bundle) keeps the default system trust. A
+    bundle that is unreadable, oversized, holds no certificate, holds a
+    certificate OpenSSL does not count as a CA, or holds anything but
+    certificates refuses to start; the error never carries its content."""
+    if not path:
+        return None
+    unavailable = RuntimeError("model upstream CA bundle unavailable")
+    try:
+        with open(path, "rb") as handle:
+            raw = handle.read(MAX_CA_BUNDLE_BYTES + 1)
+    except OSError:
+        raise unavailable from None
+    try:
+        text = raw.decode("ascii")
+    except UnicodeDecodeError:
+        raise unavailable from None
+    labels = re.findall(r"-----BEGIN ([A-Z0-9 ]+)-----", text)
+    if len(raw) > MAX_CA_BUNDLE_BYTES or not labels or set(labels) != {"CERTIFICATE"}:
+        raise unavailable
+    # Only CERTIFICATE blocks and whitespace between them: OpenSSL would
+    # silently skip any other text, so it is refused here.
+    if CA_BLOCK.sub("", text).strip(" \t\r\n"):
+        raise unavailable
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)  # hostname check and CERT_REQUIRED
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    try:
+        context.load_verify_locations(cadata=text)
+    except (ssl.SSLError, ValueError):
+        raise unavailable from None
+    stats = context.cert_store_stats()
+    if not 1 <= stats["x509"] <= MAX_CA_CERTIFICATES or stats["x509"] != len(labels) or stats["x509_ca"] != stats["x509"]:
+        raise unavailable
+    context.verify_flags |= ssl.VERIFY_X509_PARTIAL_CHAIN
+    return context
+
+
 class _Deadline:
     """Shuts down the upstream socket at one total deadline, covering connect,
-    TLS, headers and a slowly dripped body."""
-    def __init__(self, seconds):
+    TLS, headers and a slowly dripped body.
+
+    With ``stall`` (seconds, issue #1857), it also shuts the socket down when
+    no response headers arrived within that many seconds (``stalled``).
+    ``headers`` disarms it; the two decide under one lock, so exactly one of
+    them wins."""
+    def __init__(self, seconds, stall=None):
         self.expired = threading.Event()
+        self.stalled = threading.Event()
+        self.answered = False
         self.sockets = []
         self.lock = threading.Lock()
         self.timer = threading.Timer(seconds, self.fire)
         self.timer.daemon = True
+        self.stall_timer, self.stall, self.started = None, stall, None
+        if stall is not None:
+            self.stall_timer = threading.Timer(stall, self.fire_stall)
+            self.stall_timer.daemon = True
 
     def track(self, sock):
         with self.lock:
             self.sockets.append(sock)
-            if self.expired.is_set():
+            if self.expired.is_set() or self.stalled.is_set():
                 self._close(sock)
+
+    def start(self):
+        self.started = time.monotonic()
+        self.timer.start()
+        if self.stall_timer is not None:
+            self.stall_timer.start()
+
+    def cancel(self):
+        self.timer.cancel()
+        if self.stall_timer is not None:
+            self.stall_timer.cancel()
+
+    def fire_stall(self):
+        """The stall cap passed: disconnects unless the headers came first
+        or the total deadline already fired."""
+        with self.lock:
+            if self.answered or self.expired.is_set():
+                return
+            self.stalled.set()
+            for sock in self.sockets:
+                self._close(sock)
+
+    def connect_seconds(self, timeout):
+        """The socket timeout for connecting and the TLS handshake: ``timeout``,
+        cut to what is left of the stall cap. A socket is tracked only once
+        it is connected, so the cap bounds those phases through this timeout
+        (CodeRabbit on #1859)."""
+        if self.stall is None or self.started is None:
+            return timeout
+        left = max(0.001, self.started + self.stall - time.monotonic())
+        return left if type(timeout) not in (int, float) else min(timeout, left)
+
+    def connect_timed_out(self):
+        """A connect or handshake ran out of its timeout: a stall when the
+        cap applied and neither the headers nor the deadline came first."""
+        with self.lock:
+            if self.stall is not None and not self.answered and not self.expired.is_set():
+                self.stalled.set()
+
+    def headers(self):
+        """The response headers arrived: disarms the stall cap. False when
+        the cap fired first (the attempt is then a stall)."""
+        with self.lock:
+            if self.stalled.is_set():
+                return False
+            self.answered = True
+        if self.stall_timer is not None:
+            self.stall_timer.cancel()
+        return True
 
     @staticmethod
     def _close(sock):
@@ -1181,7 +1372,18 @@ class _Deadline:
 def _tracked(base, deadline):
     class Connection(base):
         def connect(self):
-            super().connect()
+            # The stall cap also bounds connecting and the TLS handshake;
+            # the connected socket then gets the call's own timeout back.
+            timeout = self.timeout
+            self.timeout = deadline.connect_seconds(timeout)
+            try:
+                super().connect()
+            except (TimeoutError, socket.timeout):
+                deadline.connect_timed_out()
+                raise
+            finally:
+                self.timeout = timeout
+            self.sock.settimeout(timeout if type(timeout) in (int, float) else socket.getdefaulttimeout())
             deadline.track(self.sock)
     return Connection
 
@@ -1196,8 +1398,8 @@ class _HTTP(urllib.request.HTTPHandler):
 
 
 class _HTTPS(urllib.request.HTTPSHandler):
-    def __init__(self, deadline):
-        super().__init__()
+    def __init__(self, deadline, context=None):
+        super().__init__(context=context)
         self.deadline = deadline
 
     def https_open(self, req):
@@ -1212,20 +1414,151 @@ class _Stop(Exception):
         self.error = error
 
 
-def _exchange(url, payload, headers, seconds, read):
+def encode_payload(payload):
+    """The upstream body: compact UTF-8 JSON, never larger than the validated
+    request's own measure (``encoded_size``) for the same values. Python's
+    default (ASCII escapes and spaced separators) grew a 123,943-byte request
+    past a 128 KiB upstream bound (#1015): every non-ASCII character became a
+    6- or 12-byte escape."""
+    try:
+        return json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()
+    except UnicodeEncodeError:
+        raise ValueError("invalid completion request") from None
+
+
+def compacted_tool_result(size, limit):
+    """The text that replaces an earlier tool result in an upstream body that
+    does not fit: only sizes, never the removed content, as the mailbox's
+    marker (modelmailbox.CompactRequest)."""
+    return ("[ai-sdlc: this earlier tool result (%d bytes) was removed to keep the model request under %d bytes. "
+            "Call the tool again, for a smaller part, if you still need it.]" % (size, limit))
+
+
+def fit_payload(payload, results, limit, done=None):
+    """The encoded ``payload`` in at most ``limit`` bytes, and how many tool
+    results it compacted. ``results`` lists the ``(holder, key)`` of each tool
+    result's text, oldest first; the caller owns those holders (they are
+    replaced in place). While the body is over ``limit``, each result except
+    the newest is replaced by ``compacted_tool_result`` when that shrinks it.
+    The newest result (the one the model is about to act on, issue #1015),
+    the system and user prompts, assistant turns, tool calls and their ids
+    keep their bytes, so the conversation stays well formed. Unlike the
+    mailbox (modelmailbox.CompactRequest), which may compact every result
+    to keep its own bound, the gateway never compacts the newest. Deterministic:
+    the same payload and limit always give the same bytes. A body that does
+    not fit even then is refused (``UpstreamRequestTooLarge``) and nothing is
+    sent; the broker then salvages the generation. ``done`` (a set of holder
+    ids, updated in place) names results already compacted for this payload:
+    they are never compacted or counted again, so a second fit of the same
+    payload counts only the results it newly compacts."""
+    done = set() if done is None else done
+    raw = encode_payload(payload)
+    if len(raw) <= limit:
+        return raw, 0
+    size, compacted = len(raw), 0
+    for holder, key in results[:-1]:
+        if size <= limit:
+            break
+        content = holder.get(key)
+        if id(holder) in done or not isinstance(content, str):
+            continue
+        marker = compacted_tool_result(len(content.encode()), limit)
+        saved = encoded_size(content) - encoded_size(marker)
+        if saved <= 0:
+            continue
+        holder[key] = marker
+        done.add(id(holder))
+        size -= saved
+        compacted += 1
+    if compacted:
+        raw = encode_payload(payload)
+    if len(raw) > limit:
+        refused = UpstreamRequestTooLarge()
+        refused.size = len(raw)  # the smallest body it could send
+        raise refused
+    return raw, compacted
+
+
+def size_refusal(failure, sent):
+    """Whether an upstream HTTP error refuses the request on its size: a 413,
+    or a 400 whose first bytes name a size bound or whose request was larger
+    than the pre-#1015 bridge kit's 128 KiB bound."""
+    if failure.code == 413:
+        return True
+    if failure.code != 400:
+        return False
+    if sent > MAX_REQUEST_BYTES:
+        return True
+    try:
+        head = failure.read(SIZE_ERROR_BYTES) or b""
+    except Exception:
+        return False
+    return isinstance(head, bytes) and SIZE_REFUSAL.search(head) is not None
+
+
+def _stall_error(seconds):
+    """The failure of a post abandoned by its stall cap (issue #1857): a
+    transient failure without an HTTP status (``upstream_policy``'s
+    ``stall`` class), carrying the cap for the call's event."""
+    error = RuntimeError(STALL_FAILURE)
+    error.stall_seconds = seconds
+    return error
+
+
+def _exchange(url, payload, headers, seconds, read, context=None, seen=None, stall=None):
     """POST once with no proxy and no redirects, then ``read(response,
-    deadline)``. One total deadline covers the whole call: a watchdog armed
+    deadline)`` when the answer's status is in ``COMPLETION_STATUSES`` (200,
+    or 202 from providers that answer a complete completion with it; issue
+    #1829); ``read``'s caller validates the body the same way for both. Any
+    other status is refused before its body is read (``upstream status``,
+    with ``upstream_status`` set; never transient). The accepted status is
+    recorded as ``seen.upstream_status`` when ``seen`` (the ``_Call``) is
+    given; it is reset first, so a post that fails before an answer is
+    accepted leaves None. One total deadline covers the whole call: a watchdog armed
     before connecting shuts the socket down. ``read`` ends early by raising
-    ``_Stop``; the connection is then shut down before the error is raised."""
-    raw = json.dumps(payload).encode()
+    ``_Stop``; the connection is then shut down before the error is raised.
+    ``payload`` is the encoded body (``fit_payload``) or a value to encode; a
+    body over ``MAX_UPSTREAM_REQUEST_BYTES`` is never sent. ``context`` is the
+    installation's private CA context (``upstream_tls_context``), or ``None``
+    for the system trust store. ``stall`` (seconds, below ``seconds``; issue
+    #1857) abandons the post as a stall (``_stall_error``) when no response
+    headers arrived within it; an HTTP error status that did arrive is
+    reported as that status, and the total deadline keeps precedence."""
+    if seen is not None:
+        seen.upstream_status, seen.upstream_streamed, seen.upstream_events = None, False, 0
+        seen.upstream_buffered = False
+    raw = payload if isinstance(payload, bytes) else encode_payload(payload)
+    if len(raw) > MAX_UPSTREAM_REQUEST_BYTES:
+        raise UpstreamRequestTooLarge()
     call = urllib.request.Request(url, data=raw, method="POST", headers=dict(headers, **{"Content-Type": "application/json"}))
-    deadline = _Deadline(seconds)
-    opener = urllib.request.build_opener(_NoRedirect(), urllib.request.ProxyHandler({}), _HTTP(deadline), _HTTPS(deadline))
-    deadline.timer.start()
+    stall = stall if type(stall) in (int, float) and 0 < stall < seconds else None
+    deadline = _Deadline(seconds, stall)
+    opener = urllib.request.build_opener(_NoRedirect(), urllib.request.ProxyHandler({}), _HTTP(deadline), _HTTPS(deadline, context))
+    deadline.start()
     try:
         with opener.open(call, timeout=seconds) as response:
-            if response.status != 200:
-                raise RuntimeError("upstream status")
+            answered = deadline.headers()
+            # A status outside COMPLETION_STATUSES is refused as itself, also
+            # when the cap fired as it arrived (CodeRabbit on #1859).
+            if type(response.status) is not int or response.status not in COMPLETION_STATUSES:
+                refused = RuntimeError("upstream status")
+                refused.upstream_status = response.status if type(response.status) is int else 0
+                raise refused
+            if not answered:
+                # Both timers may have fired before the headers were read:
+                # the deadline keeps precedence (CodeRabbit on #1859).
+                if deadline.expired.is_set():
+                    raise RuntimeError("completion deadline exceeded")
+                # The cap fired as the headers arrived. A 202 may be an
+                # asynchronous job: never posted again (#1830), so it is
+                # refused like an accepted 202 without events.
+                if response.status == ACCEPTED_STATUS:
+                    if seen is not None:
+                        seen.upstream_status = response.status
+                    raise RuntimeError("upstream status: incomplete 202 answer")
+                raise _stall_error(stall)
+            if seen is not None:
+                seen.upstream_status = response.status
             result = read(response, deadline)
     except _Stop as stop:
         deadline.abort()
@@ -1235,54 +1568,40 @@ def _exchange(url, payload, headers, seconds, read):
     except urllib.error.HTTPError as failure:
         # Same message (and log class) as any other backend failure; the
         # status (and Retry-After) lets the gateway retry only a transient one.
+        # Its headers arrived: the stall cap never cuts the body read below
+        # (a size refusal), only the deadline does (CodeRabbit on #1859).
+        deadline.headers()
         if deadline.expired.is_set():
             raise RuntimeError("completion deadline exceeded") from None
+        if type(failure.code) is int and size_refusal(failure, len(raw)):
+            failure.close()
+            raise UpstreamRequestTooLarge() from None
         error = RuntimeError("completion backend failed")
         error.upstream_status = failure.code if type(failure.code) is int else 0
-        error.retry_after = retry_after(failure.headers)
+        # The pacing hints never change the failure: a hint that cannot be
+        # read is no hint (issue #1816). Retry-After, then a soft target for
+        # the wait that the caller clamps.
+        try:
+            error.retry_after = retry_after(failure.headers)
+        except Exception:
+            error.retry_after = None
+        try:
+            error.reset_after = rate_limit_reset(failure.headers)
+        except Exception:
+            error.reset_after = None
         failure.close()
         raise error from None
     except (urllib.error.URLError, OSError, TimeoutError, ValueError, http.client.HTTPException, AttributeError):
         if deadline.expired.is_set():
             raise RuntimeError("completion deadline exceeded") from None
+        if deadline.stalled.is_set():
+            raise _stall_error(stall) from None
         raise RuntimeError("completion backend failed") from None
     finally:
-        deadline.timer.cancel()
+        deadline.cancel()
     if deadline.expired.is_set():
         raise RuntimeError("completion deadline exceeded")
     return result
-
-
-# The longest upstream Retry-After kept (seconds); the gateway bounds its own
-# wait. A digit value past it is still reported, as ``RETRY_AFTER_TOO_LONG``,
-# so the gateway refuses the retry instead of falling back to a short jitter.
-# ``RETRY_AFTER_DIGITS`` bounds the ``int()`` conversion far under Python's
-# own digit limit, which a hostile upstream could otherwise trip inside the
-# HTTPError handler.
-RETRY_AFTER_MAX = 600
-RETRY_AFTER_DIGITS = 3
-RETRY_AFTER_TOO_LONG = RETRY_AFTER_MAX + 1
-
-
-def retry_after(headers):
-    """An upstream ``Retry-After`` in whole seconds (0-600), or ``None`` when
-    absent, repeated or not a plain number (an HTTP date is not honoured). A
-    digit value past the bound reports as ``RETRY_AFTER_TOO_LONG``: present,
-    but asking for more than the gateway waits."""
-    try:
-        values = headers.get_all("Retry-After") or [] if headers is not None else []
-    except AttributeError:
-        return None
-    if len(values) != 1:
-        return None
-    value = values[0].strip()
-    if not value.isascii() or not value.isdigit():
-        return None
-    value = value.lstrip("0") or "0"  # leading zeros never widen the value
-    if len(value) > RETRY_AFTER_DIGITS:
-        return RETRY_AFTER_TOO_LONG
-    seconds = int(value)
-    return seconds if seconds <= RETRY_AFTER_MAX else RETRY_AFTER_TOO_LONG
 
 
 def _read_body(response, deadline):
@@ -1297,9 +1616,9 @@ def _read_body(response, deadline):
     return body
 
 
-def post_json(url, payload, headers, seconds):
+def post_json(url, payload, headers, seconds, context=None, seen=None):
     """POST once and return the bounded JSON answer (see ``_exchange``)."""
-    return json.loads(_exchange(url, payload, headers, seconds, _read_body))
+    return json.loads(_exchange(url, payload, headers, seconds, _read_body, context, seen))
 
 
 class _Stream:
@@ -1319,6 +1638,10 @@ class _Stream:
             except Exception:
                 self.rewrite = None
         self.finish, self.usage, self.done, self.size = None, None, False, 0
+        # The completion events dispatched, mirrored on ``seen`` (a
+        # ``_Call``) when given, so a stream that fails still tells
+        # whether it had delivered any (``Adapter._accepted_failure``).
+        self.events, self.seen = 0, None
         self.data, self.data_size = [], 0  # the current event's data lines
 
     def keep(self, channel, text):
@@ -1371,6 +1694,9 @@ class _Stream:
             self.chunk(chunk)
         except (AttributeError, TypeError):
             raise _Stop(ValueError("invalid completion")) from None
+        self.events += 1
+        if self.seen is not None:
+            self.seen.upstream_events = self.events
 
     def chunk(self, chunk):
         if not isinstance(chunk, dict):
@@ -1479,24 +1805,38 @@ class _Stream:
         return answer
 
 
-def _read_completion(response, deadline, rewrite=None):
+def _read_completion(response, deadline, rewrite=None, seen=None):
     """An SSE stream is assembled while it is guarded; any other answer (a
     server that ignored ``stream``) is read as the bounded JSON body."""
     media = (response.headers.get("Content-Type") or "").split(";")[0].strip().lower()
     if media != "text/event-stream":
+        if seen is not None:
+            # Known from the headers: a body that then fails still counts
+            # as a buffered answer (CodeRabbit on #1859).
+            seen.upstream_buffered = True
         body = _read_body(response, deadline)
         try:
             return json.loads(body)
         except (ValueError, RecursionError):
             raise _Stop(ValueError("invalid completion")) from None
-    return _Stream(DegenerateGuard(), rewrite).read(response, deadline)
+    stream = _Stream(DegenerateGuard(), rewrite)
+    stream.seen = seen
+    return stream.read(response, deadline)
 
 
-def post_completion(url, payload, headers, seconds, rewrite=None):
+def post_completion(url, payload, headers, seconds, rewrite=None, context=None, seen=None):
     """POST once and return the answer in the non-streaming shape, streamed
-    and guarded when the upstream streams (see ``_exchange``)."""
+    and guarded when the upstream streams (see ``_exchange``). The request
+    asks for a stream, so its response headers come before the answer: a
+    caller's stall admission (``seen.stall``, issue #1857) may cap the time
+    to them, and only here."""
+    admitted = getattr(seen, "stall", None)
+    stall = admitted(time.monotonic()) if admitted is not None else None
     answer = _exchange(url, payload, headers, seconds,
-                       lambda response, deadline: _read_completion(response, deadline, rewrite))
+                       lambda response, deadline: _read_completion(response, deadline, rewrite, seen), context, seen,
+                       stall)
+    if seen is not None:
+        seen.upstream_streamed = isinstance(answer, _Stream)
     return answer.answer() if isinstance(answer, _Stream) else answer
 
 
@@ -1513,13 +1853,62 @@ class Adapter:
     shared contract and returns a bounded ``Completion``."""
     name = ""
 
-    def __init__(self, url="", model="", seconds=300, credential="", direct_answers=False, rewrite_guard=True):
+    def __init__(self, url="", model="", seconds=300, credential="", direct_answers=False, rewrite_guard=True,
+                 upstream_limit=MAX_UPSTREAM_REQUEST_BYTES, tls_context=None, omit_sampling=False):
         self.url, self.model, self.seconds, self.credential = url, model, seconds, credential
+        # The installation's omitSamplingParameters (#1603): the request's
+        # SAMPLING_PARAMETERS are never sent upstream, for real calls and the
+        # startup benchmark alike.
+        self.omit_sampling = omit_sampling
+        # The installation's private CA trust (upstream_tls_context), or None.
+        self.tls_context = tls_context
         self.direct_answers, self.rewrite_guard = direct_answers, rewrite_guard
+        self.upstream_limit = min(upstream_limit, MAX_UPSTREAM_REQUEST_BYTES)
 
-    def complete(self, request, seconds=None, probe=False):
+    def send(self, post, payload, results, seconds, call):
+        """``post(body, seconds)`` once with ``payload`` fitted to the
+        upstream's limit (``fit_payload``), recording the body's size on
+        ``call``. An upstream refusal on size (``UpstreamRequestTooLarge``) is
+        retried once per call, with the body compacted to
+        ``SIZE_RETRY_FRACTION`` of the refused one, when at least
+        ``SIZE_RETRY_MIN_SECONDS`` remain; the retry ends at the same
+        deadline. A body that cannot fit is refused before anything is sent."""
+        deadline = time.monotonic() + seconds
+        # The results compacted in this payload, each counted once: a payload
+        # sent again (a degenerate retry) or fitted again (a size retry)
+        # keeps them; a new payload starts over.
+        if call.fitted is not payload:
+            call.fitted, call.compacted_holders = payload, set()
+        raw, _ = self._fit(payload, results, self.upstream_limit, call)
+        call.request_bytes, call.compacted = len(raw), len(call.compacted_holders)
+        try:
+            return post(raw, max(deadline - time.monotonic(), 0.001))
+        except UpstreamRequestTooLarge:
+            if call.size_retries >= SIZE_RETRIES or deadline - time.monotonic() < SIZE_RETRY_MIN_SECONDS:
+                raise
+            # A second body that cannot fit (the newest result stays
+            # verbatim) is refused without a second post: no retry spent.
+            raw, _ = self._fit(payload, results, int(len(raw) * SIZE_RETRY_FRACTION), call)
+            call.request_bytes, call.compacted = len(raw), len(call.compacted_holders)
+            call.size_retries += 1
+            return post(raw, max(deadline - time.monotonic(), 0.001))
+
+    @staticmethod
+    def _fit(payload, results, limit, call):
+        """``fit_payload``, recording a refused body's size on ``call``."""
+        try:
+            return fit_payload(payload, results, limit, call.compacted_holders)
+        except UpstreamRequestTooLarge as refused:
+            call.request_bytes = getattr(refused, "size", None)
+            call.compacted = len(call.compacted_holders)
+            raise
+
+    def complete(self, request, seconds=None, probe=False, stall=None):
         """``probe`` is used only by the startup benchmark, whose prefill and
         generation probes are truncated on purpose; SCC traffic never is.
+        ``stall`` is the gateway's stall admission (issue #1857,
+        ``upstream_policy.stall_admitted`` bound to the call), applied to the
+        streamed posts of this attempt only.
 
         When the guard refuses an answer (``RewriteGuard``: a rewrite or a
         copy, one retry per call for both together), the same
@@ -1536,6 +1925,7 @@ class Adapter:
         messages, tools, names, tokens = validate_request(request)
         validate_parameters(request, names)
         call = _Call(time.monotonic() + (seconds or self.seconds))
+        call.stall = stall
         guard = None
         # Inert when write_file is not offered (a narrowed review gateway).
         if self.rewrite_guard and not probe and WRITE_TOOL in names:
@@ -1549,6 +1939,9 @@ class Adapter:
         try:
             while True:
                 call.rewrite = guard if retried is None else None
+                # Only this attempt's own posts may name an accepted answer
+                # in a failure (``_accepted_failure``).
+                call.upstream_status, call.upstream_events = None, 0
                 try:
                     completion = self.backend(request, messages, tools, names, tokens,
                                               max(call.deadline - time.monotonic(), 0.001))
@@ -1557,9 +1950,10 @@ class Adapter:
                     request, retried = guard.retries[refused.refusal], refused.refusal.kind
                     messages, tools, names, tokens = validate_request(request)
                     continue
-                except Exception:
+                except Exception as failure:
+                    failure = self._accepted_failure(failure, call)
                     if kept is None:
-                        raise
+                        raise failure
                     (completion, refusal), retry = kept, None  # fail open: no worse than without the guard
                 else:
                     try:
@@ -1576,20 +1970,72 @@ class Adapter:
             error.degenerate_retries = call.degenerate_retries
             error.rewrite_retries, error.copy_retries = int(retried == "rewrite"), int(retried == "copy")
             error.delete_retries = int(retried == "delete")
-            raise
+            error.request_bytes, error.tool_results_compacted = call.request_bytes, call.compacted
+            error.size_retries = call.size_retries
+            raise error
         finally:
             self.truncation_ok, self._call = False, None
         completion.degenerate_retries = call.degenerate_retries
         completion.rewrite_retries, completion.rewrite_passed = int(retried == "rewrite"), int(passed == "rewrite")
         completion.copy_retries, completion.copy_passed = int(retried == "copy"), int(passed == "copy")
         completion.delete_retries, completion.delete_passed = int(retried == "delete"), int(passed == "delete")
+        completion.request_bytes, completion.tool_results_compacted = call.request_bytes, call.compacted
+        completion.size_retries = call.size_retries
         # Every adapter's message is normalized here, before the gateway
         # returns it and so before the broker records or digests anything.
         completion.edit_patches_recounted = recount_edit_patches(completion.message)
         return completion
 
+    @staticmethod
+    def _accepted_failure(error, call):
+        """A failure of one ``backend`` attempt (``complete`` resets the
+        call's status before each, so an error after it, such as a refused
+        retry request, is never named) with the status of an answer that
+        was accepted before it failed (``answered_status``, for the call's
+        event only: the retry and pacing policy read ``upstream_status``,
+        which stays unset). A 202 that failed as a backend failure before it
+        delivered any stream event (an empty stream, a stream of comments
+        only, or a buffered body interrupted by the connection; an empty or
+        malformed buffered body is already ``invalid``) is refused as
+        ``upstream status`` instead,
+        so it is never retried as a connection failure: such a 202 may come
+        from an asynchronous provider whose body is a job, and posting
+        again would start the generation again. A 202 stream that had
+        delivered at least one event and then dropped is retried exactly
+        like the same 200 stream (audit of #1830)."""
+        status = call.upstream_status
+        if status is None or getattr(error, "upstream_status", None) is not None:
+            return error
+        if (status == ACCEPTED_STATUS and not call.upstream_events
+                and str(error).startswith("completion backend failed")):
+            error = RuntimeError("upstream status: incomplete 202 answer")
+        try:
+            error.answered_status = status
+        except AttributeError:
+            pass
+        return error
+
     truncation_ok = False
     _call = None
+    # The answers this adapter's upstream gave, by shape (issue #1857): how
+    # many were SSE streams, and whether any was not (``streams_reliably``).
+    streamed_answers = 0
+    unstreamed_answer = False
+
+    def record_shape(self, streamed):
+        """Keeps the shape of one accepted answer."""
+        if streamed:
+            self.streamed_answers = min(self.streamed_answers + 1, STREAM_EVIDENCE)
+        else:
+            self.unstreamed_answer = True
+
+    @property
+    def streams_reliably(self):
+        """Whether every answer so far, and at least ``STREAM_EVIDENCE`` of
+        them, was an SSE stream: only then do the response headers mean the
+        answer is starting, and a stall cap may apply (issue #1857). One
+        buffered answer turns it off for the life of the process."""
+        return self.streamed_answers >= STREAM_EVIDENCE and not self.unstreamed_answer
     # Whether ``backend`` keeps to the ``seconds`` it is given. An adapter
     # that does not could overrun the call's deadline on a rewrite retry, so
     # its refused rewrites are passed through instead of retried.
@@ -1597,6 +2043,16 @@ class Adapter:
 
     def backend(self, request, messages, tools, names, tokens, seconds):
         raise NotImplementedError
+
+    def finished(self, reason, final, truncated):
+        """Refuses a buffered 202 answer whose final reason is not in
+        ``final`` (``upstream_policy.FINISHED_202_OPENAI`` or
+        ``FINISHED_202_ANTHROPIC``): it may be a job still running (audit of
+        #1830). The ``truncated`` reason passes only where truncation does
+        (the startup benchmark's probes)."""
+        if isinstance(reason, str) and (reason in final or (reason == truncated and self.truncation_ok)):
+            return
+        raise ValueError("invalid completion: unfinished 202 answer")
 
 
 class AgentCLIAdapter(Adapter):
@@ -1614,9 +2070,11 @@ class AgentCLIAdapter(Adapter):
 
 
 class OpenAIAdapter(Adapter):
-    """OpenAI-compatible Chat Completions (``/v1/chat/completions``)."""
+    """OpenAI-compatible Chat Completions (``/v1/chat/completions``, or the
+    same under a path prefix)."""
     name = "openai"
     path = "/v1/chat/completions"
+    path_suffix = COMPLETIONS_SUFFIX
     reports_usage = True
 
     def backend(self, request, messages, tools, names, tokens, seconds):
@@ -1625,6 +2083,10 @@ class OpenAIAdapter(Adapter):
         rewrite guard stops (``RewriteRefused``) is retried by ``complete``,
         which shares that one degenerate retry across its attempts. Any other
         failure is returned at once: retrying it is the broker's decision."""
+        # Tool result messages are copied: fitting the body may compact them,
+        # and the caller's request (and the rewrite guard) keep the originals.
+        messages = [dict(m) if m.get("role") == "tool" else m for m in messages]
+        results = [(m, "content") for m in messages if m.get("role") == "tool"]
         payload = {"model": self.model, "messages": messages, "max_tokens": tokens,
                    "stream": True, "stream_options": {"include_usage": True}}
         if self.direct_answers:
@@ -1634,7 +2096,7 @@ class OpenAIAdapter(Adapter):
         if tools:
             payload["tools"] = tools
         for key in ("temperature", "tool_choice"):
-            if key in request:
+            if key in request and not (self.omit_sampling and key in SAMPLING_PARAMETERS):
                 payload[key] = request[key]
         headers = {"Authorization": "Bearer " + self.credential} if self.credential else {}
         deadline = time.monotonic() + seconds
@@ -1642,13 +2104,32 @@ class OpenAIAdapter(Adapter):
         call = self._call or _Call(deadline)
         while True:
             try:
-                answer = post_completion(self.url, payload, headers, max(deadline - time.monotonic(), 0.001), call.rewrite)
+                answer = self.send(lambda body, left: post_completion(self.url, body, headers, left, call.rewrite,
+                                                                         self.tls_context, call),
+                                   payload, results, max(deadline - time.monotonic(), 0.001), call)
             except DegenerateCompletion:
                 if call.degenerate_retries < DEGENERATE_RETRIES and deadline - time.monotonic() >= DEGENERATE_RETRY_MIN_SECONDS:
                     call.degenerate_retries += 1
                     continue
                 raise
-            return self.parse(answer, messages, names)
+            except Exception:
+                # A buffered answer whose body failed (malformed, cut) still
+                # shows the upstream does not always stream.
+                if call.upstream_buffered:
+                    self.record_shape(False)
+                raise
+            self.record_shape(call.upstream_streamed)
+            completion = self.parse(answer, messages, names)
+            if call.upstream_status == ACCEPTED_STATUS:
+                reason = answer["choices"][0].get("finish_reason")
+                if not call.upstream_streamed:
+                    self.finished(reason, FINISHED_202_OPENAI, "length")
+                elif not isinstance(reason, str):
+                    # A 202 stream needs a reason, any reason, but a string:
+                    # a list or object is no reason (review of #1830).
+                    raise ValueError("invalid completion: unfinished 202 answer")
+            completion.upstream_status = call.upstream_status  # this answer's own (see _Call)
+            return completion
 
     def parse(self, answer, messages, names):
         """The bounded completion from one answer in the non-streaming shape."""
@@ -1678,9 +2159,11 @@ class OpenAIAdapter(Adapter):
 
 
 class AnthropicAdapter(Adapter):
-    """Anthropic Messages API (``/v1/messages``)."""
+    """Anthropic Messages API (``/v1/messages``, or the same under a path
+    prefix)."""
     name = "anthropic"
     path = "/v1/messages"
+    path_suffix = MESSAGES_SUFFIX
     version = "2023-06-01"
     reports_usage = True
 
@@ -1740,13 +2223,27 @@ class AnthropicAdapter(Adapter):
             payload["temperature"] = min(float(request["temperature"]), 1.0)
         return payload
 
+    def sampling(self, payload):
+        """``payload`` without the sampling parameters when the installation
+        omits them."""
+        return {k: v for k, v in payload.items() if k not in SAMPLING_PARAMETERS} if self.omit_sampling else payload
+
     def backend(self, request, messages, tools, names, tokens, seconds):
-        payload = dict(self.translate(messages, tools, request), model=self.model, max_tokens=tokens)
-        answer = post_json(self.url, payload, {"x-api-key": self.credential, "anthropic-version": self.version}, seconds)
+        payload = dict(self.sampling(self.translate(messages, tools, request)), model=self.model, max_tokens=tokens)
+        # translate builds fresh blocks, so fitting may compact them in place.
+        results = [(block, "content") for turn in payload["messages"] for block in turn["content"]
+                   if block.get("type") == "tool_result"]
+        headers = {"x-api-key": self.credential, "anthropic-version": self.version}
+        call = self._call or _Call(time.monotonic() + seconds)
+        answer = self.send(lambda body, left: post_json(self.url, body, headers, left, self.tls_context, call),
+                           payload, results, seconds, call)
+        status = call.upstream_status
         if not isinstance(answer, dict) or answer.get("role") != "assistant" or not isinstance(answer.get("content"), list):
             raise ValueError("invalid completion")
         if answer.get("stop_reason") == "max_tokens" and not self.truncation_ok:
             raise ValueError("truncated completion")
+        if status == ACCEPTED_STATUS:
+            self.finished(answer.get("stop_reason"), FINISHED_202_ANTHROPIC, "max_tokens")
         text, proposed = [], []
         for block in answer["content"]:
             kind = block.get("type") if isinstance(block, dict) else None
@@ -1761,8 +2258,8 @@ class AnthropicAdapter(Adapter):
         usage = answer.get("usage") if isinstance(answer.get("usage"), dict) else {}
         prompt, completion = _count(usage.get("input_tokens")), _count(usage.get("output_tokens"))
         if prompt is None or completion is None:
-            return Completion(result, _estimate(json.dumps(messages)), _estimate(content), True)
-        return Completion(result, prompt, completion, False)
+            return Completion(result, _estimate(json.dumps(messages)), _estimate(content), True, upstream_status=status)
+        return Completion(result, prompt, completion, False, upstream_status=status)
 
 
 ADAPTERS = {adapter.name: adapter for adapter in (AgentCLIAdapter, OpenAIAdapter, AnthropicAdapter)}
@@ -1784,7 +2281,7 @@ def adapter_from_environ(environ=os.environ):
         raise RuntimeError("model gateway rewrite guard invalid")
     if cls is AgentCLIAdapter:
         return cls(seconds=int(seconds), rewrite_guard=guard == "true")
-    url = fixed_url(environ.get("AI_SDLC_MODEL_UPSTREAM_URL", ""), cls.path)
+    url = fixed_url(environ.get("AI_SDLC_MODEL_UPSTREAM_URL", ""), cls.path_suffix)
     model = environ.get("AI_SDLC_MODEL_UPSTREAM_MODEL", "")
     if not MODEL_ALIAS.fullmatch(model):
         raise RuntimeError("model upstream unavailable")
@@ -1794,4 +2291,26 @@ def adapter_from_environ(environ=os.environ):
     direct = environ.get("AI_SDLC_MODEL_UPSTREAM_DIRECT_ANSWERS", "false")
     if direct not in ("true", "false"):
         raise RuntimeError("model upstream unavailable")
-    return cls(url, model, int(seconds), credential, direct == "true", guard == "true")
+    omit = environ.get(OMIT_SAMPLING_ENV, "false")
+    if omit not in ("true", "false"):
+        raise RuntimeError("model upstream sampling setting invalid")
+    # A private CA bundle only ever narrows HTTPS trust: with plain HTTP it
+    # would protect nothing, so that combination refuses to start.
+    ca_file = environ.get(UPSTREAM_CA_ENV, "")
+    if ca_file and urlsplit(url).scheme != "https":
+        raise RuntimeError("model upstream CA bundle unavailable")
+    return cls(url, model, int(seconds), credential, direct == "true", guard == "true", upstream_limit(environ),
+               upstream_tls_context(ca_file), omit == "true")
+
+
+def upstream_limit(environ=os.environ):
+    """The installation's declared upstream request limit (optional), bounded
+    by the gateway's own ceiling; unset or empty keeps that ceiling. A value
+    that is not a plain integer within the bounds refuses to start."""
+    value = environ.get(UPSTREAM_MAX_REQUEST_ENV, "")
+    if value == "":
+        return MAX_UPSTREAM_REQUEST_BYTES
+    if (not value.isascii() or not value.isdigit() or value != str(int(value))
+            or not UPSTREAM_MAX_REQUEST_MIN <= int(value) <= UPSTREAM_MAX_REQUEST_MAX):
+        raise RuntimeError("model upstream request limit invalid")
+    return min(int(value), MAX_UPSTREAM_REQUEST_BYTES)

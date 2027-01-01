@@ -18,6 +18,8 @@ import (
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/normalizedevent"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/platform/bootstrap"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/platform/service"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/project"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/scopefit"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/store"
 )
 
@@ -49,11 +51,12 @@ func signedEffect(component *bootstrap.Component, config intake.Config, trusted 
 		}
 		p := PolicyFromContract(trusted)
 		p.RequireAuthorizedAdmission = true
-		result := Evaluate(Issue{Repository: snapshot.Repository, Number: snapshot.Issue.Number, Revision: snapshot.Revision, Title: snapshot.Issue.Title, Body: snapshot.Issue.Body, AcceptanceCriteria: normalizedevent.ExtractAcceptanceCriteria(snapshot.Issue.Body), RequestedBy: snapshot.Issue.User.Login, AuthorizedBy: snapshot.AuthorizedActor.Login}, p)
+		result := EvaluateInScope(Issue{Repository: snapshot.Repository, Number: snapshot.Issue.Number, Revision: snapshot.Revision, Title: snapshot.Issue.Title, Body: snapshot.Issue.Body, AcceptanceCriteria: normalizedevent.ExtractAcceptanceCriteria(snapshot.Issue.Body), RequestedBy: snapshot.Issue.User.Login, AuthorizedBy: snapshot.AuthorizedActor.Login}, p, boundScope(snapshot.Repository, policy.ProjectSHA256))
 		if !snapshot.Eligible {
 			result.Decision = Rejected
 			result.Reasons = []string{"Issue is closed or its current admission authorization was withdrawn."}
 			result.Codes = []string{string(admissionfeedback.Ineligible)}
+			result.Warnings, result.WarningCodes = nil, nil
 		}
 		decision := intake.Admission{Snapshot: snapshot, Decision: string(result.Decision), Risk: result.Risk, Reasons: result.Reasons, RequiredGates: result.RequiredGates, PolicyVersion: result.PolicyVersion}
 		if err := decision.Validate(config); err != nil {
@@ -76,6 +79,22 @@ func signedEffect(component *bootstrap.Component, config intake.Config, trusted 
 		}
 		return json.Marshal(map[string]any{"decision": decision.Decision, "generation": snapshot.Generation})
 	}
+}
+
+// boundScope is the publication scope of the manifest the current policy
+// binds for the repository (the digest-checked manifest Authority just
+// loaded, or a built-in reference), or nil when none is bound: scope fit
+// then does not run.
+func boundScope(repository, projectSHA256 string) *scopefit.Scope {
+	manifest, ok := project.Bound(repository, projectSHA256)
+	if !ok {
+		return nil
+	}
+	scope, ok := scopefit.FromManifest(manifest)
+	if !ok {
+		return nil
+	}
+	return &scope
 }
 
 // feedbackEnabled is the installation option (a variable only so the signed
@@ -104,12 +123,18 @@ func recordFeedbackIsolated(ctx context.Context, tx *sql.Tx, snapshot intake.Sna
 // can act on, in the decision's own transaction (docs/operations/
 // admission-feedback.md). An ineligible snapshot (closed issue, withdrawn
 // label or authorization) is never commented. The journal keeps one comment
-// per issue content revision; it holds only the fixed codes.
+// per issue content revision; it holds only the fixed codes: the blocking
+// codes and the advisory readiness codes, which the comment lists apart.
 func recordFeedback(ctx context.Context, tx *sql.Tx, snapshot intake.Snapshot, result Result) (bool, error) {
 	if !snapshot.Eligible || !admissionfeedback.Commented(string(result.Decision)) {
 		return false, nil
 	}
-	codes, err := admissionfeedback.Normalize(result.Codes)
+	codes, err := admissionfeedback.Normalize(append(slices.Clone(result.Codes), result.WarningCodes...))
+	if err != nil {
+		// Advisories never cost the author the comment: past the code
+		// bound, only the blocking codes are journaled.
+		codes, err = admissionfeedback.Normalize(result.Codes)
+	}
 	if err != nil || slices.Contains(codes, string(admissionfeedback.Ineligible)) {
 		return false, errors.New("invalid admission feedback")
 	}

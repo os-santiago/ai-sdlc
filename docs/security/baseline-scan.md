@@ -40,6 +40,9 @@ fingerprint and fails the gate — suppression never excuses recurrence.
 | `6755891…:tools/test_dependency_cache_install.py:generic-api-key:72` | `generic-api-key` | `tools/test_dependency_cache_install.py` | `false-positive` | The pinned sha256 dependency-overlay-key test vector shared with the Go tests (a digest of two synthetic keys), inline in an assertion on a variable named `key`; never a credential. Moved to the constant `GO_OVERLAY_VECTOR` so no detector matches; exact historical fingerprint only. |
 | `e543fb9…:tools/test_install_model_probe.py:jwt:186` | `jwt` | `tools/test_install_model_probe.py` | `false-positive` | Synthetic JWT (a sample header and payload with a fake signature) in the model probe redaction test (PR #1105); never a real token. Current sources build it from parts. |
 | `e543fb9…:tools/test_install_model_probe.py:stripe-access-token:190` | `stripe-access-token` | `tools/test_install_model_probe.py` | `false-positive` | Synthetic Stripe-shaped `sk_live_` string in the same redaction test; never a real key. Current sources build it from parts. |
+| `fc08a21…:tools/test_openshift_operator_credential_install.py:openshift-user-token:1033` | `openshift-user-token` | `tools/test_openshift_operator_credential_install.py` | `false-positive` | The pinned OAuthAccessToken object name (`sha256~` and the unpadded base64url SHA-256 of a dummy token) in the `oauth_token_name` known-answer test (PR #1320); a digest of a fixture, never a token. Current sources split it so no detector matches. |
+| `fb0185a…:tools/test_openshift_console_route_prerequisites_install.py:generic-api-key:28` | `generic-api-key` | `tools/test_openshift_console_route_prerequisites_install.py` | `false-positive` | Synthetic base64 marker (`operator-owned`) standing for an existing cookie Secret's data, which the tests assert is never read, reported or replaced; never a credential. Current sources build it at run time so no detector matches; exact historical fingerprint only. |
+| `7e54da1…:runtime/k8s/internal/apifloor/generate_test.go:generic-api-key:38` | `generic-api-key` | `runtime/k8s/internal/apifloor/generate_test.go` | `false-positive` | A comment naming the opt-in environment variable of the floor regeneration check, set to `1` (PR #1428); never a credential. Renamed so no detector matches; exact historical fingerprint only. |
 
 (Fingerprints abbreviated for readability; `.gitleaksignore` carries the
 full 40-char commit SHAs.)
@@ -55,3 +58,110 @@ full 40-char commit SHAs.)
    from the report to `.gitleaksignore` and add a row to the table above
    in the same commit.
 4. Never add a live credential's fingerprint to `.gitleaksignore`.
+
+## CodeQL scope and alert policy
+
+CodeQL (`.github/workflows/codeql.yml`) reads `.github/codeql/codeql-config.yml`,
+which excludes test-only code: `test_*.py`, `*_test.py`, `conftest.py`,
+the Ansible evaluation `tests/` tree, the flow-console web
+`src/test/` tree and `*.test.js`/`*.test.ts`. Go tests are never compiled by
+the extraction build.
+
+Why: tests and fake services deliberately store and print fake credentials
+(for example a password file for an in-process fake server inside a temporary
+directory). CodeQL's clear-text storage and logging queries flagged each of
+these, and every one needed a manual dismissal. Alerts #23, #29, #46 and #47
+were all of this kind.
+
+What this costs: excluded paths lose every CodeQL query, not only the
+credential ones, so a test that, for example, prints a runtime environment
+credential is no longer flagged by dataflow analysis.
+
+What still covers tests: they remain in scope for gitleaks, which scans
+incoming commits on pull requests and on pushes to `main`, and the full history on its
+schedule, and fails the job on any unsuppressed finding or scanner error (the
+suppressed fingerprints are listed above). gitleaks only detects literal secret
+shapes; it does not see credentials that exist only at runtime.
+
+The fixture files `.github/codeql/fixtures/secret-ref/*.py` are excluded for
+the opposite reason: it deliberately logs, stores and hashes sensitive values, and the
+codeql (python) job analyses it on its own (see below) and fails unless those
+alerts are reported.
+
+Production code is never excluded. An alert in shipped code needs either a real
+fix or a human dismissal with a written reason; agents do not dismiss alerts and
+do not reshape code only to avoid a query. Adding a path to `paths-ignore`
+requires that the path is test-only (not imported by shipped code), named
+exactly rather than by a broad glob where practical, and a reviewed change to
+this section.
+
+### Secret names versus values (issue #1827)
+
+CodeQL's sensitive-data queries (`py/clear-text-logging-sensitive-data`,
+`py/clear-text-storage-sensitive-data`, `*/weak-sensitive-data-hashing`)
+find their sources by **identifier name**. A variable such as `SIM_SECRET`
+that holds a Secret's *name* is classified as a secret *value*, and every
+line that prints it is reported. Alerts #41-#43, #48 and #56 were of this
+kind. Alert #24 (Go) was too: its only source is the rule label constant
+`secretscan.RuleGoogleAPIKey = "google-api-key"`, which reaches
+`authority.Digest()` as part of the redaction placeholder
+`[redacted:google-api-key]` in an already redacted review request.
+
+Models-as-data barriers cannot address this in CodeQL 2.27.7. A barrier takes
+effect only for queries that consult its kind ("The barrier kind must match
+the kind used in the query where the barrier should take effect", CodeQL docs,
+*Customizing library models for Go/Python*). None of these queries consults
+any kind: `go-all` 9.0.1 and `python-all` 7.2.11 give them no models-as-data
+barrier.
+
+What the repository does instead:
+
+- Python installer code carries Secret names as `tools/secret_ref.SecretRef`
+  and renders `ref.name`. In CodeQL 2.27.7, taint on an object does not flow
+  to an attribute read, so a name read this way from a variable named like a
+  secret is not reported. A value *stored into* an attribute of an object is
+  still tracked; the fixture below checks both.
+- What a SecretRef can hold is closed at run time: its constructor accepts
+  only names in the reviewed `DECLARED` list, `.scoped(repository)` appends
+  the first 16 hex characters of the SHA-256 of a validated owner/name, and
+  `name` is recomputed from those validated parts on every read. So an
+  instance built any other way (`ref.__class__(v)`, `type(ref)(v)`,
+  `object.__new__` with `object.__setattr__`, copy, pickle) yields a declared
+  name or raises. It cannot be subclassed. `tools/test_secret_ref.py`
+  exercises each route.
+- `tools/check_secret_ref.py` (actionlint job) parses every shipped Python
+  file. It refuses any construction other than one string literal, and any
+  assignment, deletion or `setattr` on the secret_ref module or on a class
+  reached through an instance (monkeypatching `DECLARED`, `_derive` or
+  `name`). Its named residuals fall into two groups:
+  - Construction through an instance or reflection: harmless, because the
+    runtime closure refuses whatever they pass.
+  - Monkeypatching through a plain alias, `sys.modules`, `vars()` or a class
+    held in a variable: not harmless; review covers it.
+- `tools/check_codeql_fixture.py` runs `.github/codeql/fixtures/secret-ref/`
+  in the codeql (python) job, with the same CLI and query packs as the
+  analysis. Each line marked `codeql-expect` must be reported: real passwords
+  and secrets that are logged, stored or hashed, including a value next to a
+  `SecretRef` name and a value stored in another object's attribute, plus the
+  plain-string name that shows the false positive. Lines marked
+  `codeql-residual` may or may not be reported: these are routes CodeQL does
+  not see, each closed at run time as above. Every other line must not be
+  reported. A CodeQL upgrade that changes either half fails the job.
+- Enforcement: `codeql (python)` and `actionlint / lint` are required checks
+  on main, and the fixture and lint steps fail their jobs.
+  `tools/test_check_secret_ref_wiring.py` pins both steps (no step removal,
+  `if:`, `continue-on-error` or `|| true`). Review of those jobs covers its
+  named residual: an earlier step that changes what the pinned step runs.
+- Go has no equivalent here. The alert-24 source is a rule label that flows by
+  string concatenation, and no type changes that without reshaping code to
+  avoid the query.
+
+Triage before any dismissal:
+
+1. Download the SARIF of the analysis
+   (`gh api -H 'Accept: application/sarif+json' repos/OWNER/REPO/code-scanning/analyses/ID`).
+2. Read every code flow from its source node to its sink.
+3. If a credential value reaches the sink, fix the code.
+4. Otherwise, write the evidence in the pull request: the source node, the
+   path, and why it is a name, not a value.
+5. The owner decides on the dismissal and writes its reason.

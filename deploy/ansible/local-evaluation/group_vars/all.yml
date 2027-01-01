@@ -39,6 +39,12 @@ ai_sdlc_tool_paths: {}
 # <root>/<cluster>, <root>/<cluster>/kubeconfig, <root>/<cluster>/shared.
 ai_sdlc_state_root: "{{ lookup('ansible.builtin.env', 'XDG_STATE_HOME') | default(lookup('ansible.builtin.env', 'HOME') + '/.local/state', true) }}/ai-sdlc"
 ai_sdlc_kube_context: "kind-{{ ai_sdlc_cluster }}"
+# Platform of the installed cluster: kind (the ownership marker
+# <state>/<cluster>/ownership.json) or openshift (the installation record
+# <state>/<cluster>/openshift-ownership.json, whose context then replaces
+# ai_sdlc_kube_context). The battery, measure and report roles check the
+# ownership of this platform; cluster.yml and the caches always use kind.
+ai_sdlc_platform: kind
 ai_sdlc_shared_path: /var/local/ai-sdlc-shared
 ai_sdlc_kind_network: kind
 

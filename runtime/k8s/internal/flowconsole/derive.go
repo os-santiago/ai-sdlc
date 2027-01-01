@@ -8,14 +8,19 @@
 package flowconsole
 
 import (
+	pathpkg "path"
+	"slices"
 	"sort"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/candidate"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/flowevent"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/nochange"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/project"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/repair"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/reviewresult"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/steptrace"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/store"
 )
@@ -45,14 +50,27 @@ const DefaultStaleWait = 10 * time.Minute
 // #982) is a refusal of the work too; a publication whose pinned source
 // could not be fetched within its bounded attempts (source-unavailable) is a
 // safe stop, and so is one stopped because main moved after the candidate's
-// source was read (base-moved, issue #1265): not a defect of the work.
+// source was read (base-moved, issue #1265): not a defect of the work. A
+// review stopped because the issue's acceptance criteria contradict each
+// other or cannot be satisfied under the project's verification
+// (criterion-conflict, issue #1022) is a verdict too: on the issue as
+// written, which needs its author, so the factory reads it as review-refused
+// with that cause, and no repair follows it.
+//
+// Under strictChecks, a merge stopped because a check that is not required
+// failed for good with a real finding and stayed failed for the bounded wait
+// (non-required-check-failed, issue #1502) is a verdict on the work too. One
+// stopped because such a check failed on infrastructure that its one re-run
+// could not clear (non-required-check-infra-failure: CodeQL default setup
+// cannot be re-run, for example) is a safe stop: nothing says the work is
+// wrong.
 //
 // closureWindow bounds how long after a merge's issue-closed step a refusal
 // at the same risk still counts as the closed issue's own revision.
 const closureWindow = 10 * time.Minute
 
-var verdictReasons = map[string]bool{"rejected": true, "comparison-failed": true, "request-changes": true, "required-check-failed": true,
-	"out-of-publication-scope": true, "delta-too-large": true, "tree-plan-refused": true}
+var verdictReasons = map[string]bool{"rejected": true, "comparison-failed": true, "request-changes": true, "required-check-failed": true, store.MergeNonRequiredCheckFailed: true,
+	"out-of-publication-scope": true, "delta-too-large": true, "tree-plan-refused": true, store.ReviewCriterionConflict: true}
 
 type deriver struct {
 	now    time.Time
@@ -80,9 +98,11 @@ func Derive(j store.FlowJournal, options DeriveOptions) []flowevent.Event {
 	d.verdicts("verification", j.Verifications, group(j.VerificationEffects), nil, successors(j.Reviews))
 	d.repairDecisions(j.RepairDecisions)
 	d.verdicts("review", j.Reviews, group(j.ReviewEffects), groupCalls(j.ReviewModelCalls), successors(j.Publications))
+	d.reviewRepairDecisions(j.ReviewRepairDecisions)
 	d.verdicts("publication", j.Publications, group(j.PublicationEffects), nil, nil)
 	d.externalReview(j.ReviewRounds, j.ReviewReplies)
 	d.verdicts("merge", j.Merges, group(j.MergeEffects), nil, nil)
+	d.strandings(j.Strandings)
 	d.deliveries(j.Deliveries, j.DeliveryEffects, j.DeliveryClears)
 	// Admissions last: a rejection is labelled from the work events above.
 	d.admissions(j.Admissions, d.mergedIssues(j.Merges), d.workTransitions())
@@ -215,15 +235,32 @@ func (d *deriver) intake(rows []store.FlowIntake) {
 // as one event per held issue, keyed by the issue as its row is: a hold that
 // ends and begins again before the console reads it revises the same event,
 // so no earlier wait is left open. An active hold is the issue
-// waiting at intake: step held, the hold's bounded reason (repository-busy)
-// as diagnostic. It is dated at the hold's latest renewal, not at its start,
+// waiting at intake: step held, the hold's bounded reason (repository-busy,
+// or repository-not-ready with its cause as attribute reason) as
+// diagnostic. It is dated at the hold's latest renewal, not at its start,
 // so a hold longer than the console window (a quarantine can last days) is
 // not pruned while it is still active; waitedMs is how long it has waited
 // so far (the start is its time minus waitedMs). A released hold is the same
 // event closed (completed), dated at its release. The collector revises
 // these events in place (intakeHold), so a page sees waitedMs grow and the
-// wait close without a second event. A held issue has no intake revision
-// yet; once its lane is free the intake records it and the hold ends.
+// wait close without a second event.
+//
+// A held issue is recorded admission-only (issue #1355), so admission
+// decides it while it waits: a hold whose held revision admission accepted
+// carries the attribute decision=accepted, and a lane hold (repository-busy)
+// is then shown as DiagnosticAdmittedWaitingForLane. A refused issue's hold
+// ends at once. Once the lane is free the intake records the accepted issue
+// for dispatch and the hold ends.
+//
+// The acceptance must decide the held content (issue #1384): an issue edited
+// while still held is recorded again, and until admission decides the new
+// revision the earlier acceptance is stale — the hold stays a plain hold.
+// Admission's head advances independently of the intake's, so it may decide
+// the earlier revision after the newer one was recorded: neither the newest
+// admission nor its timing names the held revision. The journal therefore
+// carries the held revision's own decision (FlowIntakeHold.HeldDecision),
+// matched in the database by its exact revision and generation; a console
+// that cannot read it shows a plain hold (the journal is then partial).
 func (d *deriver) intakeHolds(rows []store.FlowIntakeHold) {
 	for _, h := range rows {
 		if !flowevent.IsName(h.Reason) || h.ObservedAt.Before(h.HeldSince) {
@@ -237,11 +274,76 @@ func (d *deriver) intakeHolds(rows []store.FlowIntakeHold) {
 			}
 			kind, at = flowevent.KindCompleted, *h.ReleasedAt
 		}
-		attributes := attrs("waitedMs", strconv.FormatInt(ms(at.Sub(h.HeldSince)), 10))
-		d.emitWithID(flowevent.KindWaiting, "held", l, "intake", "held", kind, h.Reason, at, 0, 0, attributes,
+		decision := ""
+		diagnostic := h.Reason
+		if h.HeldDecision == "accepted" {
+			decision = h.HeldDecision
+			if h.Reason == store.LaneHoldReason {
+				diagnostic = DiagnosticAdmittedWaitingForLane
+			}
+		}
+		// A readiness hold (repository-not-ready, migration 0078) carries its
+		// cause (checking, or a definitive readiness cause) as reason.
+		attributes := attrs("waitedMs", strconv.FormatInt(ms(at.Sub(h.HeldSince)), 10), "reason", name(h.Cause), "decision", decision)
+		d.emitWithID(flowevent.KindWaiting, "held", l, "intake", "held", kind, diagnostic, at, 0, 0, attributes,
 			h.Repository, strconv.Itoa(h.Issue), "held")
 	}
 }
+
+// Stranded publication diagnostics (issue #1508,
+// docs/operations/merge-controller.md#stranded-publications).
+const (
+	DiagnosticMergeStranded              = "merge-stranded"
+	DiagnosticMergeSuperseded            = "merge-superseded"
+	DiagnosticMergeSupersessionUncertain = "merge-supersession-uncertain"
+	DiagnosticMergeMergedOutside         = "merge-merged-outside"
+)
+
+// strandingEvent reports a stranded publication's blocked event: the
+// collector refreshes it in place when the recorded reason changes.
+func strandingEvent(e flowevent.Event) bool {
+	return e.Stage == "merge" && e.Step == "stranded"
+}
+
+// strandings emits each stranded publication on its lane: blocked at merge
+// (merge-stranded, with the closed reason) from its first observation, then
+// stopped safely once the release manager superseded its pull request
+// (merge-superseded) or could not tell whether it did
+// (merge-supersession-uncertain), or completed when the supersession found
+// its pull request merged outside (merge-merged-outside). The blocked event
+// keeps its ID when the reason changes; the collector refreshes it. A
+// retried publication has no blocked event, only its outcome.
+func (d *deriver) strandings(rows []store.FlowStranding) {
+	for _, s := range rows {
+		if s.ObservedAt.Before(s.FirstObservedAt) {
+			continue
+		}
+		l := link{repository: s.Repository, issue: s.Issue, workItem: s.WorkItem, attempt: s.Attempt}
+		reason := attrs("reason", name(s.Reason))
+		// A retried publication (issue #1587) blocks nothing: its lane
+		// already stopped and a newer generation replaced it, so only its
+		// supersession outcome is shown.
+		if s.Reason != store.StrandedRetried {
+			d.emit(l, "merge", "stranded", flowevent.KindBlocked, DiagnosticMergeStranded, s.FirstObservedAt, 0, 0, reason, s.PublicationID)
+		}
+		if s.FinishedAt == nil {
+			continue
+		}
+		switch s.State {
+		case store.SupersessionSuperseded:
+			d.emit(l, "merge", "superseded", flowevent.KindStoppedSafely, DiagnosticMergeSuperseded, *s.FinishedAt, 0, 0, reason, s.PublicationID)
+		case store.SupersessionUncertain:
+			d.emit(l, "merge", "superseded", flowevent.KindStoppedSafely, DiagnosticMergeSupersessionUncertain, *s.FinishedAt, 0, 0, reason, s.PublicationID)
+		case store.SupersessionMerged:
+			d.emit(l, "merge", "merged-outside", flowevent.KindCompleted, DiagnosticMergeMergedOutside, *s.FinishedAt, 0, 0, reason, s.PublicationID)
+		}
+	}
+}
+
+// DiagnosticAdmittedWaitingForLane is a lane hold (repository-busy) whose
+// issue admission already accepted (issue #1355): admitted, waiting for the
+// repository's lane before it is dispatched into generation.
+const DiagnosticAdmittedWaitingForLane = "admitted-waiting-for-lane"
 
 // intakeHold reports an intake hold event: the collector revises it in place
 // as the hold is renewed or released.
@@ -508,6 +610,56 @@ func repairKinds(rows []store.FlowRepair) map[string]string {
 	return out
 }
 
+// spentRepairs names the repairs that spent the repair budget of a refused
+// candidate (issue #1876) from the candidate's own repair kind (repaired,
+// "" for an original) and attempt, in attempt order and joined by ":": a
+// first repair (attempt 2) spent its own kind; a second repair (attempt 3)
+// always follows a repair of the other kind (the database admits no other
+// chain, 0112), so it spent both, the other kind first. It is "" for an
+// original, whose refusal spent nothing.
+func spentRepairs(repaired string, attempt int) string {
+	switch {
+	case repaired != "verification" && repaired != "review":
+		return ""
+	case attempt == 3 && repaired == "review":
+		return "verification:review"
+	case attempt == 3:
+		return "review:verification"
+	case attempt == 2:
+		return repaired
+	}
+	return ""
+}
+
+// repairDecision renders one terminal or forwarded repair decision on the
+// refused attempt's stage (verification or review): progressed when
+// forwarded (the child generation follows as the next attempt), failed for a
+// refusal of a repaired candidate, and stopped-safely for any other terminal
+// outcome (not authorized, no test report, expired, exhausted, stale). A
+// refusal of a repaired candidate is named repair-budget-spent, with the
+// repairs that spent the budget (attribute spent), when the refused attempt
+// is a repair child (issue #1876); the status attribute keeps the outcome.
+func (d *deriver) repairDecision(l link, stage, outcome, repaired string, at time.Time, key string) {
+	kind, diagnostic := flowevent.KindStoppedSafely, outcome
+	var extra []string
+	switch outcome {
+	case "forwarded":
+		kind, diagnostic = flowevent.KindProgressed, ""
+	case "terminal-rejection":
+		kind = flowevent.KindFailed
+		if spent := spentRepairs(repaired, l.attempt); spent != "" {
+			diagnostic = RepairBudgetSpent
+			extra = []string{"spent", spent}
+		}
+	}
+	d.emit(l, stage, "repair", kind, diagnostic, at, 0, 0, attrs(append([]string{"repair", stage, "status", outcome}, extra...)...), key)
+}
+
+// RepairBudgetSpent is the diagnostic of a refusal that ended the work
+// because the repair budget was already spent on the refused candidate's own
+// repairs (issue #1876).
+const RepairBudgetSpent = "repair-budget-spent"
+
 func (d *deriver) executions(rows []store.FlowExecution, effects map[string][]store.FlowEffect, calls map[string][]store.FlowModelCall, tools map[string][]store.FlowToolCall, repairs map[string]string) {
 	for _, r := range rows {
 		l := d.link(r.FlowLink)
@@ -525,6 +677,11 @@ func (d *deriver) executions(rows []store.FlowExecution, effects map[string][]st
 		d.effects(l, "execution", effects[r.ID], key)
 		d.calls(l, "execution", calls[r.ID], r.UpdatedAt, key)
 		d.tools(l, tools[r.ID], key)
+		if r.Engine != nil {
+			// The attempt's engine self-report (engine.go): shown and
+			// counted, never a classification input.
+			d.emit(l, "execution", "engine", flowevent.KindProgressed, "", r.Engine.ObservedAt, 0, 0, engineAttributes(r.Engine), key)
+		}
 		exitCode, changes, modelCalls := "", "", ""
 		if r.ExitCode != nil {
 			exitCode = strconv.Itoa(*r.ExitCode)
@@ -545,6 +702,7 @@ func (d *deriver) executions(rows []store.FlowExecution, effects map[string][]st
 				attrs("changes", changes, "modelCalls", modelCalls, "exitCode", exitCode, "trace", traceAttribute(r.Trace), "generationEnded", generationEnded(r.ExitCode)), key)
 		case r.State == "stopped":
 			diagnostic, kind := r.StopReason, flowevent.KindStoppedSafely
+			noChange, noChangeCounts, syntaxFile, syntaxLine := "", "", "", ""
 			if refusal, ok := candidate.CaptureRefusalOf(r.StopReason); ok {
 				// A refused capture names its reason, even after a
 				// step-budget exit (whose code is also observed). A repair
@@ -561,13 +719,46 @@ func (d *deriver) executions(rows []store.FlowExecution, effects map[string][]st
 			} else if r.ExitCode != nil {
 				diagnostic = "worker-exit-" + exitCode
 				// A verification repair that ended without changing the
-				// refused candidate (SCC exit 10) has nothing to verify.
-				if *r.ExitCode == candidate.NoChangeExitCode && repairs[r.ID] == "verification" {
-					diagnostic = repair.NoChangeStage
+				// refused candidate (SCC exit 10) has nothing to verify; an
+				// initial generation that ended so proposed no change
+				// (#1327). Exit 10 of a review or external review repair
+				// keeps the bare exit code.
+				if *r.ExitCode == candidate.NoChangeExitCode {
+					switch {
+					case repairs[r.ID] == "verification":
+						diagnostic = repair.NoChangeStage
+					case repairs[r.ID] == "" && r.Attempt == 1:
+						diagnostic = candidate.GenerationNoChangeStage
+						noChange, noChangeCounts = noChangeAttributes(r.NoChangeCause, r.NoChangeCounts)
+					}
+				}
+				// A worker the controller stopped after a failed model call
+				// names that call's stop (issue #1634): the model provider
+				// (model-provider, model-provider-rate-limited, ...) instead
+				// of the bare worker-exit-27. A row without one, or written
+				// before migration 0091, keeps the exit code.
+				if *r.ExitCode == candidate.ModelFailureExitCode && slices.Contains(store.ModelStops, r.ModelStop) {
+					diagnostic = "model-" + r.ModelStop
+				}
+				// The launcher's syntax gate refused the candidate (issue
+				// #1831): it never reached verification. The stop names the
+				// first unparseable file and its line when the row has them.
+				// A generation a launcher budget ended before its candidate
+				// parsed (exit 30 or 31, issue #1865) is named by that
+				// budget, a safe stop like the budget itself, with the same
+				// file and line: the budget is the cause, the unparseable
+				// file its symptom.
+				if code := int32(*r.ExitCode); candidate.SyntaxRefusedExitCode(code) {
+					diagnostic, kind = candidate.SyntaxRefusedStage(code), flowevent.KindFailed
+					if code != candidate.SyntaxInvalidExitCode {
+						kind = flowevent.KindStoppedSafely
+					}
+					syntaxFile, syntaxLine = syntaxAttributes(r.SyntaxPath, r.SyntaxLine)
 				}
 			}
 			d.emit(l, "execution", "stop", kind, diagnostic, r.UpdatedAt, ms(r.UpdatedAt.Sub(start)), 0,
-				attrs("reason", r.StopReason, "phase", r.Phase, "exitCode", exitCode, "modelCalls", strconv.Itoa(len(calls[r.ID]))), key)
+				attrs("reason", r.StopReason, "phase", r.Phase, "exitCode", exitCode, "modelCalls", strconv.Itoa(len(calls[r.ID])),
+					"noChange", noChange, "noChangeCounts", noChangeCounts, "syntaxFile", syntaxFile, "syntaxLine", syntaxLine), key)
 		case r.State == "claimed" && r.ClaimUntil != nil && r.ClaimUntil.Before(d.now):
 			d.emit(l, "execution", "lease", flowevent.KindBlocked, "lease-lapsed", *r.ClaimUntil, 0, 0, attrs("phase", r.Phase), key)
 		}
@@ -589,6 +780,42 @@ func generationEnded(code *int) string {
 	return candidate.GenerationEnded(int32(*code))
 }
 
+// syntaxAttributes are a stored syntax gate location's event attributes
+// (issue #1831): the file's base name, only when it is a flow-event value
+// (the value pattern admits no "/", so the directory is left to the worker
+// log line and the database row), prefixed "file:" when only its first
+// character is refused (a name starting with "_" or "."), and the line,
+// only when it is positive.
+// Both are omitted for a row without a location or with an invalid one.
+func syntaxAttributes(path string, line int) (file, lineAttribute string) {
+	location := store.SyntaxLocation{Path: path, Line: line}
+	if path == "" || !location.Valid() {
+		return "", ""
+	}
+	// A base name the value pattern refuses only for its first character
+	// (__init__.py, .eslintrc.json) is shown as "file:<name>".
+	switch base := pathpkg.Base(path); {
+	case flowevent.IsValue(base):
+		file = base
+	case flowevent.IsValue("file:" + base):
+		file = "file:" + base
+	}
+	if line > 0 {
+		lineAttribute = strconv.Itoa(line)
+	}
+	return file, lineAttribute
+}
+
+// noChangeAttributes are a stored no-change diagnostic's event attributes
+// (issue #1331): its cause and its counts, both omitted unless the cause is
+// one of nochange.Causes and the counts parse.
+func noChangeAttributes(cause, counts string) (string, string) {
+	if _, ok := nochange.ParseAttribute(counts); !ok || !nochange.KnownCause(cause) {
+		return "", ""
+	}
+	return cause, counts
+}
+
 // traceAttribute is a stored generation step trace as the event's compact
 // counts (steptrace attribute form), or "" (omitted) when there is none or
 // it does not decode.
@@ -608,15 +835,23 @@ func traceAttribute(stored string) string {
 // stale).
 func (d *deriver) repairDecisions(rows []store.FlowRepairDecision) {
 	for _, r := range rows {
+		d.repairDecision(d.link(r.FlowLink), "verification", r.Outcome, r.RepairedKind, r.CreatedAt, r.VerificationID)
+	}
+}
+
+// reviewRepairDecisions names a review refusal that ended the work because
+// the repair budget was spent (0112, issue #1876): a terminal-rejection of a
+// repaired candidate, on the refused attempt's review stage, as
+// repairDecisions does for verification. Every other review repair decision
+// stays unshown, as before: a forwarded one shows as the child attempt that
+// follows, and the review verdict already ends the flow for the rest.
+func (d *deriver) reviewRepairDecisions(rows []store.FlowReviewRepairDecision) {
+	for _, r := range rows {
 		l := d.link(r.FlowLink)
-		kind, diagnostic := flowevent.KindStoppedSafely, r.Outcome
-		switch r.Outcome {
-		case "forwarded":
-			kind, diagnostic = flowevent.KindProgressed, ""
-		case "terminal-rejection":
-			kind = flowevent.KindFailed
+		if r.Outcome != "terminal-rejection" || spentRepairs(r.RepairedKind, l.attempt) == "" {
+			continue
 		}
-		d.emit(l, "verification", "repair", kind, diagnostic, r.CreatedAt, 0, 0, attrs("repair", "verification", "status", r.Outcome), r.VerificationID)
+		d.repairDecision(l, "review", r.Outcome, r.RepairedKind, r.CreatedAt, r.ReviewID)
 	}
 }
 
@@ -648,6 +883,61 @@ func successors(rows []store.FlowVerdict) map[string]time.Time {
 	return out
 }
 
+// reviewFindingAttributes renders a review's enumerated findings as the
+// criteria and findings attributes (issue #1504): the distinct failed
+// acceptance criterion indexes (0, a finding naming no criterion, is not
+// one), ascending and joined by ":"; and the distinct category.severity
+// pairs, most severe first and then in reviewresult.FindingCategories
+// order, joined by ":". A findings value that would exceed the attribute
+// bound keeps the leading pairs and ends with ":more". Both are "" without
+// findings, so the attribute is omitted.
+func reviewFindingAttributes(list []reviewresult.Finding) (string, string) {
+	var criteria []int
+	type pair struct{ severity, category int }
+	var pairs []pair
+	for _, f := range list {
+		severity, category := slices.Index(reviewresult.FindingSeverities, f.Severity), slices.Index(reviewresult.FindingCategories, f.Category)
+		if !f.Valid() || severity < 0 || category < 0 {
+			continue
+		}
+		if f.Criterion > 0 && !slices.Contains(criteria, f.Criterion) {
+			criteria = append(criteria, f.Criterion)
+		}
+		if p := (pair{severity, category}); !slices.Contains(pairs, p) {
+			pairs = append(pairs, p)
+		}
+	}
+	slices.Sort(criteria)
+	slices.SortFunc(pairs, func(a, b pair) int {
+		if a.severity != b.severity {
+			return a.severity - b.severity
+		}
+		return a.category - b.category
+	})
+	indexes := make([]string, len(criteria))
+	for i, c := range criteria {
+		indexes[i] = strconv.Itoa(c)
+	}
+	const limit, more = 64, ":more"
+	value := ""
+	for i, p := range pairs {
+		next := reviewresult.FindingCategories[p.category] + "." + reviewresult.FindingSeverities[p.severity]
+		if value != "" {
+			next = ":" + next
+		}
+		room := limit
+		if i < len(pairs)-1 {
+			room -= len(more)
+		}
+		if len(value)+len(next) > room {
+			value += more
+			break
+		}
+		value += next
+	}
+	return strings.Join(indexes, ":"), value
+}
+
 func (d *deriver) verdicts(stage string, rows []store.FlowVerdict, effects map[string][]store.FlowEffect, calls map[string][]store.FlowModelCall, next map[string]time.Time) {
 	success := map[string]string{"verification": "passed", "review": "passed", "publication": "published", "merge": "merged"}[stage]
 	for _, r := range rows {
@@ -661,7 +951,24 @@ func (d *deriver) verdicts(stage string, rows []store.FlowVerdict, effects map[s
 		if c := calls[r.ID]; len(c) > 0 && c[0].CreatedAt != nil && (first == nil || c[0].CreatedAt.Before(*first)) {
 			first = c[0].CreatedAt
 		}
-		d.wait(l, stage, r.CreatedAt, first, r.State == "queued", key)
+		// A merge request stopped by a failed required check
+		// (store.MergeJournal.RefuseMerge, issue #964) is inserted already
+		// failed in one transaction: it was never queued, so it has no
+		// queued interval. Emitting one would date it at the verdict's own
+		// time, and a queued event that sorts after the terminal verdict
+		// reopens the flow as in progress (issue #1299).
+		// The infrastructure re-run record of a head (issue #1358) is
+		// inserted failed the same way, but it ends nothing: the merge
+		// resumes with the re-run, so it is a retried step, not a verdict.
+		if stage == "merge" && r.State == "failed" && r.Reason == store.MergeRequiredCheckInfraRetry {
+			d.emit(l, stage, "infra-retry", flowevent.KindRetried, r.Reason, r.CreatedAt, 0, 0, attrs("reason", r.Reason), key)
+			continue
+		}
+		// The non-required stops of issue #1502 are inserted failed the
+		// same way.
+		if stage != "merge" || r.State != "failed" || (r.Reason != store.MergeRequiredCheckFailed && r.Reason != store.MergeNonRequiredCheckFailed && r.Reason != store.MergeNonRequiredCheckInfraFailure) {
+			d.wait(l, stage, r.CreatedAt, first, r.State == "queued", key)
+		}
 		start := r.CreatedAt
 		if first != nil {
 			start = *first
@@ -740,8 +1047,12 @@ func (d *deriver) verdicts(stage string, rows []store.FlowVerdict, effects map[s
 					end = r.CreatedAt
 				}
 			}
+			// A review's request for changes carries its enumerated findings
+			// (review_findings, issue #1504): the failed criterion indexes and
+			// the category.severity pairs, never the reviewer's text.
+			criteria, findings := reviewFindingAttributes(r.Findings)
 			d.emitWithID(idKind, "verdict", l, stage, "verdict", kind, r.Reason, end, ms(end.Sub(start)), 0,
-				attrs("reason", r.Reason, "decision", r.Decision, "effects", strconv.Itoa(len(list))), key)
+				attrs("reason", r.Reason, "decision", r.Decision, "effects", strconv.Itoa(len(list)), "criteria", criteria, "findings", findings), key)
 			// An effect that was neither acknowledged nor sealed as not sent
 			// blocks the release manager: the same predicate as
 			// PublicationBlocked and MergeBlocked.

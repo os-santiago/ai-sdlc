@@ -4,6 +4,11 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    groups:
+      # Every github/codeql-action step in a workflow must run the same
+      # version (init and analyze refuse a mismatch), so update them together.
+      codeql-action:
+        patterns: ["github/codeql-action*"]
     labels: [dependencies]
     commit-message:
       prefix: "chore(deps)"
@@ -13,8 +18,15 @@ updates:
       interval: weekly
     open-pull-requests-limit: 5
     groups:
+      # k8s.io modules are 0.x, so a Kubernetes minor release (0.35 -> 0.37)
+      # counts as "minor" and used to hide inside minor-patch (#1282). Such a
+      # bump changes API types the delivery policy must cover and transport
+      # error semantics, so keep it in its own reviewed pull request.
+      kubernetes:
+        patterns: ["k8s.io/*"]
       minor-patch:
         update-types: [minor, patch]
+        exclude-patterns: ["k8s.io/*"]
     labels: [dependencies]
     commit-message:
       prefix: "chore(deps)"
@@ -26,11 +38,24 @@ updates:
     groups:
       minor-patch:
         update-types: [minor, patch]
+    ignore:
+      # TypeScript majors change compiler defaults (6.0 turned on
+      # noUncheckedSideEffectImports and broke the build, #1712); adopt them
+      # deliberately, like Node majors.
+      - dependency-name: typescript
+        update-types: ["version-update:semver-major"]
     labels: [dependencies]
     commit-message:
       prefix: "chore(deps)"
-  # Base images in the component Containerfiles are pinned as tag@digest;
-  # this refreshes the digest (and tag) through reviewed pull requests.
+  # Base images in the component Containerfiles are pinned as tag@digest
+  # (tools/check_base_image_pins.py); this refreshes the digest (and tag)
+  # through reviewed pull requests. A digest-only pin is compared with
+  # :latest, which is how #1690 proposed a Playwright downgrade (#1699).
+  # A playwright/python bump cannot merge on its own: the browser-verifier
+  # requirements.lock pins the same Playwright release with hashes, and
+  # Dependabot's Docker updater cannot edit it. Treat such a proposal as the
+  # signal to open one coordinated PR that moves the image and the lock
+  # together (#1713, tools/test_check_base_image_pins.py).
   - package-ecosystem: docker
     directories:
       - /runtime/k8s/components/*
@@ -42,8 +67,21 @@ updates:
         patterns: ["*"]
     ignore:
       # Node majors change the worker runtime; adopt them deliberately.
+      # Dependabot names Docker Hub official images library/<name> (#1699).
       - dependency-name: node
         update-types: ["version-update:semver-major"]
+      - dependency-name: library/node
+        update-types: ["version-update:semver-major"]
+    labels: [dependencies]
+    commit-message:
+      prefix: "chore(deps)"
+  # The BuildKit image CI builders use is pinned in .github/buildkit/Containerfile
+  # (issue #1363); the Docker Hub lint keeps the workflows and the mirror tool
+  # in step with it.
+  - package-ecosystem: docker
+    directory: /.github/buildkit
+    schedule:
+      interval: weekly
     labels: [dependencies]
     commit-message:
       prefix: "chore(deps)"

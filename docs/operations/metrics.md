@@ -46,19 +46,28 @@ credentials or error text.
 | `ai_sdlc_stops_total` | counter | `component`, `loop`, `stage` | Each "stopped safely" log line |
 | `ai_sdlc_model_calls_total` | counter | `role`, `outcome` | Each model gateway call made by the broker |
 | `ai_sdlc_model_call_duration_seconds` | histogram | `role`, `outcome` | Duration of those calls |
-| `ai_sdlc_deliveries_total` | counter | `outcome` | Each claimed publication or merge attempt, and each `required-check-failed` stop (recorded without a claim) |
+| `ai_sdlc_deliveries_total` | counter | `outcome` | Each claimed publication or merge attempt, each `required-check-failed`, `non-required-check-infra-failure` and `non-required-check-failed` stop, and each `required-check-infra-retry` re-run (recorded without a claim) |
 | `ai_sdlc_publication_reconciliations_total` | counter | `effect`, `outcome` | Each read-only reconciliation of an uncertain publication effect |
 | `ai_sdlc_merge_reconciliations_total` | counter | `outcome` | Each read-only reconciliation of an uncertain merge effect |
 | `ai_sdlc_merge_attempts_exhausted_total` | counter | none | Publications whose last allowed merge attempt stopped before any send (at most once each; see below) |
 | `ai_sdlc_already_satisfied_reviews_total` | counter | `outcome` | Each independent reviewer confirmation of an already-satisfied verification decision (verifier; see below) |
+| `ai_sdlc_verification_stop_detail_dropped_total` | counter | `decision` | Each verification stop record written without its already-satisfied review/evidence detail because the detail insert was refused (a verifier role provisioned before the 0079 grants; see below) |
+| `ai_sdlc_review_findings_dropped_total` | counter | none | Each committed review rejection recorded without its [enumerated findings](independent-review-controller.md#enumerated-findings) because the findings insert was refused (a verifier role provisioned before the 0086 grants) |
 | `ai_sdlc_merge_waiting` | gauge | `reason` | Published pull requests whose latest gate observation (within 30 minutes) waits on each blocker |
 | `ai_sdlc_merge_unresolved_review_threads` | gauge | none | Known unresolved review threads on those pull requests |
+| `ai_sdlc_merge_stranded_total` | counter | `reason` | Published pull requests the merge loop no longer selects because an upgrade changed what they were recorded under, counted once each by the first unmet part: `authority`, `intake`, `execution-profile`, `review-profile`, `review-configuration`, `recipe` ([stranded publications](merge-controller.md#stranded-publications)); or `retried` for an earlier generation's pull request a retry replaced ([retried publications](merge-controller.md#retried-publications)) |
 | `ai_sdlc_merge_parked` | gauge | `reason` | Published pull requests the merge loop has parked: observed `closed`, `merged-outside` the controller, or `refusal-denied` (a required-check-failed stop the journal refused to record) |
 | `ai_sdlc_quarantined` | gauge | `journal` | Whether an uncertain effect quarantines the release manager's publication or merge journal, sampled each poll |
 | `ai_sdlc_intake_held` | gauge | `reason` | Eligible issues the intake holds after its latest complete scan (see below) |
+| `ai_sdlc_intake_readiness_fail_open_total` | counter | `warning` | Eligible revisions the intake recorded without a ready repository: the readiness gate failed open (see below) |
+| `ai_sdlc_intake_readiness_inherited_total` | counter | none | Eligible revisions the intake recorded on an earlier base revision's recent ready result while their own base revision was checked for the first time (`readiness-inherited`, see [repository readiness](repository-readiness.md#the-gate)) |
 | `ai_sdlc_intake_lane_check_unavailable_total` | counter | none | Eligible revisions the intake recorded without the repository lane check because it could not run (see below) |
 | `ai_sdlc_intake_hold_release_failures_total` | counter | none | Complete intake scans that could not release the holds they no longer renewed (see below) |
+| `ai_sdlc_intake_authorization_unavailable_total` | counter | `reason` | Eligible dependency advisory issues a scan skipped because their authorization could not be read completely (see [intake authorization](#intake-authorization)) |
+| `ai_sdlc_intake_authorization_unavailable_issues` | gauge | none | Issues whose authorization was unavailable in at least 5 scans in a row (see [intake authorization](#intake-authorization)) |
 | `ai_sdlc_receiver_rejections_total` | counter | `component`, `operation`, `reason` | Each signed delivery a component's runtime boundary or inbox refused |
+| `ai_sdlc_ci_failure_repair_steps_total` | counter | `state` | Each CI-failure repair decision for a failed required check (release manager; see below) |
+| `ai_sdlc_candidate_format_total` | counter | `outcome`, `reason` | Each format step outcome at candidate capture (worker; see [candidate format](#candidate-format)) |
 
 ### Queue depth
 
@@ -96,6 +105,10 @@ reconciler logs a "stopped safely" line. `stage` is the same bounded value the
 line names:
 
 - worker `candidate`: `execution.DiagnosticStage`;
+- worker `repository-readiness`: `unclassified` (a readiness attempt stopped
+  without a result: authority lost, its lease lost or the journal
+  unavailable; the lease lapses and the next claim retries, see
+  [repository readiness](repository-readiness.md));
 - verifier `review`: `reviewflow.DiagnosticStage`;
 - verifier `verification`: `verificationflow.DiagnosticStage`, including
   `refused-<reason>` for a correct refusal of the candidate;
@@ -115,6 +128,14 @@ line names:
   when external review repair is enabled: `configuration` (the credential,
   manifest scope or clients are unavailable) or `unclassified` (see
   [external review repair](external-review-repair.md)).
+- release manager `ci-failure-repair`, with merge enabled and a required
+  check failed: `policy` (an installed policy file is invalid; an absent
+  file is the disabled default and counts nothing). Only when
+  [CI-failure repair](ci-failure-repair.md) is enabled: `credential`,
+  `configuration` (the merge policy or gate client is unavailable) or
+  `unclassified` (the journal or the check-run evidence could not be read or
+  bounded). Each such stop leaves the required-check-failed stop to be
+  recorded as before.
 - release manager `admission-feedback`, only when admission feedback is
   enabled: `configuration` (the publication credential does not build a
   comment writer) or `unclassified` (the journal sweep, begin or finish
@@ -122,10 +143,28 @@ line names:
   records the send `uncertain` in the journal and logs
   `admission feedback: uncertain`, so look there rather than at this counter
   (see [admission feedback](admission-feedback.md)).
+- release manager `stop-feedback`, only when admission feedback is enabled:
+  `unclassified` (the stop feedback journal's sweep, candidate read, record,
+  begin, release or finish failed, or the write fence could not read the
+  stop's currency: that send is blocked and its row returns to pending). As for admission feedback, an unknown forge
+  outcome is journaled `uncertain` and logged `stop feedback: uncertain`,
+  not counted here (see
+  [stop feedback](admission-feedback.md#stop-feedback)).
+- release manager `readiness-feedback`, only when admission feedback is
+  enabled: `unclassified` (the readiness feedback journal's sweep, candidate
+  read, record, begin, release or finish failed, or the write fence could
+  not be read: that send returns to pending; see
+  [readiness feedback](admission-feedback.md#readiness-feedback)).
 
-Model stages embed `modelbroker.SafeFailureStage`. The other loops log no
-diagnostic and use `stage="unclassified"`. They are: verifier
-`publication-handoff` and `repair-handoff`; provenance verifier `provenance`
+Model stages embed `modelbroker.SafeFailureStage`. The verifier's
+`repair-handoff` loop names the step that stopped (`repairflow.FailureStage`,
+issue #1015): `configuration`, `verification-refusal-read`,
+`verification-stop-record`, `repair-allowance-unavailable` (the parent's
+unused capacity could not be observed; retried next cycle), `repair-command`
+or `repair-handoff-record`, and `unclassified` for any other review repair
+error. The log line is `repair handoff stopped safely: <stage>`. The other
+loops log no diagnostic and use `stage="unclassified"`. They are: verifier
+`publication-handoff`; provenance verifier `provenance`
 and `promotion-dispatch`; release manager `publication`,
 `merged-source-dispatch`, `terminal`, `production-dispatch`,
 `promotion` and `planned-release-dispatch`; build controller `build`; and
@@ -139,8 +178,10 @@ controller faults from verdicts, filter `stage=~"refused.*"`.
 `ai_sdlc_already_satisfied_reviews_total{outcome}` counts each time the
 verifier asked the independent reviewer to confirm an `already-satisfied`
 decision (issue #1102, only with verification repair enabled): `confirmed`
-(the stop stays `already-satisfied`), `disagreed` (it becomes the repairable
-`no-failing-test` refusal) or `uncertain` (no usable answer; the stop stays).
+(the stop is `already-satisfied`), `disagreed` or `uncertain` (no usable
+answer). Since issue #1337 both of the latter record the `no-failing-test`
+refusal, so only `confirmed` stops count as resolved; a decision on an
+installation without verification repair is never asked and not counted.
 Read against `ai_sdlc_stops_total{loop="verification",stage="already-satisfied"}`
 and the installed generator model, a rising share of already-satisfied stops
 or of disagreements is the sign of a generator that writes passing tests
@@ -148,6 +189,23 @@ instead of doing the work.
 
 ```promql
 increase(ai_sdlc_already_satisfied_reviews_total{outcome="disagreed"}[1d])
+```
+
+### Candidate format
+
+`ai_sdlc_candidate_format_total{outcome,reason}` counts each format step
+outcome at capture, for a manifest with a
+[formatter](project-manifest-installation.md) (issue #1831). The outcome and
+reason are the capture line's `format=<outcome>/<reason>` (`none` when an
+outcome has no reason). The format evidence is not stored, so this counter is
+where a formatter that cannot run on any candidate shows over time:
+`skipped/formatter-unavailable` (the formatter is not on the reviewed `PATH`
+or cannot execute) and `skipped/infrastructure` (the format pod failed or the
+formatter was killed by a signal). Either leaves candidates unformatted;
+`failed/formatter-exit` counts captures refused as `capture-format-failed`.
+
+```promql
+increase(ai_sdlc_candidate_format_total{outcome="skipped",reason=~"formatter-unavailable|infrastructure"}[1d]) > 0
 ```
 
 ### Model calls
@@ -170,6 +228,7 @@ never mixes into the review calls' series). The histogram buckets are 1,
 | `status-4xx`, `status-5xx`, `status-other` | The gateway answered a non-200 status |
 | `invalid-response` | A 200 answer the broker refused (media type, size, encoding or shape) |
 | `rejected` | Refused before any request was sent |
+| `request-too-large` | The gateway answered 413: the request does not fit the upstream's request limit even with earlier tool results compacted ([upstream request limits](model-gateway-adapters.md#upstream-request-limits)) |
 
 The durable record of each call stays in `model_calls` and
 `review_model_calls`. The gateway's own `model-call` log events add token
@@ -182,7 +241,18 @@ attempts: `published` (a pull request was opened), `publication-stopped`,
 `merged` and `merge-stopped`. It also counts `required-check-failed`: a
 publication stopped because a required check failed for good, recorded as a
 failed merge request without a claim (see the
-[merge controller](merge-controller.md#a-required-check-failed)). Idle cycles and standing quarantine are polled states, not
+[merge controller](merge-controller.md#a-required-check-failed)). It counts
+`required-check-infra-retry` when the failed jobs of a required check that
+failed on infrastructure were re-run
+([infrastructure retry](merge-controller.md#infrastructure-retry)); a re-run
+that fails again counts as `required-check-failed`, and its log line names
+`infra-retry-exhausted` with the signature. Under `strictChecks` it counts
+`non-required-check-infra-failure` and `non-required-check-failed`: a
+publication stopped because checks that are not required failed for good,
+on infrastructure that the head's one re-run could not clear, or with a
+real finding past the bounded wait
+([a check that is not required failed](merge-controller.md#a-check-that-is-not-required-failed));
+the re-run of such checks counts as `required-check-infra-retry`. Idle cycles and standing quarantine are polled states, not
 attempts, and are not counted.
 
 ### Publication reconciliations
@@ -221,6 +291,18 @@ increase(ai_sdlc_merge_reconciliations_total{outcome=~"completed|not-sent|mismat
 ```
 
 A persistent `unavailable` shows as the quarantine gauge staying at `1` (below).
+
+### CI-failure repair
+
+`ai_sdlc_ci_failure_repair_steps_total{state}` counts each
+[CI-failure repair](ci-failure-repair.md) decision of the release manager,
+made only when the feature is enabled and a required check failed for good on
+a published pull request's expected head. `state` is one of `disabled`,
+`round-open`, `budget-exhausted`, `lineage-refused`, `plan-ready` and `derived`
+(`cifailureflow.States`); any other value is recorded as `other`. A step that
+stopped safely counts in `ai_sdlc_stops_total{loop="ci-failure-repair"}`
+instead. With the feature off, each failed required check the merge loop sees
+counts `state="disabled"` and nothing is read.
 
 ### Merge attempts exhausted
 
@@ -290,8 +372,8 @@ max_over_time(ai_sdlc_quarantined{journal="merge"}[15m]) == 1
 `ai_sdlc_intake_held{reason="repository-busy"}` is the number of eligible
 issues the intake holds after its latest complete scan, because another
 issue's lane of the same repository is not terminal
-([one lane per repository](repository-lanes.md)). `reason` has the one value
-`repository-busy`. It is set after each complete scan, so an incomplete scan
+([one lane per repository](repository-lanes.md)). `reason` is
+`repository-busy` for these holds (`repository-not-ready` is described below). It is set after each complete scan, so an incomplete scan
 keeps the previous value. A hold is expected while the earlier lane runs.
 The lane check's limits are idle bounds, not a total hold time: each one
 restarts while the lane works (a claimed generation holds until its command
@@ -316,11 +398,96 @@ the intake also logs a warning. Any increase needs attention:
 increase(ai_sdlc_intake_lane_check_unavailable_total[1h]) > 0
 ```
 
+`ai_sdlc_intake_held{reason="repository-not-ready"}` counts the issues held
+because the repository is not ready at its base revision, or while its
+readiness is being checked ([repository readiness](repository-readiness.md)).
+A hold that lasts is expected while the base branch is red; it ends by
+itself once a fix moves the base revision or an operator re-checks.
+
+`ai_sdlc_intake_readiness_fail_open_total{warning}` counts eligible
+revisions recorded without a ready repository because the readiness
+machinery could not decide: `readiness-error` (every attempt ended in an
+infrastructure error), `readiness-unclaimed` (no worker claimed the request
+within 10 minutes), `readiness-overdue` (unfinished one hold bound after
+the request, or the issue held as checking for longer than one hold bound
+across base revisions; the bound follows the manifest's plan, see
+[repository readiness](repository-readiness.md#the-gate)) or `gate-unavailable` (schema or grants older than migration
+0078). The intake logs a warning per issue. Any increase needs attention:
+
+```promql
+increase(ai_sdlc_intake_readiness_fail_open_total[1h]) > 0
+```
+
+`ai_sdlc_intake_readiness_inherited_total` counts eligible revisions
+recorded on an earlier base revision's recent ready result while their own
+base revision was checked for the first time. It measures how often
+inheritance spares a delivery the wait for a whole attempt, and how many
+issues could have started on a base revision before its own result.
+
 `ai_sdlc_intake_hold_release_failures_total` counts complete scans that
 could not release the holds they no longer renewed (for example the intake
 lost its update grant on `intake_lane_holds`). `ai_sdlc_intake_held` keeps
 its previous value after such a scan, because the real count is unknown; the
 next complete scan retries the release.
+
+### Intake authorization
+
+With the dependency disposition gate on, the intake reads the authorization
+of every eligible issue whose body reports a dependency finding: the
+authorizing label event and one GraphQL read of the body's author, last
+editor and last edit time
+([vulnerability intake](../architecture/vulnerability-intake.md#authorization)).
+A rate limit stops the scan and backs it off, as for any GitHub read. Any
+other failure skips that one issue: nothing is recorded for it, and its hold
+and its open dependency disposition stay as they were, while the rest of the
+scan and its end-of-scan releases go on without it.
+
+`ai_sdlc_intake_authorization_unavailable_total{reason}` counts the skipped
+issues per scan. `reason` is `label-event` (the authorizing label event
+could not be read, or was another event), `authorship` (the GraphQL read
+failed, was incomplete or named another issue), `body-mismatch` (the GraphQL
+body differs from the REST body, byte for byte) or `updated-mismatch` (the
+GraphQL read saw another version of the issue). Each skip also logs one
+warning line with the issue number and the reason. An occasional skip
+clears at the next scan; a steady rate does not:
+
+```promql
+sum(increase(ai_sdlc_intake_authorization_unavailable_total[1h])) > 10
+```
+
+This rate rule is the backup of the gauge below, which is kept in memory
+and starts again from 0 when the intake restarts.
+
+`ai_sdlc_intake_authorization_unavailable_issues` counts the issues whose
+authorization was unavailable in at least 5 scans in a row. The intake logs
+the issue and the reason once, when the issue reaches 5. The chart ships no
+alert rule; the recommended one is:
+
+```promql
+min_over_time(ai_sdlc_intake_authorization_unavailable_issues[30m]) > 0
+```
+
+While it fires, the issue keeps whatever it held when its reads began to
+fail. That includes a terminal `dependency-not-affected` hold: an issue held
+at alert time may carry a `not_affected` verdict that a revoked
+authorization or an unauthorized edit since would have released, because the
+intake cannot read the facts that would release it. An open disposition is
+released (`disposition-expired`) by the first scan that reads the issue past
+its expiry. To act:
+
+1. Fix the cause named in the log line: GitHub's GraphQL API or the
+   intake's credential (`authorship`, `label-event`), or an issue whose REST
+   and GraphQL answers disagree (`body-mismatch`, `updated-mismatch`, usually
+   an edit in flight that the next scan reads consistently).
+   Once the reads succeed, the next scan decides the issue on its current
+   facts: a refused authorization releases the hold.
+2. Re-apply the trigger label (remove it and add it again) when the issue
+   should be decided again as a new request: it gets a new label event and
+   a new content revision. This does not help while the reads still fail.
+3. Or turn the gate off for the installation, which serves one repository
+   (`AI_SDLC_INTAKE_DEPENDENCY_DISPOSITIONS` not `true`): the intake then
+   reads no authorization, every issue goes through without a disposition,
+   and terminal rows stay as history.
 
 ### Receiver rejections
 
@@ -353,7 +520,7 @@ increase(ai_sdlc_receiver_rejections_total[15m]) > 0
 Every label value is bounded twice:
 
 1. **Allowlists.** `component`, `loop`, `role`, `effect`, `outcome`, `journal`,
-   `reason`, `operation` and the queue `stage` accept only fixed values. The stop `stage` accepts only the output
+   `reason`, `operation`, `state` and the queue `stage` accept only fixed values. The stop `stage` accepts only the output
    of the diagnostic functions above, each of which returns a fixed constant
    or `unknown`.
 2. **Registry.** Any value outside its allowlist, or outside
@@ -375,12 +542,21 @@ Expected series per component:
 | `ai_sdlc_merge_waiting` | 5 | 5 (release manager only) |
 | `ai_sdlc_merge_unresolved_review_threads` | 1 | 1 (release manager only) |
 | `ai_sdlc_merge_parked` | 3 | 3 (release manager only) |
+| `ai_sdlc_merge_stranded_total` | 6 | 0; 1 after an upgrade that changed images (`review-configuration`) while pull requests waited (release manager only) |
 | `ai_sdlc_already_satisfied_reviews_total` | 3 | Fewer than 3 (verifier only) |
+| `ai_sdlc_verification_stop_detail_dropped_total` | 2 | 0: a verifier still on pre-0079 grants is a provisioning bug, not steady state (verifier only) |
+| `ai_sdlc_review_findings_dropped_total` | 1 | 0: a verifier still on pre-0086 grants is a provisioning bug, not steady state (verifier only) |
 | `ai_sdlc_quarantined` | 2 | 2 (release manager only) |
-| `ai_sdlc_intake_held` | 1 | 1 (intake only) |
+| `ai_sdlc_intake_held` | 2 | 2 (intake only) |
+| `ai_sdlc_intake_readiness_fail_open_total` | 4 | 4 (intake only) |
+| `ai_sdlc_intake_readiness_inherited_total` | 1 | 1 (intake only) |
 | `ai_sdlc_intake_lane_check_unavailable_total` | 1 | 1 (intake only) |
 | `ai_sdlc_intake_hold_release_failures_total` | 1 | 1 (intake only) |
+| `ai_sdlc_intake_authorization_unavailable_total` | 4 | 0 under a healthy installation (intake only) |
+| `ai_sdlc_intake_authorization_unavailable_issues` | 1 | 1 (intake only) |
 | `ai_sdlc_receiver_rejections_total` | 256 | 0 under a healthy installation |
+| `ai_sdlc_ci_failure_repair_steps_total` | 6 | 1 (`disabled`) unless the feature is enabled (release manager only) |
+| `ai_sdlc_candidate_format_total` | 105 | Fewer than 4, and none without a formatter (worker only) |
 
 Counters reset when a process starts: use `rate()` and `increase()`. A
 labelled series appears only at its first increment, with no earlier zero

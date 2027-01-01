@@ -11,8 +11,8 @@ AI service.
 | `modelGateway.adapter` | Backend | Typical services |
 |---|---|---|
 | `agent-cli` (default) | A local agent CLI acting only as a completion model | Codex CLI (`codex_gateway.py`) |
-| `openai` | `POST /v1/chat/completions` | llama.cpp, vLLM, Ollama, LM Studio, LiteLLM, hosted OpenAI-compatible APIs |
-| `anthropic` | `POST /v1/messages` (Messages API) | Anthropic API or a compatible proxy |
+| `openai` | `POST .../chat/completions` (`/v1/chat/completions`, or under a prefix such as `/oai/v1/chat/completions`) | llama.cpp, vLLM, Ollama, LM Studio, LiteLLM, hosted OpenAI-compatible APIs |
+| `anthropic` | `POST .../messages` (Messages API, `/v1/messages` or under a prefix) | Anthropic API or a compatible proxy |
 
 Adapters never execute tools. They receive only validated messages and tool
 schemas, and their answers are normalized by the shared contract: unknown
@@ -21,7 +21,10 @@ blocks fail closed, and so do truncated answers (`finish_reason: length`,
 `stop_reason: max_tokens`). Inline `<think>` blocks are removed. One total
 deadline covers each upstream call, including a slowly dripped body. Sampling controls
 (`temperature`, `tool_choice`) are typed and bounded before any backend sees
-them.
+them. An installation whose model refuses `temperature` sets
+`omitSamplingParameters` (`AI_SDLC_MODEL_UPSTREAM_OMIT_SAMPLING=true`): the
+adapters then never send it, for real calls and the startup benchmark alike,
+and the installer's probe omits it too (`upstream_policy.SAMPLING_PARAMETERS`).
 
 Proposed `edit_file` patches also get their hunk counts recomputed from the
 hunk bodies (see [Edit-patch hunk counts](#edit-patch-hunk-counts)).
@@ -29,9 +32,11 @@ hunk bodies (see [Edit-patch hunk counts](#edit-patch-hunk-counts)).
 The `openai` adapter streams from its upstream and stops a degenerate answer
 (one character or a short unit repeated) as soon as it starts, with one bounded
 retry (see [Streaming and the degenerate-output guard](#streaming-and-the-degenerate-output-guard)).
-The gateway also attempts a completion once more after a transient upstream
-failure, inside the same call (see
-[Transient upstream failures](#transient-upstream-failures)).
+The gateway also attempts a completion again, with a bounded backoff, after a
+transient upstream failure, inside the same call (see
+[Transient upstream failures](#transient-upstream-failures)), and never sends
+an upstream body larger than the upstream accepts (see
+[Upstream request limits](#upstream-request-limits)).
 
 Adding another provider means adding one `Adapter` subclass to
 `runtime/k8s/tools/model_adapters.py` (`ADAPTERS`) and the enum value to the
@@ -45,6 +50,11 @@ installation keeps using the `openai` adapter against that endpoint, and no CLI
 enters the cluster.
 
 ## Choosing the model service at installation
+
+For a team connecting its own endpoint, start with
+[Bring your own model endpoint](bring-your-own-model.md): requirements,
+providers, credentials, egress and troubleshooting in one place. This section
+holds the details.
 
 A local candidate or verification installation can select an OpenAI-compatible
 model service directly:
@@ -78,15 +88,59 @@ stopped relay, a wrong port) makes every gateway fail its startup benchmark
 timed out, 25 minutes later. Three read-only checks now name it as
 `model-upstream-unavailable`:
 
-1. **Preflight.** `./install.sh local` with `--model-upstream` sends one
-   completion request from the host to the upstream before it creates or
-   changes the cluster, any Secret or the chart. The request uses the shape
+1. **Preflight.** `./install.sh local` with `--model-upstream` sends two
+   bounded completion requests from the host to the upstream before it creates or
+   changes the cluster, any Secret or the chart. The first uses the shape
    of the benchmark's minimal call: one user message, `max_tokens` 1,
-   temperature 0, the document's `model`, no streaming. The window is 30
+   temperature 0, the document's `model`, no streaming. The second is the
+   benchmark's first tool call as the gateway sends it: streamed with
+   `stream_options.include_usage`, the `read_file` tool, `max_tokens` 128.
+   Both share one window of 30
    seconds (or the document's `seconds`, if shorter), a total deadline that
-   also cuts a body dripped slowly. Like the gateway, it
+   also cuts a body dripped slowly; a slow model that answers the streamed
+   call only near the deadline is refused where the first request alone
+   passed.
+
+   *Bounded retry (#1696).* A probe that times out or loses its connection
+   (`timeout`, `connection-failed`) is attempted again inside the same
+   window, up to 3 attempts. Every attempt except the last stops waiting for an
+   upstream that has sent nothing 10 seconds before the window ends, so the
+   next one has room; when that would leave an attempt less than 5 seconds
+   (a document `seconds` under 15), there is one attempt with the whole
+   window. As soon as any response arrives (the status line of either
+   request, a 200 or an error), the attempt keeps the whole window, so a
+   slow but answering model passes as it did before this retry. A
+   retry waits 1 second, then 2, and starts only while at least 5 seconds of
+   the window remain after the wait. The last attempt ends at the window, so
+   the probe never runs longer than 30 seconds (or the document's
+   `seconds`). The trade-off: with the default window, an upstream that
+   sends no response at all for 20 seconds is attempted once more in the
+   remaining window instead of being waited for, and is refused if that
+   attempt also gets no answer; only a lost connection,
+   which fails fast, can use all 3 attempts. Every other class (an
+   HTTP answer, whose 429 and 5xx keep their own transient retry described
+   below, a refused connection, a name that does not resolve, TLS, an
+   invalid answer) is refused at once. When more than one attempt ran, the
+   refusal and `modelUpstreamProbe` list each attempt's outcome and seconds
+   in order, for example `timeout (2 attempts: timeout 20.0 s, timeout
+   8.9 s)`, and `seconds` is the last attempt's. `./install.sh plan` reports
+   the attempt bound as `attempts`.
+
+   Like the gateway, the probe
    uses no proxy and follows no redirect. HTTPS is verified against the host's
-   system trust store. Only an HTTP 200 answer with a `choices` list passes.
+   system trust store. Only an HTTP 200 or 202 answer with a `choices` list passes
+   (202: some OpenAI-compatible providers answer a complete completion with it,
+   [#1829](https://github.com/os-santiago/ai-sdlc/issues/1829)); any other
+   status, 204 and 206 included, is `http-status`, decided from the status
+   line before any body is read. A buffered 202 answer must also be an
+   assistant message with a final `finish_reason`: `stop` or `tool_calls`,
+   and `length` on the first request only (the benchmark's one-token latency
+   call; its tool call is not truncated). A streamed 202 must name a final
+   `finish_reason` other than `length`, and each of its events must hold at
+   most one choice, index 0, with an assistant delta, as the gateway reads
+   every chunk. Anything else is
+   `invalid-response`. A reachable result reports the second request's
+   status as `httpStatus`.
    Anything else refuses the installation, for example:
 
    ```text
@@ -96,6 +150,9 @@ timed out, 25 minutes later. Three read-only checks now name it as
 
    The error class is one of `http-status` (with the status and the upstream's
    own error message, at most 160 characters, token-like words redacted),
+   `streaming-unsupported`, `tool-calls-unsupported`, `parameter-unsupported`
+   (a refusal of either request is classified the same way: a 400 naming
+   `stream`, `max_tokens` or tool choice),
    `timeout`, `connection-refused`, `name-resolution`, `tls`,
    `connection-failed` or `invalid-response`. Redaction covers bearer and
    basic tokens, JWTs, URL userinfo, `key`/`token`/`secret`/`password`/`authorization`
@@ -117,7 +174,7 @@ timed out, 25 minutes later. Three read-only checks now name it as
    continues as before (the report records `probe-skipped-by-operator`).
    `./install.sh plan` sends no request. With `--model-upstream` it reports
    what `local` will do as `modelUpstream`: `probe: before-chart` (with its
-   window, and `credential: model-credential-file` when the document names the
+   window and attempt bound, and `credential: model-credential-file` when the document names the
    credential Secret) or `probe: skipped`.
 
 2. **Gateway exit reason.** When its five benchmark attempts fail, the gateway
@@ -185,11 +242,15 @@ from the host on request. See [Installation doctor](doctor.md#model-upstream).
 
 | Form | `url` | `cidr` | `port` | Egress opened |
 |---|---|---|---|---|
-| Private HTTP | `http://<literal RFC 1918/ULA address>:<port>/v1/chat/completions` | that address as `/32` (or `/128`) | the URL's port | that address and port only |
-| HTTPS (#918) | `https://<fully qualified DNS name>/v1/chat/completions` (`:443` optional) | `""`, or one RFC 1918/ULA address as `/32` (or `/128`) | `443` | `""`: none added, the chart's existing public TCP 443 rule applies; an address: that address on 443 |
+| Private HTTP | `http://<literal RFC 1918/ULA address>:<port>/PATH/chat/completions` | that address as `/32` (or `/128`) | the URL's port | that address and port only |
+| HTTPS (#918) | `https://<fully qualified DNS name>/PATH/chat/completions` (`:443` optional) | `""`, one RFC 1918/ULA address as `/32` (or `/128`), or a list of up to 8 distinct private addresses or networks (IPv4 `/24` or narrower, IPv6 `/120` or narrower, canonical form; #1603) | `443` | `""`: none added, the chart's existing public TCP 443 rule applies; addresses: each on 443 (`modelGateway.upstream.cidrs` for a list) |
 
-Both forms refuse credentials in the URL, a query string, a fragment and any
-other path. Plain HTTP to a DNS name is refused, because nothing would
+`PATH` is empty or up to 8 segments of letters, digits and `. _ ~ -` (no
+empty, `.` or `..` segment, no percent-encoding), so `/v1/chat/completions`
+and a provider's `/oai/v1/chat/completions` are both accepted
+(`upstream_policy.endpoint_path`, the one rule of the installer, its probe
+and the gateways). Both forms refuse credentials in the URL, a query string,
+a fragment and any path that does not end in `/chat/completions`. Plain HTTP to a DNS name is refused, because nothing would
 authenticate the host that DNS returns. The HTTPS host must be a lowercase
 fully qualified name (at least two labels and an alphabetic top-level label; not
 an IP literal), and only port 443 is accepted, so the public egress rule
@@ -234,8 +295,14 @@ service. TLS still authenticates the host, so a wrong answer fails closed
 instead of receiving the token. With `cidr` empty, the upstream must resolve to a
 public address: the public 443 rule excludes private, loopback, link-local and
 CGNAT ranges. A name that resolves to a private address (for example an internal
-gateway with a certificate from a public CA) needs that one address in `cidr`.
-A private CA is not supported: the gateway image trusts only the system CAs.
+gateway with a certificate from a public CA) needs that address in `cidr`, and
+a name behind load-balanced DNS needs every address it resolves to, as a list:
+an address the egress policy drops makes each connection wait out its connect
+timeout before the next address. The installer's preflight resolves the name
+from its host and warns about answers outside the list
+(`model-upstream-egress-mismatch`), or stops when none is inside. A private
+CA is declared with `--model-upstream-ca-file`
+([Private CA](bring-your-own-model.md#private-ca-internal-endpoints)).
 
 To publish the local agent-CLI model service this way for a remote cluster
 (the `remote-bridge` preset, Caddy with ACME or a tunnel), see
@@ -270,6 +337,7 @@ modelGateway:
     seconds: 300                                     # ceiling for one upstream call (30-570)
     credentialSecret: ""                             # optional Secret with key "credential"
     directAnswers: true                              # llama.cpp/vLLM: chat_template_kwargs.enable_thinking=false
+    # maxRequestBytes: 131072                        # optional: the upstream's largest request body (32768-16777216)
   benchmark:
     promptTokens: 16384      # worker planning envelope: the largest prompt one SCC step may need
     completionTokens: 4096   # and the largest answer: the generator profile's maxTokens
@@ -386,15 +454,27 @@ completions return 503. The worker checks `/readyz` before every claim, so no
 work is claimed against an unmeasured model. Adapters that do not report token
 usage are bounded by their measured tool-call latency instead.
 
-The gateway applies the derived timeout to every upstream call and serves it
-at the authenticated `GET /v1/gateway/profile` (`{"timeoutSeconds": N}`). With
+The derived timeout admits the model: the gateway serves it at the
+authenticated `GET /v1/gateway/profile` (`{"timeoutSeconds": N}`). Each real
+call runs up to the ceiling (`upstream.seconds`), never longer than the
+broker that sent it will wait (its `X-AI-SDLC-Call-Seconds`); the call's
+`model-call` event records that budget as `budgetSeconds`. With
 `AI_SDLC_MODEL_GATEWAY_PROFILE=benchmark` (rendered for the worker in upstream
 mode), the worker bounds each model call by `N + 30` seconds. It refuses to
 claim work if the profile is missing or above its own ceiling
 (`upstream.seconds + 30`, at most 600). The verifier keeps that ceiling, which
 is never below its gateway's derived timeout.
 
-The full measured profile is logged once as a `model-benchmark` JSON event:
+The full measured profile is logged once as a `model-benchmark` JSON event.
+Beside the profile, the event names the per-call timeout calls actually get
+(`enforcedSeconds`, issue #1650): the ceiling, cut to the calling profile's
+per-call window when the chart names it (`AI_SDLC_MODEL_CALL_WINDOW_SECONDS`,
+`callWindowSeconds` in the event: the executor profile's `callSeconds` for the
+worker's gateway, the reviewer profile's for the review gateway). Before it,
+the review gateway logged only the derived admission timeout (31 s in one
+installation) while its calls ran on about 157 s. The broker's own margins
+cut each call a little below `enforcedSeconds`; `budgetSeconds` in each
+`model-call` event is the exact value. The profile:
 
 ```json
 {"adapter": "openai", "model": "gemma-4-26b-a4b", "toolCall": true, "toolCallSeconds": 0.961,
@@ -555,56 +635,419 @@ broker's decision.
 A model provider sometimes fails one request and serves the next: a reset
 connection, a gateway error, a restarting server, or, in the local evaluation
 simulator, an invalid turn answered with `502` and excess concurrency refused
-at once with `429` ("local model service busy"). One such failure used to end
-the work item, although most of the call's budget remained. The gateway now
-attempts the completion once more, inside the same call, when all of these
-hold:
+at once with `429` ("local model service busy"), or a model bridge that is
+unreachable for a few tens of seconds while its host reloads a firewall. One
+such failure used to end the work item, although most of the call's budget
+remained; a single immediate retry did not help either, because a refused
+connection fails each attempt in milliseconds (issue #1550: a 40 s bridge
+outage spent both attempts in 2.6 s with about 250 s of budget left), and a
+fixed count of retries did not either: a token-paced provider answers a burst
+with `429` and a `Retry-After` of 1-3 s while it really needs about 10-15 s,
+so five retries were spent in about 5 s and ended the generation attempt with
+most of its time left (issue #1634). The gateway now attempts the completion
+again, inside the same call, when all of these hold:
 
 - **The failure is transient.** It is a `backend` failure with no HTTP status
-  (connection refused or reset, a socket timeout before the deadline, a stream
-  that reports an error or ends without a finish reason), or an upstream HTTP
-  `429` (busy or rate-limited), `502`, `503`, `504` or `529` (the Anthropic
-  API's "overloaded").
+  (connection refused or reset, a DNS failure, a socket timeout before the
+  deadline, a stream that reports an error or ends without a finish reason),
+  or an upstream HTTP `429` (busy or rate-limited), `502`, `503`, `504` or
+  `529` (the Anthropic API's "overloaded").
+- **The retry window lasts.** One call waits at most the installation's
+  retry window between its attempts (`AI_SDLC_MODEL_RETRY_WINDOW_SECONDS`,
+  the chart's `modelGateway.retryWindowSeconds`, default 60 s, 0 to 600; 0
+  turns transient retries off). The window counts the time really waited,
+  not the attempts: the last wait is cut to what is left of it, and the call
+  fails once less than 1 s is left. `TRANSIENT_RETRIES` (32) only bounds the
+  count as a safety net; the window ends a call first (about 6 retries at
+  the default). **A paced call is not bounded by the window** (issue #1816):
+  see [paced calls](#paced-calls-retry-by-budget).
 - **Enough of the budget remains.** At least 30 s
   (`TRANSIENT_RETRY_MIN_SECONDS`) of the call's `budgetSeconds` must remain
-  after the wait. The wait is 1 s, except after a `429`: the upstream's
-  `Retry-After` when it sends whole seconds (at least 1 s; a `Retry-After`
-  above 30 s, `BUSY_WAIT_MAX_SECONDS`, is not retried — one past the 600 s
-  parsing bound is still read, as `RETRY_AFTER_TOO_LONG`, so it is refused
-  rather than retried after the jitter), otherwise a random
-  2-5 s so gateways sharing one upstream do not return together. The budget is the per-call `seconds` (the broker's
+  after the wait. The budget is the per-call `seconds` (the broker's
   `X-AI-SDLC-Call-Seconds`, capped by `upstream.seconds`). A shorter retry
   rarely finishes a real turn, and failing at once names the first cause
-  instead of a later `deadline`.
+  instead of a later `deadline`. One exception, every real gateway call
+  (generation and review alike) only: **one last-chance retry** may run with less than 30 s but at least 10 s
+  (`TRANSIENT_RETRY_LAST_CHANCE_SECONDS`) left after the wait (issue #1650).
+  A paced provider was seen to stall about 135 s and then answer `502`;
+  that left an independent review call (about 157 s, from the default
+  `reviewCallSeconds` of 170) about 20 s, and the review stopped with time
+  left while a generation call (300 s) survived the same stall. The
+  last-chance retry runs to the call's original deadline, so it costs at
+  most that rest. No retry follows it. When it fails on its own deadline
+  the call fails with the provider's failure before it (a `502`, or a `429`
+  that stays `upstream-rate-limited`), so the stop still names the
+  provider, not a deadline. Any other failure of the last-chance retry is a
+  real answer and is reported as itself, with its own class and guard
+  counters: a request the upstream cannot take is
+  `upstream-request-too-large` (HTTP 413), another upstream status keeps
+  its `upstreamStatus`, and a truncated, degenerate or oversized answer
+  keeps its reason.
+  The startup benchmark and the installer's probe keep the 30 s minimum.
+- **The wait fits.** Each wait follows the backoff ladder
+  `TRANSIENT_BACKOFF_SECONDS`: 2, 5, 10, 20 and 30 s for the first to fifth
+  retry and 30 s after that, each scaled by a random factor between 0.75 and
+  1.25 (`TRANSIENT_BACKOFF_JITTER`) so gateways sharing one upstream do not
+  return together, and never less than 1 s (`TRANSIENT_RETRY_PAUSE_SECONDS`).
+  A `429` without a `Retry-After` first waits a random 2-5 s
+  (`BUSY_WAIT_SECONDS`). An upstream `Retry-After` in whole seconds is a
+  lower bound, never the whole wait: a provider that paces by token volume
+  understates the wait it needs. A `Retry-After` longer than what is left of
+  the window or the budget is not waited, and the call fails at once (one
+  past the 600 s parsing bound is still read, as `RETRY_AFTER_TOO_LONG`, so
+  it is refused rather than retried after a backoff). An unpaced failure at
+  the default window is retried after about 2, 5, 10, 20 and 23 s. An
+  `x-ratelimit-reset`, `x-ratelimit-reset-tokens` or
+  `x-ratelimit-reset-requests` hint (plain seconds or a duration such as
+  `1.5s`, `6m0s` or `250ms`; the largest well-formed one) only lengthens
+  the planned wait, up to the ladder's 30 s top step
+  (`RESET_HINT_MAX_SECONDS`), and only as far as the window and the budget
+  still allow. It never decides whether to retry: a retry that fits without
+  the hint is made, with the wait lengthened to the room left less 1 s of
+  slack (`HINT_SLACK_SECONDS`, so a slightly overslept wait keeps its
+  retry). When the plain wait would leave a full retry (at least 30 s), the
+  hint never cuts that to a last-chance retry. The reason is
+  that a reset hint says when a limit is full again, often long after the
+  next request would be admitted. Only the gateway's real calls read it; the
+  startup benchmark and the installer probe ignore it. A hint that is
+  malformed, sent twice, or longer than 600 s (an epoch timestamp, for
+  example) is ignored. Leading zeros are allowed in both forms (`0030`,
+  `0030s`).
 - **The adapter keeps to its deadline.** The `agent-cli` adapter runs on its
   own fixed timeout, so it is never retried.
 
-The retry runs only to the call's original deadline: the first attempt's time
-and the wait are spent, never added. It is at most one retry per call
-(`TRANSIENT_RETRIES`).
+### Paced calls: retry by budget
+
+A token-volume-paced provider (issue #1816) can hold one call for longer than
+the retry window. With the window as the bound, a 300 s call ran 5×`429`,
+then got a `502` at about 198 s and stopped with about 100 s of its budget
+unused. That happened twice in one generation. The gateway's real calls,
+generation and review alike, therefore treat a call as **paced** once the
+upstream answers it with `429`. From then on, every failure the upstream
+answers with a transient HTTP status (`429`, and a `502`, `503`, `504` or
+`529` that follows the pacing) is retried while the **call's budget** lasts,
+instead of the window:
+
+- The waits follow the same jittered ladder (2, 5, 10, 20, then 30 s),
+  and a `Retry-After` is still a lower bound. A 300 s call makes at most
+  about a dozen attempts, and `TRANSIENT_RETRIES` still caps the count.
+- **Hard ceiling.** Each wait is clamped so that at least 10 s of the
+  budget (`TRANSIENT_RETRY_LAST_CHANCE_SECONDS`) remain after it. A wait
+  that leaves less than 30 s makes the next attempt the one last-chance
+  retry (#1650), and no retry follows it, so a call that stays paced ends
+  with 10 to 30 s for its last answer, not 30 s. A wait that cannot be at
+  least its `Retry-After` within that ceiling is never slept: the call
+  stops at once. A paced call never waits past its deadline,
+  and the deadline comes from the broker's call budget, so neither the
+  broker's call nor the run's generation budget is ever exceeded.
+- A `502` (or other transient status) with **no** `429` before it in the
+  same call is not pacing, and it keeps the window. So does a
+  connection-level failure, even inside a paced call: an outage keeps
+  today's bound and is never named a rate limit (#1495 tells an unreachable
+  provider apart).
+- A paced call that runs out of budget is answered like a final `429`: HTTP
+  502 with `X-AI-SDLC-Model-Failure: upstream-rate-limited`, so the stop
+  reads `model-provider-rate-limited`. Its event names the stop as
+  `"retryStop": "budget-exhausted-while-paced"`. This also covers an
+  attempt after a `429` that runs into the call's deadline, when the pacing
+  left that attempt at most half the call's budget
+  (`PACED_DEADLINE_SHARE`). The call then fails with the provider failure
+  before it, as the last-chance retry already does. An attempt that still
+  had more than half of the budget timed out on its own, because the model
+  was slow or hung, so it stays a `deadline` (`model-provider`). The same
+  holds after a connection failure, or with no `429` before it.
+- **Paced waits share the deadline with the answer (issue #1849).** An
+  attempt after a `429` that runs into the deadline with more than half the
+  budget left is still answered like a final `429` (`upstream-rate-limited`,
+  so the stop reads `model-provider-rate-limited`) only when the paced waits
+  caused it. Paced waits are those taken from the call's first `429` on. A
+  wait after an earlier unpaced `502` does not count. Two conditions must
+  both hold:
+  - the waits are material: at least 10 % of the budget
+    (`PACED_WAIT_MATERIAL_SHARE`) and never under 30 s;
+  - the gateway's slowest recent answer (the answering attempt of its last
+    16 successful calls, once it has at least 5) did not fit the attempt's
+    budget, but would have fit it with the waits given back.
+
+  The failure before the deadline must also be an HTTP failure, not a
+  connection failure. The event keeps `reason: deadline` and the answer's own
+  `upstreamStatus` (200 or 202), and names the stop
+  `"retryStop": "deadline-after-pacing"`. A deadline on a budget longer than
+  every recent answer is a hung or unusually slow model, so it stays
+  `model-provider` / `deadline`. The same holds before the gateway has any
+  history, and for a short wait such as one 2 s wait after an early `429`.
+  This rule only names a failure: no retry is ever refused for it, because
+  `model-provider-rate-limited` stops the generation.
+- **Cancellation.** When the broker disconnects (its own deadline or a
+  cancellation), the wait in progress ends at once and no further attempt is
+  sent upstream. The call's one event is `abandoned`, as before.
+
+`modelGateway.retryWindowSeconds: 0` still turns every transient retry off,
+paced or not. The startup benchmark and the installer's probe do not use paced mode. They
+keep the window exactly as before.
+
+The policy lives in one module, `runtime/k8s/tools/upstream_policy.py`
+(`call_with_retries`), shared by three callers (#1604):
+
+- **Real calls**, as described here.
+- **The startup benchmark.** Each of its probe calls is retried the same way,
+  so one paced `429` no longer fails a whole benchmark attempt (and five such
+  attempts no longer crash-loop the gateway). Only the attempt that answered
+  is timed: failed attempts and waits never enter a rate or the latency, so
+  they cannot inflate the derived timeout. The profile records them as
+  `transientRetries` and `retryWaitSeconds`; a failed attempt's
+  `model-benchmark-failed` event records `transientRetries`.
+- **The installer's preflight probe**, which loads the module from the
+  checkout. It retries an HTTP 429, 502, 503, 504 or 529 answer with the same
+  `Retry-After` lower bound, backoff and retry window, while at least 5 s of
+  its 30-second window remain after the wait. A connection failure is reported at
+  once, so a wrong address is named without waiting. Its `seconds` excludes
+  the waits, and its result records `retries` and `retryWaitSeconds`, also
+  for a wait whose retry the window then refused, and on a watchdog
+  `timeout`.
+
+Every retry runs only to the call's original deadline: earlier attempts' time
+and the waits are spent, never added. A call whose upstream stays unreachable
+therefore fails within its budget, as soon as the next wait would leave less
+than 30 s, or, for its one last-chance retry, less than 10 s: with a 60 s
+budget, for example, the 2, 5 and 10 s waits fit, the 20 s one is the
+last-chance retry, and nothing follows it. The retry window is thus capped
+by the call's budget.
+
+A call that still fails with an upstream `429` once its window or budget is
+spent (or whose `Retry-After` asks for more than is left) is answered to the
+broker with HTTP 502 and the header `X-AI-SDLC-Model-Failure:
+upstream-rate-limited`. The broker names the generator's stop
+`model-provider-rate-limited` instead of `model-provider` (the worker's
+`candidate reconciliation stopped safely: model-provider-rate-limited` line);
+the call is abandoned and the generation's change salvaged like any other
+[model-failure exit](executor-failure-diagnostics.md#model-failure-exit-27),
+which records the stop so that the flow console and `/api/factory` show
+`model-provider-rate-limited` and the
+[stop comment](admission-feedback.md#stop-feedback) names the model provider
+as the cause. Any other final failure keeps the generic `model-provider`.
+An independent review call that fails the same way stops the review with
+that model stop as its reason (`model-provider-rate-limited`,
+`model-provider`, ...; issue #1650, see
+[model provider stops](review-model-guard.md#model-provider-stops)) instead
+of `uncertain`.
 
 Never retried: `deadline`, `truncated`, `degenerate`, `oversized`, `invalid`,
 `upstream-status`, `unavailable`, `other`, a request the gateway refuses, and
 any other upstream status, including `400`, `401`, `403`, `404` and `500`.
+
+A `truncated` answer, one cut at its token limit (issue #1846), is answered
+to the broker with HTTP 502 and `X-AI-SDLC-Model-Failure: answer-truncated`,
+never with upstream text. The broker then hands the engine a bounded,
+content-free truncated turn (at most two per generation), and stops the
+generation as `model-answer-truncated` only after that. See
+[truncated model answers](executor-failure-diagnostics.md#truncated-model-answers).
+Review calls keep the generic `model-provider`.
 These are deterministic, or a policy decision a retry would not change.
 
 The retry is the same logical call. The broker sends one request, receives one
 response and records one call: the call sequence, the `model_calls`
 allocation, the ledger and the SCC step count are unchanged. The gateway holds
-its single model slot across both attempts. A failed attempt's partial answer
+its single model slot across every attempt. A failed attempt's partial answer
 is discarded and never forwarded; each attempt keeps the adapter's own
 response bounds, and only the answer returned is counted. Guards run on each
 attempt as on any call, so the degenerate and rewrite guards may each still
 retry once within an attempt.
 
-The call's one `model-call` event records the retry with `"retried": 1` and
-the first attempt's class in `"retriedReason"` (always `backend` today); its
-`reason`, on a failure, is the retry's:
+The call's one `model-call` event records the retries spent as
+`"retried": N`, the seconds measured waiting between attempts as `"retryWaitSeconds"`,
+and the first failed attempt's class in `"retriedReason"` (always `backend`
+today); its `reason`, on a failure, is the last attempt's. A failed call whose
+last failure was transient but was not retried also names why, as
+`"retryStop"` (issue #1816), with one of these values:
+
+| `retryStop` | Meaning |
+|---|---|
+| `budget-exhausted-while-paced` | The upstream was pacing the call (it answered `429`), and the budget left cannot hold the next wait plus the response margin. This includes a `Retry-After` that does not fit. |
+| `budget-exhausted` | An unpaced call: the next wait would leave less than the minimum. |
+| `window-exhausted` | An unpaced call, or a connection failure in a paced call: the retry window is spent. |
+| `retry-cap` | `TRANSIENT_RETRIES` attempts were spent. |
+| `deadline-after-pacing` | A paced call's last attempt ran into the deadline, with more than half the budget left when it started, because of its paced waits. The waits were at least 10 % of the budget and at least 30 s, and the slowest recent answer did not fit the attempt's budget but would have fit it with the waits given back (issue #1849). The event's `reason` stays `deadline`. |
+| `cancelled` | The caller disconnected during the call. The gateway logs that call as `outcome: abandoned` before it ends the wait, so this value does not appear on a gateway `model-call` event. It is recorded on the call's attempts and is accepted by the event for any other caller of the policy. |
+
+The examples:
 
 ```json
-{"event": "model-call", "outcome": "ok", "seconds": 78.1, "budgetSeconds": 250, "promptTokens": 9180, "completionTokens": 104, "estimated": false, "retried": 1, "retriedReason": "backend"}
-{"event": "model-call", "outcome": "failed", "seconds": 90.3, "budgetSeconds": 250, "reason": "backend", "retried": 1, "retriedReason": "backend"}
+{"event": "model-call", "outcome": "ok", "seconds": 78.1, "budgetSeconds": 250, "promptTokens": 9180, "completionTokens": 104, "estimated": false, "retried": 1, "retriedReason": "backend", "retryWaitSeconds": 2.1}
+{"event": "model-call", "outcome": "ok", "seconds": 49.6, "budgetSeconds": 250, "promptTokens": 9180, "completionTokens": 104, "estimated": false, "retried": 4, "retriedReason": "backend", "retryWaitSeconds": 37.9}
+{"event": "model-call", "outcome": "failed", "seconds": 68.0, "budgetSeconds": 250, "reason": "backend", "retried": 5, "retriedReason": "backend", "retryWaitSeconds": 67.4, "retryStop": "window-exhausted"}
+{"event": "model-call", "outcome": "failed", "seconds": 281.6, "budgetSeconds": 300, "reason": "backend", "retried": 11, "retriedReason": "backend", "retriedStatus": 429, "retryWaitSeconds": 247.5, "upstreamStatus": 429, "retryStop": "budget-exhausted-while-paced"}
+{"event": "model-call", "outcome": "failed", "seconds": 300.0, "budgetSeconds": 300, "reason": "deadline", "retried": 5, "retriedReason": "backend", "retriedStatus": 429, "retryWaitSeconds": 67.0, "upstreamStatus": 200, "retryStop": "deadline-after-pacing"}
 ```
+
+### Stalled review attempts (stall cap)
+
+In run 8 of the daily-release validation (issue #1857), each independent
+review lost about 136 s of its roughly 160 s budget to one upstream attempt
+that sent nothing until the provider's own gateway answered `502`. The retry
+then answered in a few seconds. The review gateway therefore caps how long
+one attempt may wait for the upstream's **response headers**:
+
+- **Only the review gateway.** The chart renders
+  `AI_SDLC_MODEL_STALL_CAP=derived` on the verifier's gateway only. It is a
+  fixed constant, not a values setting. Unset or empty turns the cap off and
+  the gateway starts as before (the generation gateway, or an older chart).
+  Any other value, whitespace included, stops the gateway at startup with
+  `model stall cap invalid`. The generation gateway had no
+  stalls in the same run, and its 300 s budget already absorbs one.
+- **Only the time to the headers of a streamed request.** The `openai`
+  adapter asks for `stream: true`, so an upstream that streams sends its
+  headers before the answer. The cap covers connecting, the TLS handshake
+  and the wait for the headers. Once the headers arrive (an error status
+  included, so a size refusal's body is never cut), the cap is disarmed,
+  so a slow or long answer that is streaming is never cut. The cap applies
+  only after at least three answers from this upstream, all of them SSE
+  streams. One buffered answer (a server that ignored `stream`, or a
+  buffered `202`) turns it off until the gateway restarts. The `anthropic`
+  adapter (buffered) and the agent CLI never use it.
+- **Derived, never configured.** From the startup benchmark's profile (basis
+  `throughput`) and the request's size in bytes:
+  `cap = max(45, ceil(3 × (latencySeconds + max(planning promptTokens, requestBytes / 2) / promptTokensPerSecond)))`.
+  Two bytes per token is deliberately low, so the prompt, and with it the
+  cap, is overestimated. A hosted reviewer gets the 45 s floor. A slow local
+  model with a large prompt gets a cap too long to fit (see the next point),
+  so in practice it gets no cap.
+- **Inside the budget and the existing retry rules.** An attempt is capped
+  only if, when it starts, the retry that would follow is certain to be
+  admitted with a full budget. After the cap and the longest wait that
+  retry could plan (its backoff step × 1.25, cut to the retry window left),
+  at least 31 s must remain: the 30 s minimum plus 1 s of slack. On the first
+  attempt of a call that means at least 45 + 2.5 + 31 = 78.5 s. The retry
+  window must still hold the 1 s minimum pause, the last-chance retry
+  (#1650) must not have been used, and `TRANSIENT_RETRIES` must not be
+  reached. The retry itself goes through the unchanged window rules. A
+  stall has no HTTP status, so it never marks a call paced and never names
+  a rate limit.
+- **Once per call.** The attempt after a stall is never capped. It keeps the
+  whole rest of the budget. A model that hangs on every attempt therefore
+  costs one cap and one wait (45 s plus about 2 s on a hosted reviewer)
+  before its second attempt is waited for to the deadline, as every
+  attempt was before.
+- **A received status always wins.** When the headers arrive in the same
+  instant as the cap fires, an HTTP error status (for example a `502`) is
+  reported as that status, and a `202` is refused as an incomplete `202`
+  answer (never retried, like any accepted `202` without events, #1830).
+  Only a `200` whose body the cap already cut is retried as a stall.
+- **Same request.** An attempt with no headers has produced no answer.
+  Chat Completions are stateless on the provider side, and the adapters
+  never run tools, so posting the same body again is the same as the
+  existing retry after a dropped connection.
+
+An abandoned attempt whose retry was admitted counts in `"retried"`, and
+when it was the first such failure, `"retriedReason"` is `stall`. A stall
+whose retry was refused (for example because the retry window was already
+spent) is not a retry: `"retried"` and `"retriedReason"` then describe only
+the earlier retries, if any. The event also carries `"stalled": 1`
+and the cap that applied (`"stallCapSeconds"`) on every outcome: `ok`,
+`failed` and `abandoned`, also when the stalled attempt is the call's
+last failure (its retry was refused). One narrow exception: a caller that
+leaves in the instant between the stall and the admission of its retry wait
+is logged `abandoned` without the stall fields, because the stall is not
+yet held for a retry (`Attempts.snapshot`).
+The startup benchmark event carries
+`"stallCap": "derived"` on a gateway with the cap.
+
+```json
+{"event": "model-call", "outcome": "ok", "seconds": 51.3, "budgetSeconds": 160, "promptTokens": 21400, "completionTokens": 310, "estimated": false, "retried": 1, "retriedReason": "stall", "stalled": 1, "stallCapSeconds": 45, "retryWaitSeconds": 2.1}
+```
+
+## Upstream request limits
+
+Issue #1015. The mailbox bounds every model request at 128 KiB
+(`modelmailbox.MaxRequestBytes`, compacting older tool results to fit), and the
+gateway accepts exactly that bound. Before #1015 the upstream body could be
+larger than the request it carried: the adapters encoded it with Python's
+defaults, which escape every non-ASCII character (2-4 UTF-8 bytes) as a 6- or
+12-byte `\uXXXX` escape and add a space after every separator. On the
+OpenShift beta (quarkus-super-heroes issue 75, first attempt, call 23) a
+123,943-byte request reached the remote model bridge as a body over
+131,072 bytes, at least 7,130 bytes (5.8%) more, mostly from non-ASCII build
+output. The bridge's Caddy (`request_body max_size 128KiB`) refused it at once
+with a `400`, the gateway logged `backend`, and the generation stopped on a
+failed call.
+
+Now the gateway keeps the upstream body within a declared bound:
+
+- **Compact UTF-8.** Every adapter sends compact UTF-8 JSON, and the shared
+  request contract measures a request the same way (`encoded_size`). The
+  `openai` body is then the validated request plus its fixed fields (model
+  alias, `max_tokens`, stream options, about 320 bytes). The `anthropic`
+  translation adds about 40 bytes of block framing per message and
+  re-encodes tool-call arguments as objects: that drops their escaped quotes,
+  but a number in exponent notation can grow (`1e15` becomes
+  `1000000000000000.0`). `UPSTREAM_OVERHEAD_BYTES` (16 KiB) is the planning
+  allowance for both, giving `MAX_UPSTREAM_REQUEST_BYTES` = 144 KiB
+  (147,456 bytes). It is enforced on every body, not assumed: a body over it
+  is fitted or refused as below.
+- **A declared limit.** The installation may declare the upstream's largest
+  request body: `maxRequestBytes` in the model upstream document (32,768 to
+  16,777,216; chart value `modelGateway.upstream.maxRequestBytes`, gateway
+  variable `AI_SDLC_MODEL_UPSTREAM_MAX_REQUEST_BYTES`). Unset, the limit is
+  144 KiB; a larger value is bounded by it, so the gateway never sends more
+  than 144 KiB to any upstream. A malformed value stops the gateway at start.
+- **Fit before sending.** A body over the limit has its earlier tool results
+  replaced by a fixed marker (sizes only, never content), oldest first, until
+  it fits, with the mailbox's marker and order. Unlike the mailbox, which may
+  compact every result to keep its own bound, the gateway always keeps the
+  newest tool result verbatim: it is the one the model is about to act on.
+  The system and user prompts, assistant turns, tool calls and their ids also
+  keep their bytes, so the conversation stays well formed, and the same
+  request always yields the same body. The broker's request and its ledger record are unchanged; the model
+  sees less of the old results and can read them again.
+- **Refuse what cannot fit.** A body that is still over the limit (a prompt
+  or a newest tool result too large for it, with no earlier result left to
+  compact) is refused before anything is sent, as
+  `upstream-request-too-large`.
+- **Upstream size refusals.** An upstream `413`, or a `400` recognizable as a
+  size refusal (its first 512 bytes name a size bound, such as `too large` or
+  `max_size`, or the body was over 128 KiB, which the pre-#1015 bridge kit
+  refuses with a bare `400`), is attempted once more inside the same
+  attempt with the body compacted to three quarters of the refused size,
+  when at least 30 s of the call's budget remain (`SIZE_RETRIES`,
+  `SIZE_RETRY_FRACTION`, `SIZE_RETRY_MIN_SECONDS`). A second size refusal
+  in that attempt fails as `upstream-request-too-large`. It is never
+  retried as a [transient failure](#transient-upstream-failures); each
+  attempt has its own size retry, so a call whose transient retries run
+  more attempts can spend it once in each.
+
+The gateway answers `upstream-request-too-large` to the broker with HTTP 413
+(`upstream request too large`). The broker counts it as the model call outcome
+`request-too-large` and names the generator's stop
+`model-provider-request-too-large` instead of `model-provider`. The call is
+abandoned like any failed provider call, and the generation's change is
+salvaged like any other
+[model-failure exit](executor-failure-diagnostics.md#model-failure-exit-27):
+exported, captured with `generationEnded=model-failure`, verified, reviewed
+and, after a refusal, repaired.
+
+Each call's event records the last upstream body's size (`requestBytes`), so
+growth toward the limit is visible per call. Two further fields are
+independent: `toolResultsCompacted` (N > 0) whenever that body had earlier
+tool results compacted, including a body that fitted the limit at once after
+its first compaction, with no upstream refusal; and `sizeRetried: 1` only
+when the upstream refused a body on its size and the call was attempted
+again compacted, also when a later transient retry of the same call
+succeeded. On a refusal before sending, `requestBytes` is the smallest body
+it could have sent:
+
+```json
+{"event": "model-call", "outcome": "ok", "seconds": 41.0, "budgetSeconds": 250, "promptTokens": 33012, "completionTokens": 211, "estimated": false, "requestBytes": 129870}
+{"event": "model-call", "outcome": "ok", "seconds": 38.2, "budgetSeconds": 250, "promptTokens": 24410, "completionTokens": 190, "estimated": false, "requestBytes": 98301, "toolResultsCompacted": 6, "sizeRetried": 1}
+{"event": "model-call", "outcome": "failed", "seconds": 0.0, "budgetSeconds": 250, "reason": "upstream-request-too-large", "requestBytes": 151230}
+```
+
+High step budgets (`--generation-steps 64`) make long conversations common:
+a first attempt that reads and builds many times reaches the mailbox bound
+late in its calls, and the mailbox compacts it. Declare `maxRequestBytes`
+only for an upstream that accepts less than 144 KiB; the shipped remote model
+bridge kit accepts 256 KiB (see
+[its request size limit](remote-model-bridge.md#request-size-limit), which
+also has the upgrade note for existing bridges).
 
 ## Rewrite guard
 
@@ -857,6 +1300,51 @@ completion:
 {"event": "model-call", "outcome": "failed", "seconds": 176.0, "budgetSeconds": 176, "reason": "deadline"}
 ```
 
+Every completion request gets exactly one event, also when it is never
+forwarded or its caller leaves (issue #1747):
+
+- **`refused`**: the gateway answered without forwarding the request, with
+  a `reason` from a closed set: `unauthorized`, `benchmarking` (before the
+  startup benchmark finished), `busy` (the single model slot was taken),
+  `unknown-endpoint`, `invalid-request` (malformed framing or JSON, or a body
+  that did not arrive within its 3-second read window), `tool-allowlist` (a
+  `tool_choice` for a tool the [review tool allowlist](#review-tool-allowlist)
+  withholds) or `gateway-error`. `budgetSeconds` is the broker's
+  call-seconds header when it is well formed, and is absent otherwise. The
+  answer carries `X-AI-SDLC-Model-Failure: gateway-refused` with its usual
+  status (401, 503, 429, 404 or 400; 502 for `gateway-error`), so the broker
+  names the generation's stop `model-gateway`, never `model-provider`.
+- **`abandoned`**: the caller (the broker) closed its connection while the
+  call was forwarded, at its own deadline or on a cancellation. The event is
+  logged when the gateway sees the caller leave, within about 0.25 s, with
+  `"reason": "caller-disconnected"` and the seconds until then. A wait
+  between transient retries then ends at once and no further attempt is sent
+  (issue #1816); an attempt already in flight still runs to its budget
+  (which the broker's call-seconds header already bounds) and holds the
+  model slot until it ends. Its answer
+  is discarded and logs no second event, so its token counts are not
+  reported. The gateway sees the caller leave as end-of-file on its socket,
+  which a caller that only half-closes its side also produces: such a caller
+  still gets its answer, but the call is logged `abandoned`, without its
+  token counts. The broker's HTTP client never half-closes; it closes the
+  connection when it gives up on a call.
+
+Events are written one whole line at a time, so lines from concurrent calls
+never interleave. Evaluation batteries count `refused` events as no model
+call at all, and an `abandoned` call as a failed call without usage
+(`tools/evaluation/run_battery.py`).
+
+```json
+{"event": "model-call", "outcome": "refused", "seconds": 0.0, "reason": "busy"}
+{"event": "model-call", "outcome": "abandoned", "seconds": 61.3, "budgetSeconds": 200, "reason": "caller-disconnected"}
+```
+
+Before issue #1747 neither had an event: a refusal and a call whose caller
+left were invisible in the gateway log, and the worker named such a stop
+`model-provider`. A stop the worker names `model-provider` is now backed by a
+`failed` or `abandoned` event; one it names `model-gateway` by a `refused`
+event, or by no event when the request never reached the gateway.
+
 A successful call that repaired the hunk counts of proposed `edit_file`
 patches also carries `"editPatchesRecounted": N` (1 to 8, the number of repaired
 calls); the field is absent otherwise.
@@ -878,7 +1366,7 @@ and the [destructive-edit guard](#destructive-edit-guard) adds
 attempt spends at most one guard retry, so at most one of `rewriteRetries`,
 `copyRetries` and `deleteRetries` is present, unless the call was attempted
 again after a [transient failure](#transient-upstream-failures): its event
-then merges both attempts' guard retries.
+then merges every attempt's guard retries.
 
 When the [rewrite guard](#rewrite-guard) refused an answer and retried, the
 event carries `"rewriteRetries": 1`, also on a failure of the retry. When a
@@ -891,14 +1379,74 @@ On the review gateway with a [tool allowlist](#review-tool-allowlist), every
 event also carries `"toolsWithheld": N` when the request offered tools outside
 the allowlist (absent otherwise).
 
-A call attempted once more after a transient upstream failure carries
-`"retried": 1` and `"retriedReason"`, on success and on failure (see
-[Transient upstream failures](#transient-upstream-failures)); both are absent
-otherwise.
+A call attempted again after a transient upstream failure carries
+`"retried": N` (the retries spent, at most `TRANSIENT_RETRIES`), `"retriedReason"` and
+`"retryWaitSeconds"`, on every outcome of a forwarded call: `ok`, `failed`,
+and `abandoned` (issue #1849: there they count the retries made, including
+the one the call was waiting for, and the
+waits so far, including a wait in progress). See
+[Transient upstream failures](#transient-upstream-failures). All are absent
+otherwise, so a failed call without them made one attempt and never waited. A wait that overran and left too little budget for its retry is
+still spent, so it is counted in `"retryWaitSeconds"`, which can then appear
+without `"retried"`. When the first attempt was answered with an HTTP error, the event
+also carries its status as `"retriedStatus"` (for example 429 or 503).
+
+A failed call whose last attempt the upstream answered with an HTTP error
+carries that status as `"upstreamStatus"` (for example 401 for a refused
+credential, 403 for a key without access to the model, 404 for an unknown
+model, 429 for a rate limit). `reason` stays `backend`, so the status is what
+separates a credential problem from a busy provider.
+
+A call that succeeded carries the status that answered it as
+`"upstreamStatus"` too: 200, or 202 from a provider that answers a complete
+completion with it
+([#1829](https://github.com/os-santiago/ai-sdlc/issues/1829)). Only those two
+statuses are read as a completion, and both pass the same validation of the
+body (a JSON answer with exactly one assistant choice, or a stream that ends
+with a finish reason; on a 202 stream that reason must be a string). A buffered (non-streamed) 202 answer must also name a
+final reason, because a 202 from an asynchronous provider can carry a job
+that is still running: for OpenAI-compatible answers `finish_reason` `stop`
+or `tool_calls`; for the Messages API `stop_reason` `end_turn`, `tool_use` or
+`stop_sequence`. A null reason, `content_filter`, `function_call`,
+`pause_turn` or `refusal` fails as `invalid`, and a truncation (`length`,
+`max_tokens`) as `truncated`, except in the startup benchmark, which
+truncates on purpose. A buffered 200 answer keeps the earlier rule: only a
+truncation is refused. An empty or malformed buffered 202 body (no JSON,
+JSON cut off mid-document, or no `choices`) fails as `invalid`, like the
+same 200 body. A 202 whose transfer fails before it delivered any stream
+event (an empty stream, a stream of keep-alive comments only, a stream
+whose first event is an error chunk, a stream that sends only `[DONE]`, or a
+buffered body interrupted by the connection) fails as `upstream-status`: an
+error chunk or `[DONE]` is not a completion event, and the count restarts
+with each post, so a retry inside one call (after a degenerate answer, for
+example) is judged by its own events only. Neither is
+retried, because posting again could start an asynchronous generation
+again. A 202 stream that had delivered at least
+one event and then dropped, with no final reason, is retried exactly like
+the same 200 stream (a transient `backend` failure); its event still names
+`upstreamStatus: 202`. Any other status, for example 201, 204, 205 or 206, is
+refused from its status line, before its body is read, as
+`reason: upstream-status`, with its `upstreamStatus`, and is never retried.
+A call whose answer was accepted and then failed names that answer's status
+(200 or 202) as `upstreamStatus` too. The broker always receives the
+gateway's own 200 for a successful call.
+
+```json
+{"event": "model-call", "outcome": "failed", "seconds": 0.1, "budgetSeconds": 300, "reason": "backend", "requestBytes": 4543, "upstreamStatus": 401}
+{"event": "model-call", "outcome": "ok", "seconds": 2.3, "budgetSeconds": 300, "promptTokens": 1135, "completionTokens": 8, "estimated": false, "retried": 1, "retriedReason": "backend", "retryWaitSeconds": 3.4, "retriedStatus": 429, "upstreamStatus": 202, "requestBytes": 4543}
+```
+
+Every call that sent an upstream body carries its size in `"requestBytes"`.
+`"toolResultsCompacted": N` is present when that body had earlier tool
+results compacted to fit the limit, whether or not the upstream refused
+anything; `"sizeRetried": 1` is present only when the upstream refused a body
+on its size and the call was attempted once more (see
+[Upstream request limits](#upstream-request-limits)).
 
 `reason` is a fixed class: `truncated` (the answer reached its token bound),
 `degenerate` (the answer degenerated into repetition twice, see
-[the guard](#streaming-and-the-degenerate-output-guard)), `deadline`, `upstream-status`, `oversized`, `backend`, `unavailable`, `invalid`
+[the guard](#streaming-and-the-degenerate-output-guard)), `deadline`, `upstream-status`, `oversized`, `backend`, `unavailable`, `invalid`,
+`upstream-request-too-large` (see [Upstream request limits](#upstream-request-limits))
 or `other`. `estimated` is true when the upstream reported no usage and the counts are estimates. Events never contain request or response content. They separate
 a slow model from an answer cut off at its bound, which both surface as
 `model-provider` stops.

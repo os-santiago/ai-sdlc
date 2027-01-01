@@ -8,11 +8,16 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
+	"fmt"
+	"io"
 	"log"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/signal"
 	"strconv"
@@ -21,6 +26,7 @@ import (
 	"time"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/flowconsole"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/flowevent"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/store"
 )
 
@@ -57,7 +63,11 @@ func run() error {
 	replay := flag.Int("replay", 5000, "events replayed to a new browser before live updates")
 	outer := flag.Bool("outer-loop", os.Getenv("AI_SDLC_FLOW_CONSOLE_OUTER_LOOP") == "true", "count the delivery milestones after merged (built, released, deployed, production-verified) in the progress bars")
 	production := flag.String("production-url", os.Getenv("AI_SDLC_FLOW_CONSOLE_PRODUCTION_URL"), "production address linked from the flow view (absolute http or https URL); empty shows none")
+	bound := flag.String("bound-repository", os.Getenv("AI_SDLC_FLOW_CONSOLE_BOUND_REPOSITORY"), "repository the installation serves (owner/name); empty when unknown or unbound")
+	unbound := flag.Bool("unbound", os.Getenv("AI_SDLC_FLOW_CONSOLE_UNBOUND") == "true", "the installation is unbound (serves no repository): journal mode shows no bound repository")
 	synthetic := flag.Int("fixture-synthetic", 0, "instead of a fixture file, generate this many synthetic work items over the last day (UI load testing)")
+	documents := flag.Bool("fixture-documents", false, "with -fixture: write the fixture's /api/factory and /api/work documents as one JSON object to standard output and exit, without listening (tools/flow_archive.py)")
+	documentsAt := flag.String("fixture-now", "", "with -fixture-documents: the RFC 3339 time the documents are read at; empty reads at the newest fixture event")
 	flag.Parse()
 	if v := os.Getenv("AI_SDLC_FLOW_CONSOLE_LIMIT"); v != "" {
 		n, err := strconv.Atoi(v)
@@ -72,6 +82,12 @@ func run() error {
 	if *production != "" && !flowconsole.ValidProductionURL(*production) {
 		return errors.New("invalid production URL: use an absolute http or https URL without credentials")
 	}
+	if !flowconsole.ValidBoundRepository(*bound) {
+		return errors.New("invalid bound repository: use owner/name or empty")
+	}
+	if !flowconsole.ValidBinding(*bound, *unbound) {
+		return errors.New("an unbound installation names no bound repository")
+	}
 	databaseURL := os.Getenv("DATABASE_URL")
 	if *synthetic < 0 || *synthetic > 5000 {
 		return errors.New("flow console limits out of range")
@@ -84,6 +100,30 @@ func run() error {
 	}
 	if sources != 1 {
 		return errors.New("configure exactly one source: DATABASE_URL (journal), -fixture (recorded events) or -fixture-synthetic (generated events)")
+	}
+	if (*documents || *documentsAt != "") && *fixture == "" {
+		return errors.New("-fixture-documents and -fixture-now replay a -fixture file")
+	}
+	if *documentsAt != "" && !*documents {
+		return errors.New("-fixture-now applies only to -fixture-documents")
+	}
+	if *documents {
+		file, err := os.Open(*fixture)
+		if err != nil {
+			return errors.New("fixture unavailable")
+		}
+		events, err := flowconsole.LoadFixture(file)
+		file.Close()
+		if err != nil {
+			return err
+		}
+		var at time.Time
+		if *documentsAt != "" {
+			if at, err = time.Parse(time.RFC3339Nano, *documentsAt); err != nil {
+				return errors.New("invalid -fixture-now: use an RFC 3339 time")
+			}
+		}
+		return writeDocuments(os.Stdout, events, at, *stale, *outer, *production)
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -117,6 +157,7 @@ func run() error {
 		// PostgreSQL and its role are ready), readiness stays false and the
 		// page says it is waiting. Only a wrong database identity is fatal.
 		hub = flowconsole.NewHub(*capacity, "journal")
+		hub.SetBinding(*bound, *unbound)
 		hub.SetStatus(flowconsole.Status{Source: "journal", Problem: flowconsole.ProblemConnecting, Window: window.String()})
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithCancel(ctx)
@@ -167,6 +208,50 @@ func run() error {
 	default:
 	}
 	return nil
+}
+
+// Documents is the -fixture-documents output: the bodies the console serves
+// at /api/factory and /api/work for the fixture, read at one time.
+type Documents struct {
+	Factory json.RawMessage `json:"factory"`
+	Work    json.RawMessage `json:"work"`
+}
+
+// writeDocuments replays events exactly as fixture mode does (a hub fed by
+// flowconsole.Fixture, read at at, or at the newest event when at is zero)
+// and writes what the console's own HTTP handler answers at /api/factory and
+// /api/work, so an offline consumer (tools/flow_archive.py) classifies flows
+// with the console's canonical code instead of a copy of it.
+func writeDocuments(w io.Writer, events []flowevent.Event, at time.Time, staleWait time.Duration, outer bool, productionURL string) error {
+	if at.IsZero() {
+		for _, e := range events {
+			if e.Time.After(at) {
+				at = e.Time
+			}
+		}
+		if at.IsZero() {
+			at = time.Unix(0, 0)
+		}
+	}
+	at = at.UTC()
+	hub := flowconsole.NewHub(len(events)+1, "fixture")
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	flowconsole.Fixture{Hub: hub, Events: events}.Run(ctx, at)
+	handler := (&flowconsole.Server{Hub: hub, Ready: func() bool { return true }, StaleWait: staleWait, OuterLoop: outer, ProductionURL: productionURL}).Handler()
+	var out Documents
+	for _, target := range []struct {
+		path string
+		body *json.RawMessage
+	}{{"/api/factory", &out.Factory}, {"/api/work", &out.Work}} {
+		recorder := httptest.NewRecorder()
+		handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, target.path, nil))
+		if recorder.Code != http.StatusOK {
+			return fmt.Errorf("flow console %s answered %d", target.path, recorder.Code)
+		}
+		*target.body = json.RawMessage(bytes.TrimSpace(recorder.Body.Bytes()))
+	}
+	return json.NewEncoder(w).Encode(out)
 }
 
 // backoff is a bounded retry schedule: Initial, doubling up to Max.

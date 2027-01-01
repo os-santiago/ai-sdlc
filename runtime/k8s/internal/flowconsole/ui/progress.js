@@ -125,7 +125,22 @@
   let reads = 0;
   function nextRead() { return ++reads; }
 
-  const api = { nextRead, MILESTONES, STATES, milestoneLabel, causeLabel, summary, badge, describe, moduleLine, gaps, routeLane, laneRoute, issueURL, pullsURL, productionURL };
+  // The outcome chip of a factory flow: its class and label. A delivered
+  // flow is merged; with the outer loop its production state (issue #1580)
+  // says whether the change reached production, is still being delivered,
+  // or stopped after the merge.
+  const PRODUCTION_STATES = { 'delivered-to-production': ['delivered', 'fx.out.production'], 'delivery-in-progress': ['inflight', 'fx.out.delivering'],
+    'delivery-stopped': ['failed', 'fx.out.deliverystopped'] };
+  function outcome(flow, t) {
+    if (flow.outcome === 'delivered') {
+      const p = PRODUCTION_STATES[flow.production];
+      return p ? [p[0], t(p[1])] : ['delivered', t('fx.out.delivered')];
+    }
+    if (flow.outcome === 'failed') return ['failed', t('fx.out.failed')];
+    return [flow.state === 'blocked' ? 'blocked' : 'inflight', t('fx.out.inprogress')];
+  }
+
+  const api = { nextRead, outcome, MILESTONES, STATES, milestoneLabel, causeLabel, summary, badge, describe, moduleLine, gaps, routeLane, laneRoute, issueURL, pullsURL, productionURL };
   if (typeof module === 'object' && module.exports) { module.exports = api; return; }
   root.FLOW_PROGRESS = api;
   if (typeof document === 'undefined') return;

@@ -25,7 +25,7 @@ func plantedGitFixture(t *testing.T) (parent, marker string, base []string) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	if err := InitializeBaseline(ctx, parent, t.TempDir()); err != nil {
+	if _, err := InitializeBaseline(ctx, parent, t.TempDir()); err != nil {
 		t.Fatal(err)
 	}
 	marker = filepath.Join(parent, "fsmonitor-ran")

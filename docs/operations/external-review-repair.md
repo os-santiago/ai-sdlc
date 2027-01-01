@@ -85,7 +85,7 @@ Each not-applicable code is answered, resolvable, or neither, for a stated reaso
 | `unreadable` | Yes | No | Nobody read the comment; resolving it could hide a valid finding |
 | `not-reproduced`, `outside-request` | Yes | No | The reply asks a person to decide |
 
-Turning `resolveNotApplicable` on later resolves the `outdated` threads already answered. A resolution whose intent failed to record is retried by the next step. One whose forge outcome is unknown is `uncertain` and never retried.
+Turning `resolveNotApplicable` on later resolves the `outdated` threads already answered. A resolution whose intent failed to record is retried by the next step, for an addressed thread as for a not-applicable one (#1766): the thread is not replied to again, and the retry goes through the same journal intent, write fence and send bound as a first attempt. One whose forge outcome is unknown is `uncertain` and never retried.
 
 ## Planning and derivation
 
@@ -249,7 +249,7 @@ Migration 0044 extends the journal:
 
 Only an installation that enables the feature (`AI_SDLC_EXTERNAL_REVIEW` on the migrator) grants the release manager's round hand-off and push columns, the orchestrator's child derivation (the only inserts into the two child tables) and the worker's round read. The worker reads only a round whose child generation is live (queued or claimed). Every component keeps a read of the two child tables, because its ledger queries name them, and the worker keeps its update of the allowance columns, because every model reservation locks the allocation's allowance row (`FOR UPDATE`). With the feature off those tables are empty and nothing can insert into them.
 
-Migration 0046 adds two nullable columns to `execution_candidates`: `external_review_items` (the round's sanitized items, at most 16 KiB) and `external_review_addressed` (the canonical JSON list of declared thread IDs, at most 10). Both are set together, only by an external repair child's capture, and are NULL for every other candidate, which is what every existing candidate is. The columns add no table, role or grant: the worker's existing insert and the verifier's and release manager's existing reads cover them. A configuration upgrade from a source without 0046 is admitted by the same argument (`store.ExternalReviewMigrations`). A captured child of a source without 0046 has no declaration, so its review is refused and none of its items is resolved.
+Migration 0046 adds two nullable columns to `execution_candidates`: `external_review_items` (the round's sanitized items, at most 16 KiB) and `external_review_addressed` (the canonical JSON list of declared thread IDs, at most 10). Both are set together, only by an external repair child's capture, and are NULL for every other candidate, which is what every existing candidate is. The columns add no table, role or grant: the worker's existing insert and the verifier's and release manager's existing reads cover them. A configuration upgrade from a source without 0046 is admitted by the same argument (`store.ExternalReviewMigrations`). A captured child of a source without 0046 has no declaration, so its review is refused and none of its items is resolved. Migration 0087 widens the `external_review_addressed` check to also admit the [CI-failure repair](ci-failure-repair.md#installer-and-upgrade) check item IDs (`CHECK_` and 24 lowercase hex digits), with the same 10-ID bound. It is a relaxation, admitted by a configuration upgrade (`store.RelaxationMigrations`).
 
 The table constraints repeat the reply rules: no row for `author-not-allowed` or `over-thread-limit`, and resolution only for an addressed or `outdated` thread after a sent reply. The participant rule cannot be enforced in SQL, because the database never sees forge comments. It is enforced from each step's fresh read, before any reply or resolution intent is recorded.
 
@@ -293,6 +293,10 @@ For example, `tests/ttl.test.mjs` in the saferus reference repository is harness
 
 
 0044 is admitted from sources without it by the same argument as 0043. A reserved or active child allowance is in-flight work that the fence refuses.
+
+## CI-failure repair
+
+[CI-failure repair](ci-failure-repair.md) (issue #966, off by default) decides from the same lineage: one per publication, read with `store.ExternalRepairRounds`, under the same budget, lineage, feedback and time rule (`externalreview.AuthorizeChain`, which `Authorize` applies under this policy). An open external review round makes its decision wait (`round-open`). Its items use the same `Item` shape and fence, with `CHECK_` IDs instead of thread IDs; stage 2 records them as a round of this lineage.
 
 ## Not yet automated
 

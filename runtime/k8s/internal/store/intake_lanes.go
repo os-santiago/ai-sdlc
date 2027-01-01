@@ -6,6 +6,7 @@ import (
 	"errors"
 	"regexp"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -43,11 +44,13 @@ const LaneMaxIdle = 30 * time.Minute
 // still select keeps its repository busy after the lane's last activity.
 // While the merge gate waits (required checks, a required review, an
 // external review round) the merge loop writes nothing, so the lane looks
-// idle; the bound is long enough for such waits. Its cost: a pull request
-// the merge loop will never select again (an upgrade changed the recipe or
-// profile, or a person closed it), which the intake cannot tell apart, holds
-// the repository up to this long unless an operator withdraws or re-labels
-// the issue.
+// idle; the bound is long enough for such waits. A pull request an upgrade
+// stranded (the merge loop never selects it again because its review,
+// generation or verification was recorded under another configuration) is
+// recorded by the release manager (merge_strandings, issue #1508) and stops
+// holding the repository at once. The remaining cost: a pull request a
+// person closed, which the intake cannot tell apart, holds the repository up
+// to this long unless an operator withdraws or re-labels the issue.
 const LaneMergeWait = 4 * time.Hour
 
 // LaneDeliveryMax bounds how long a delivery run that is queued or working
@@ -103,7 +106,9 @@ var ErrLaneCheck = errors.New("repository lane check unavailable")
 //     delivery to admission or from admission to planning is exhausted
 //     (intake_plan_admission_exhausted) and its last attempt's lease ended
 //     (the relay marks a delivery exhausted when it reserves that attempt,
-//     before sending it);
+//     before sending it). An admission-only revision (recorded while the
+//     issue is held, issue #1355) is never planned into work, so it never
+//     holds the repository;
 //   - delivering: a delivery run of the issue is queued or claimed (building,
 //     releasing, deploying or verifying production) and changed within
 //     LaneDeliveryMax; a run awaiting an approval does not hold;
@@ -130,8 +135,11 @@ var ErrLaneCheck = errors.New("repository lane check unavailable")
 //     withdrawn (the merge loop selects only the issue's current intake
 //     generation, so a recorded withdrawal ends it before planning blocks
 //     the work item), current authority, passed review with complete
-//     cleanup, no merge, no terminal merge stop, fewer than MergeAttempts)
-//     with activity within LaneMergeWait;
+//     cleanup, no merge, no terminal merge stop, fewer than MergeAttempts,
+//     and not stranded: the release manager, which evaluates the rest of
+//     the merge selection (the configuration digests the intake cannot
+//     read), has not recorded it in merge_strandings) with activity within
+//     LaneMergeWait;
 //   - settling: one of those work items had activity within LaneSettle (a
 //     lane that stopped).
 //
@@ -196,8 +204,9 @@ var laneBlockerQuery = `WITH lv AS MATERIALIZED (
    WHERE h.repository=$1 AND h.issue_number=l.issue AND h.generation>0 AND convert_from(i.payload,'UTF8')::jsonb->>'eligible'='false')
   AND EXISTS(SELECT 1 FROM pub p JOIN rev r ON r.id=p.review_id
    WHERE p.work=l.uuid AND p.state='published' AND p.published_at IS NOT NULL AND p.authority_revision=$3 AND r.state='passed' AND r.cleanup_state='complete'
-    AND NOT EXISTS(SELECT 1 FROM mrg m WHERE m.publication_id=p.id AND (m.state='merged' OR (m.state='failed' AND m.reason<>'` + MergeNotSent + `')))
-    AND (SELECT count(*) FROM mrg m WHERE m.publication_id=p.id)<` + strconv.Itoa(MergeAttempts) + `) AS awaiting_merge,
+    AND NOT EXISTS(SELECT 1 FROM mrg m WHERE m.publication_id=p.id AND (m.state='merged' OR (m.state='failed' AND m.reason NOT IN (` + mergeOpenReasons + `))))
+    AND (SELECT count(*) FROM mrg m WHERE m.publication_id=p.id AND m.reason<>'` + MergeRequiredCheckInfraRetry + `')<` + strconv.Itoa(MergeAttempts) + `
+    AND NOT EXISTS(SELECT 1 FROM merge_strandings s WHERE s.publication_id=p.id)) AS awaiting_merge,
   GREATEST(l.updated_at,
    (SELECT max(x.updated_at) FROM ex x WHERE x.work=l.uuid),
    (SELECT max(GREATEST(v.created_at,v.claim_until)) FROM ver v WHERE v.work=l.uuid),
@@ -233,6 +242,7 @@ SELECT min(issue) FILTER (WHERE issue<>$2), COALESCE(bool_or(issue=$2),false) FR
    AND NOT EXISTS(SELECT 1 FROM authorized_outbox o WHERE o.producer='intake' AND o.event_id=h.event_id AND o.exhausted AND (o.lease_until IS NULL OR o.lease_until<=clock_timestamp()))
    AND NOT public.intake_plan_admission_exhausted('admission-'||h.event_id)
    AND convert_from(h.payload,'UTF8')::jsonb->>'eligible'='true'
+   AND COALESCE(convert_from(h.payload,'UTF8')::jsonb->>'admissionOnly','false')<>'true'
    AND convert_from(h.payload,'UTF8')::jsonb->>'authorityRevision'=$3
  UNION ALL
  SELECT d.issue_number FROM delivery_runs d WHERE d.repository=$1 AND d.finished_at IS NULL
@@ -313,8 +323,10 @@ func HoldIssue(ctx context.Context, tx *sql.Tx, repository string, issue, blocke
 	}
 	// One statement time (now()) for both columns of a renewed hold keeps
 	// observed_at >= held_since.
+	// A readiness hold (migration 0078) that turns into a lane hold drops
+	// its cause and base revision; the hold itself continues.
 	if _, err = tx.ExecContext(ctx, `INSERT INTO intake_lane_holds AS h(repository,issue_number,blocking_issue) VALUES($1,$2,$3)
- ON CONFLICT(repository,issue_number) DO UPDATE SET blocking_issue=EXCLUDED.blocking_issue,
+ ON CONFLICT(repository,issue_number) DO UPDATE SET blocking_issue=EXCLUDED.blocking_issue,reason='`+LaneHoldReason+`',cause='',base_revision=NULL,checking_since=NULL,cause_since=NULL,
   held_since=CASE WHEN h.released_at IS NULL THEN h.held_since ELSE now() END,
   observed_at=GREATEST(now(),h.held_since), released_at=NULL`, repository, issue, blocker); err != nil {
 		return false, ErrLaneCheck
@@ -325,20 +337,51 @@ func HoldIssue(ctx context.Context, tx *sql.Tx, repository string, issue, blocke
 // ReleaseIssueHold ends issue's hold, if any (it was recorded, or it is no
 // longer eligible).
 func ReleaseIssueHold(ctx context.Context, tx *sql.Tx, repository string, issue int) error {
+	_, err := ReleaseIssueHoldReport(ctx, tx, repository, issue)
+	return err
+}
+
+// ReleaseIssueHoldReport is ReleaseIssueHold that also reports whether a
+// hold was active and is now released, so the caller logs a release once.
+func ReleaseIssueHoldReport(ctx context.Context, tx *sql.Tx, repository string, issue int) (bool, error) {
 	if tx == nil || !laneRepository.MatchString(repository) || issue < 1 {
-		return ErrLaneCheck
+		return false, ErrLaneCheck
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE intake_lane_holds SET released_at=GREATEST(clock_timestamp(),held_since) WHERE repository=$1 AND issue_number=$2 AND released_at IS NULL`, repository, issue); err != nil {
-		return ErrLaneCheck
+	result, err := tx.ExecContext(ctx, `UPDATE intake_lane_holds SET released_at=GREATEST(clock_timestamp(),held_since) WHERE repository=$1 AND issue_number=$2 AND released_at IS NULL`, repository, issue)
+	if err != nil {
+		return false, ErrLaneCheck
 	}
-	return nil
+	n, err := result.RowsAffected()
+	if err != nil {
+		return false, ErrLaneCheck
+	}
+	return n > 0, nil
+}
+
+// AdmissionRefused reports whether admission decided issue's revision
+// (the intake revision and generation, as admissions records them) and did
+// not accept it (issue #1355). An undecided revision is not refused. The
+// intake reads only the admission's decision column (intakeLanePrivileges);
+// it runs in the intake's recording transaction.
+func AdmissionRefused(ctx context.Context, tx *sql.Tx, repository string, issue int, revision string, generation int64) (bool, error) {
+	if tx == nil || !laneRepository.MatchString(repository) || issue < 1 || !modelDigest.MatchString(revision) || generation < 1 {
+		return false, ErrLaneCheck
+	}
+	var refused bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM admissions WHERE repository=$1 AND issue_number=$2 AND issue_revision=$3 AND decision<>'accepted')`,
+		repository, issue, revision+":"+strconv.FormatInt(generation, 10)).Scan(&refused); err != nil {
+		return false, ErrLaneCheck
+	}
+	return refused, nil
 }
 
 // ReleaseStaleHolds ends the holds of the repository that a complete scan
 // started at since did not renew: the issue was closed, lost its label or
-// its authorization while held. It returns how many holds remain.
-func ReleaseStaleHolds(ctx context.Context, db *DB, repository string, since time.Time) (int, error) {
-	if db == nil || !laneRepository.MatchString(repository) || since.IsZero() {
+// its authorization while held. The holds of the issues in except (the scan
+// skipped them: their authorization was unavailable) stay. It returns how
+// many holds remain.
+func ReleaseStaleHolds(ctx context.Context, db *DB, repository string, since time.Time, except []int) (int, error) {
+	if db == nil || !laneRepository.MatchString(repository) || since.IsZero() || !validIssues(except) {
 		return 0, ErrLaneCheck
 	}
 	var held int
@@ -346,7 +389,7 @@ func ReleaseStaleHolds(ctx context.Context, db *DB, repository string, since tim
 		if err := AssertComponent(ctx, tx, "intake"); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE intake_lane_holds SET released_at=GREATEST(clock_timestamp(),held_since) WHERE repository=$1 AND released_at IS NULL AND observed_at<$2`, repository, since); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE intake_lane_holds SET released_at=GREATEST(clock_timestamp(),held_since) WHERE repository=$1 AND released_at IS NULL AND observed_at<$2 AND issue_number <> ALL($3::integer[])`, repository, since, issueArray(except)); err != nil {
 			return err
 		}
 		return tx.QueryRowContext(ctx, `SELECT count(*) FROM intake_lane_holds WHERE repository=$1 AND released_at IS NULL`, repository).Scan(&held)
@@ -357,22 +400,49 @@ func ReleaseStaleHolds(ctx context.Context, db *DB, repository string, since tim
 	return held, nil
 }
 
-// ReleaseRepositoryHolds ends every active hold of the repository. The
-// intake calls it after a complete scan with concurrent lanes on, so holds
-// recorded before the option was set do not stay active.
-func ReleaseRepositoryHolds(ctx context.Context, db *DB, repository string) error {
-	if db == nil || !laneRepository.MatchString(repository) {
+// ReleaseRepositoryHolds ends every active lane hold (repository-busy) of
+// the repository. The intake calls it after a complete scan with concurrent
+// lanes on, so holds recorded before the option was set do not stay active.
+// Readiness holds (migration 0078) are not lane holds and stay, and so do
+// the holds of the issues in except (the scan skipped them).
+func ReleaseRepositoryHolds(ctx context.Context, db *DB, repository string, except []int) error {
+	if db == nil || !laneRepository.MatchString(repository) || !validIssues(except) {
 		return ErrLaneCheck
 	}
 	err := db.WithTx(ctx, func(tx *sql.Tx) error {
 		if err := AssertComponent(ctx, tx, "intake"); err != nil {
 			return err
 		}
-		_, err := tx.ExecContext(ctx, `UPDATE intake_lane_holds SET released_at=GREATEST(clock_timestamp(),held_since) WHERE repository=$1 AND released_at IS NULL`, repository)
+		_, err := tx.ExecContext(ctx, `UPDATE intake_lane_holds SET released_at=GREATEST(clock_timestamp(),held_since) WHERE repository=$1 AND released_at IS NULL AND reason='`+LaneHoldReason+`' AND issue_number <> ALL($2::integer[])`, repository, issueArray(except))
 		return err
 	})
 	if err != nil {
 		return ErrLaneCheck
 	}
 	return nil
+}
+
+// validIssues reports whether every issue number of a sweep's except list
+// is positive, and the list is bounded (one scan reads at most 100 pages of
+// 100 issues).
+func validIssues(issues []int) bool {
+	if len(issues) > 10000 {
+		return false
+	}
+	for _, n := range issues {
+		if n < 1 {
+			return false
+		}
+	}
+	return true
+}
+
+// issueArray is a sweep's except list as a PostgreSQL integer array
+// literal ("{}" when empty, so the sweep behaves as without one).
+func issueArray(issues []int) string {
+	parts := make([]string, len(issues))
+	for i, n := range issues {
+		parts[i] = strconv.Itoa(n)
+	}
+	return "{" + strings.Join(parts, ",") + "}"
 }

@@ -52,6 +52,13 @@ const (
 	// encoded within its bounds (for example too many changes, or the export
 	// is bound to another source).
 	RefusalDeltaBuild = "delta-build"
+	// RefusalFormatFailed: the manifest's deterministic formatter (the format
+	// step, verification.format) exited nonzero on the exported candidate
+	// (issue #1831): a formatter refuses a file it cannot parse, so the
+	// candidate is not handed to verification unformatted and unnoticed. A
+	// formatter timeout or an invalid runner result is not this refusal: it
+	// is infrastructure, and the candidate is captured unformatted as before.
+	RefusalFormatFailed = "format-failed"
 	// RefusalStore: the durable capture insert refused or failed.
 	RefusalStore = "store"
 	// RefusalInternal: the capture panicked.
@@ -61,7 +68,7 @@ const (
 // CaptureRefusals is the closed list of capture refusal reasons.
 var CaptureRefusals = []string{RefusalLifecycle, RefusalExportSize, RefusalBundle, RefusalPreparedInput, RefusalClaimLapsed, RefusalTimeout, RefusalCanceled,
 	RefusalProofPhase, RefusalNoChange, RefusalRepairUnchangedTree, RefusalExternalReviewDeclaration, RefusalExternalReviewScope,
-	RefusalDeltaBuild, RefusalStore, RefusalInternal}
+	RefusalDeltaBuild, RefusalStore, RefusalInternal, RefusalFormatFailed}
 
 // KnownCaptureRefusal reports whether reason is one of CaptureRefusals.
 func KnownCaptureRefusal(reason string) bool { return slices.Contains(CaptureRefusals, reason) }
@@ -81,11 +88,11 @@ func AuthorityCaptureRefusal(reason string) bool {
 // RefusesTheWork reports the reasons that are a verdict against the
 // generated work itself: it broke a capture rule that a retry of the same
 // work would break again (its size, its external review declaration or
-// scope, or its delta's bounds). The flow console shows these as a failed
+// scope, its delta's bounds, or the formatter refusing it). The flow console shows these as a failed
 // execution; every other reason is a safe stop.
 func RefusesTheWork(reason string) bool {
 	switch reason {
-	case RefusalExportSize, RefusalExternalReviewDeclaration, RefusalExternalReviewScope, RefusalDeltaBuild:
+	case RefusalExportSize, RefusalExternalReviewDeclaration, RefusalExternalReviewScope, RefusalDeltaBuild, RefusalFormatFailed:
 		return true
 	}
 	return false

@@ -39,6 +39,16 @@ class OptionTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             openshift_install.validate_options(args(kubeconfig=Path('k'), command='sandbox'))
 
+    def test_context_name_is_one_the_evaluation_playbooks_can_bind(self):
+        for name in ('admin', 'default/api-crc-testing:6443/kubeadmin', 'user@cluster', 'a' * 253):
+            openshift_install.validate_options(args(kubeconfig=Path('k'), context=name))
+        for name in ('equipo a', 'team+admin', '-admin', '', 'a' * 254, 'admin\n'):
+            for command in ('local', 'plan'):
+                with self.subTest(name=name, command=command), self.assertRaisesRegex(ValueError, 'rename-context'):
+                    openshift_install.validate_options(args(kubeconfig=Path('k'), context=name, command=command))
+        # An existing installation stays readable whatever its context is named.
+        openshift_install.validate_options(args(kubeconfig=Path('k'), context='equipo a', command='status'))
+
     def test_runtime_class_selects_an_existing_openshift_class_only(self):
         openshift_install.validate_options(args(kubeconfig=Path('k'), runtime_class='kata'))
         # kind and Konflux install and use their own ai-sdlc-offline class.

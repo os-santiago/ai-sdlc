@@ -8,6 +8,9 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/enginetelemetry"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/reviewresult"
 )
 
 // FlowConsoleComponent is the optional read-only observer of the journal
@@ -25,7 +28,12 @@ const FlowConsoleRole = "aisdlc_flow_console"
 // claim tokens, pod/resource identities, deltas, model observations and issue
 // content are deliberately absent. execution_candidates.generation_trace
 // (0056) is the content-free step trace: enumerated tool classes, outcomes
-// and size buckets only. Migrations 0039, 0047, 0049, 0050 and 0052 add the matching
+// and size buckets only. execution_failures.no_change_cause and
+// no_change_counts (0076) are the no-change diagnostic: a fixed cause and
+// bounded counts only. execution_failures.model_stop (0091) is the model call
+// stop of a model-failure exit, from a fixed set. execution_failures.syntax_path
+// and syntax_line (0106) locate the first unparseable changed file of a
+// syntax-invalid exit: a clean repository path and a line. Migrations 0039, 0047, 0049, 0050 and 0052 add the matching
 // SELECT policies on tables with row security; this list is the column grant.
 var flowConsoleColumns = map[string][]string{
 	"plans":      {"id", "repository"},
@@ -38,7 +46,7 @@ var flowConsoleColumns = map[string][]string{
 	"execution_requests":    {"id", "work_item_uuid", "attempt", "repository", "state", "stop_reason", "expires_at", "claim_until", "created_at", "updated_at"},
 	"execution_lifecycles":  {"request_id", "phase", "cleanup_state", "cleanup_attempts", "created_at", "updated_at"},
 	"execution_effects":     {"request_id", "kind", "created_at", "completed_at"},
-	"execution_failures":    {"request_id", "exit_code", "observed_at"},
+	"execution_failures":    {"request_id", "exit_code", "observed_at", "no_change_cause", "no_change_counts", "model_stop", "syntax_path", "syntax_line"},
 	"execution_candidates":  {"request_id", "changes", "model_calls", "created_at", "generation_trace"},
 	"execution_models":      {"request_id", "allocation_id", "created_at"},
 	"model_calls":           {"allocation_id", "sequence", "state", "response_status", "input_bytes", "output_bytes", "response_handed_off_at"},
@@ -70,6 +78,10 @@ var flowConsoleColumns = map[string][]string{
 	// payload, handoff and failure digests and the summary are never granted.
 	"execution_repairs":            {"child_request_id", "parent_verification_id", "created_at"},
 	"verification_repair_handoffs": {"verification_id", "work_item_uuid", "outcome", "created_at"},
+	// Review repair decisions (0112, issue #1876): each request for changes'
+	// repair outcome, so a refusal whose repair budget was spent is named.
+	// The payload and its digest are never granted.
+	"review_repair_handoffs": {"review_id", "work_item_uuid", "outcome", "created_at"},
 	// Verification stops (0050): when the verifier stopped a verification
 	// and, for a decision refusal, the enumerated decide reason.
 	"verification_stops": {"verification_id", "decision", "stopped_at"},
@@ -86,14 +98,33 @@ var flowConsoleColumns = map[string][]string{
 	// Intake lane holds (0072): which issue the intake holds, why (the
 	// bounded reason), since when, when it last renewed the hold and when
 	// it released it. The blocking issue is never granted.
-	"intake_lane_holds": {"repository", "issue_number", "reason", "held_since", "observed_at", "released_at"},
+	"intake_lane_holds": {"repository", "issue_number", "reason", "cause", "held_since", "observed_at", "released_at"},
+	// Stranded publications (0084): which publication the merge loop no
+	// longer selects, the closed reason, its supersession state and times.
+	// The pull request, branch and comment ID are never granted.
+	"merge_strandings": {"publication_id", "repository", "issue_number", "reason", "state", "first_observed_at", "observed_at", "finished_at"},
+	// Review findings (0086): the enumerated findings of a request for
+	// changes, each an acceptance criterion index, a category and a
+	// severity from closed sets. The reviewer's text (review_feedback) is
+	// never granted.
+	"review_findings": {"review_id", "ordinal", "criterion", "category", "severity"},
+	// Engine self-reported metrics (0094, issue #1670): each attempt's
+	// status, closed enums, counts, durations, the engine version and
+	// commit and the per-tool outcomes by registered tool name. All of it
+	// is an unauthenticated self-report (self_reported). The pod identity
+	// and the full record are never granted.
+	"execution_engine_metrics": {"request_id", "worker_exit_code", "status", "reason", "runs", "valid_runs", "engine_version", "engine_revision",
+		"exit_kind", "budget_kind", "launcher_budget", "budget_agreement", "no_change_cause", "error_class", "iterations", "model_calls",
+		"failed_model_calls", "tool_calls", "tool_ok", "tool_errors", "tool_refused", "mcp_calls", "refused_writes", "prompt_tokens",
+		"completion_tokens", "cached_tokens", "model_wait_ms", "run_ms", "total_ms", "max_request_bytes", "files_written", "tools",
+		"rewrites", "self_reported", "observed_at"},
 }
 
 // flowConsoleOptionalTables are read only when the console holds their
 // column grants: an installation whose roles were provisioned before these
 // grants existed still shows every other stage (FlowJournal.Partial says
 // the rest is missing) instead of failing the whole read.
-var flowConsoleOptionalTables = []string{"tool_calls", "external_review_rounds", "external_review_replies", "external_repair_executions", "execution_repairs", "verification_repair_handoffs", "verification_stops", "delivery_runs", "delivery_effects", "delivery_quarantine_clears", "intake_lane_holds"}
+var flowConsoleOptionalTables = []string{"tool_calls", "external_review_rounds", "external_review_replies", "external_repair_executions", "execution_repairs", "verification_repair_handoffs", "review_repair_handoffs", "verification_stops", "delivery_runs", "delivery_effects", "delivery_quarantine_clears", "intake_lane_holds", "merge_strandings", "review_findings", "execution_engine_metrics"}
 
 // FlowConsoleGrants returns the column grants in a stable order.
 func FlowConsoleGrants() []string {
@@ -106,7 +137,9 @@ func FlowConsoleGrants() []string {
 	for _, table := range tables {
 		grants = append(grants, `GRANT SELECT (`+strings.Join(flowConsoleColumns[table], ",")+`) ON `+table+` TO `+FlowConsoleRole)
 	}
-	return grants
+	// The held revision's admission decision (0085): one decision, never
+	// the revision, payload or digest it is matched by.
+	return append(grants, `GRANT EXECUTE ON FUNCTION `+flowConsoleHeldDecision+` TO `+FlowConsoleRole)
 }
 
 // AssertFlowConsole refuses any identity other than the dedicated, unelevated
@@ -140,17 +173,27 @@ type FlowIntake struct {
 	ObservedAt time.Time
 }
 
-// FlowIntakeHold is an issue the intake holds without recording it, because
-// another issue's lane of the repository is not terminal (0072).
+// FlowIntakeHold is an issue the intake holds without recording it for
+// dispatch, because another issue's lane of the repository is not terminal
+// (0072); since issue #1355 it is recorded admission-only meanwhile.
 type FlowIntakeHold struct {
 	Repository string
 	Issue      int
 	Reason     string
+	// Cause is a readiness hold's cause (migration 0078): checking, or a
+	// definitive readiness cause; empty for a lane hold.
+	Cause      string
 	HeldSince  time.Time
 	ObservedAt time.Time
 	// ReleasedAt is set once the hold ended (the issue was recorded, or a
 	// complete scan no longer held it).
 	ReleasedAt *time.Time
+	// HeldDecision is admission's decision of the held revision itself
+	// (migration 0085, issue #1384): the admission whose issue revision
+	// names the issue's newest admission-only intake revision. It is empty
+	// while that revision is undecided, and when the console cannot read it
+	// (roles provisioned before its grant; FlowJournal.Partial says so).
+	HeldDecision string
 }
 
 type FlowAdmission struct {
@@ -183,6 +226,41 @@ type FlowExecution struct {
 	// Trace is the candidate's stored generation step trace
 	// (steptrace.Record.Encode), empty when it has none.
 	Trace string
+	// NoChangeCause and NoChangeCounts are the stored no-change diagnostic
+	// of an initial generation's exit 10 (nochange cause and attribute
+	// form, issue #1331), empty when it has none.
+	NoChangeCause, NoChangeCounts string
+	// ModelStop is the stored model call stop of a model-failure exit (27):
+	// one of ModelStops (migration 0091, issue #1634), empty when it has
+	// none.
+	ModelStop string
+	// SyntaxPath and SyntaxLine locate the first unparseable changed file of
+	// a syntax-invalid exit (29, migration 0106, issue #1831); SyntaxPath is
+	// empty when the row has none.
+	SyntaxPath string
+	SyntaxLine int
+	// Engine is the attempt's engine self-report (execution_engine_metrics,
+	// migration 0094, issue #1670) when the console may read it, nil when
+	// the attempt has none. It is an unauthenticated self-report.
+	Engine *FlowEngine
+}
+
+// FlowEngine is one attempt's engine self-report as the flow console reads
+// it: closed enums, counts and durations, the engine version and commit and
+// per-tool outcomes by registered tool name. Never the pod or the record.
+type FlowEngine struct {
+	WorkerExitCode                                        int
+	Status, Reason                                        string
+	Runs, ValidRuns                                       int
+	EngineVersion, EngineRevision                         string
+	ExitKind, BudgetKind, LauncherBudget, BudgetAgreement string
+	NoChangeCause, ErrorClass                             string
+	Iterations, ModelCalls, FailedModelCalls              int64
+	ToolCalls, ToolOK, ToolErrors, ToolRefused, MCPCalls  int64
+	RefusedWrites, PromptTokens, CompletionTokens, Cached int64
+	ModelWaitMs, RunMs, TotalMs, MaxRequestBytes, Files   int64
+	Tools                                                 map[string]enginetelemetry.ToolCounts
+	ObservedAt                                            time.Time
 }
 
 // FlowEffect is one durable external effect of a stage (a Kubernetes object,
@@ -203,6 +281,23 @@ type FlowRepairDecision struct {
 	VerificationID string
 	Outcome        string
 	CreatedAt      time.Time
+	// RepairedKind is the repair kind the refused candidate was itself
+	// derived by ("verification" or "review"), or "" for an original
+	// (execution_repairs of the candidate, read with the decision, so a
+	// lineage row older than the read window still counts; issue #1876).
+	RepairedKind string
+}
+
+// FlowReviewRepairDecision is one review repair decision (0112, issue
+// #1876): forwarded or a terminal outcome of a request for changes, on the
+// lane and attempt of the refused candidate.
+type FlowReviewRepairDecision struct {
+	FlowLink
+	ReviewID  string
+	Outcome   string
+	CreatedAt time.Time
+	// RepairedKind is as in FlowRepairDecision.
+	RepairedKind string
 }
 
 type FlowEffect struct {
@@ -322,6 +417,27 @@ type FlowVerdict struct {
 	// recorded before 0050, an expiry, a rejection or a passed request.
 	StoppedAt *time.Time
 	Decision  string
+	// Review only, from review_findings (0086) when readable: the
+	// enumerated findings of a request for changes, in the reviewer's
+	// order (issue #1504). Nil for any other verdict and for a review
+	// recorded before 0086 or whose reviewer wrote no finding line.
+	Findings []reviewresult.Finding
+}
+
+// FlowStranding is a publication the merge loop no longer selects because
+// an upgrade changed what its review, generation or verification were
+// recorded under (0084, issue #1508), and its supersession state.
+type FlowStranding struct {
+	PublicationID   string
+	WorkItem        string
+	Attempt         int
+	Repository      string
+	Issue           int
+	Reason          string
+	State           string
+	FirstObservedAt time.Time
+	ObservedAt      time.Time
+	FinishedAt      *time.Time
 }
 
 // FlowJournal is one consistent read of the timeline surface.
@@ -354,6 +470,9 @@ type FlowJournal struct {
 	// attempt's lane.
 	Repairs         []FlowRepair
 	RepairDecisions []FlowRepairDecision
+	// ReviewRepairDecisions are review repair decisions on the refused
+	// attempt's lane (0112), read only when the console holds their grants.
+	ReviewRepairDecisions []FlowReviewRepairDecision
 	// Deliveries and DeliveryEffects are the outer loop (0052), read only
 	// when the console holds their grants.
 	Deliveries      []FlowDelivery
@@ -361,6 +480,9 @@ type FlowJournal struct {
 	// DeliveryClears are the quarantine clears of the listed runs (0064),
 	// read only when the console holds their grant.
 	DeliveryClears []FlowDeliveryClear
+	// Strandings are the stranded publications (0084), read only when the
+	// console holds their grant.
+	Strandings []FlowStranding
 	// Partial says an optional journal (flowConsoleOptionalTables) was not
 	// readable with the console's current grants and was skipped.
 	Partial bool
@@ -433,8 +555,15 @@ func ReadFlowJournal(ctx context.Context, db *DB, since time.Time, limit int) (F
 	if readable["execution_repairs"] {
 		r.repairs(&j)
 	}
+	repaired := repairedKindNone
+	if readable["execution_repairs"] {
+		repaired = repairedKindOf
+	}
 	if readable["verification_repair_handoffs"] {
-		r.repairDecisions(&j)
+		r.repairDecisions(&j, repaired)
+	}
+	if readable["review_repair_handoffs"] {
+		r.reviewRepairDecisions(&j, repaired)
 	}
 	if readable["verification_stops"] {
 		r.verificationStops(&j)
@@ -442,10 +571,21 @@ func ReadFlowJournal(ctx context.Context, db *DB, since time.Time, limit int) (F
 	if readable["delivery_runs"] && readable["delivery_effects"] {
 		r.deliveries(&j, readable["delivery_quarantine_clears"])
 	}
+	heldDecision := false
 	if readable["intake_lane_holds"] {
-		r.intakeHolds(&j)
+		heldDecision = r.heldDecisionReadable()
+		r.intakeHolds(&j, heldDecision)
 	}
-	j.Partial = len(readable) < len(flowConsoleOptionalTables)
+	if readable["merge_strandings"] {
+		r.strandings(&j)
+	}
+	if readable["review_findings"] {
+		r.reviewFindings(&j)
+	}
+	if readable["execution_engine_metrics"] {
+		r.engineMetrics(&j)
+	}
+	j.Partial = len(readable) < len(flowConsoleOptionalTables) || (readable["intake_lane_holds"] && !heldDecision)
 	if r.err != nil {
 		return FlowJournal{}, ErrFlowJournal
 	}
@@ -519,25 +659,74 @@ func (r *flowReader) intake(j *FlowJournal) {
 	})
 }
 
+// strandings reads the stranded publications observed or finished inside
+// the window, with the work item and attempt of their generation.
+func (r *flowReader) strandings(j *FlowJournal) {
+	r.query(`SELECT s.publication_id,e.work_item_uuid,e.attempt,s.repository,s.issue_number,s.reason,s.state,s.first_observed_at,s.observed_at,s.finished_at
+ FROM merge_strandings s JOIN publication_requests p ON p.id=s.publication_id JOIN execution_requests e ON e.id=p.candidate_id
+ WHERE s.observed_at>=$1 OR s.finished_at>=$1 ORDER BY s.first_observed_at DESC LIMIT $2`, func(rows *sql.Rows) error {
+		var v FlowStranding
+		var finished sql.NullTime
+		if err := rows.Scan(&v.PublicationID, &v.WorkItem, &v.Attempt, &v.Repository, &v.Issue, &v.Reason, &v.State, &v.FirstObservedAt, &v.ObservedAt, &finished); err != nil {
+			return err
+		}
+		if finished.Valid {
+			v.FinishedAt = &finished.Time
+		}
+		j.Strandings = append(j.Strandings, v)
+		return nil
+	})
+}
+
 // intakeHolds reads the holds still active that a scan renewed inside the
 // window, and the holds released inside it. The window is on observed_at
 // (renewed by every scan that still holds the issue), not on held_since: a
 // held issue has no other row, so a hold that began long ago but still waits
 // stays visible. A released hold is read so the console closes its wait.
-func (r *flowReader) intakeHolds(j *FlowJournal) {
-	r.query(`SELECT repository,issue_number,reason,held_since,observed_at,released_at FROM intake_lane_holds
+//
+// With decision, each hold also carries admission's decision of its held
+// revision, matched in the database by the exact revision and generation
+// (flowConsoleHeldDecision): never by timing, since admission may decide an
+// earlier revision after a newer one was recorded.
+func (r *flowReader) intakeHolds(j *FlowJournal, decision bool) {
+	held := `NULL::text`
+	if decision {
+		held = `public.flow_console_held_decision(repository,issue_number)`
+	}
+	r.query(`SELECT repository,issue_number,reason,cause,held_since,observed_at,released_at,`+held+` FROM intake_lane_holds
  WHERE (released_at IS NULL AND observed_at>=$1) OR released_at>=$1 ORDER BY held_since DESC LIMIT $2`, func(rows *sql.Rows) error {
 		var v FlowIntakeHold
 		var released sql.NullTime
-		if err := rows.Scan(&v.Repository, &v.Issue, &v.Reason, &v.HeldSince, &v.ObservedAt, &released); err != nil {
+		var decided sql.NullString
+		if err := rows.Scan(&v.Repository, &v.Issue, &v.Reason, &v.Cause, &v.HeldSince, &v.ObservedAt, &released, &decided); err != nil {
 			return err
 		}
 		if released.Valid {
 			v.ReleasedAt = &released.Time
 		}
+		v.HeldDecision = decided.String
 		j.IntakeHolds = append(j.IntakeHolds, v)
 		return nil
 	})
+}
+
+// flowConsoleHeldDecision is migration 0085's helper: the decision of one
+// issue's held (newest admission-only) revision, and nothing else.
+const flowConsoleHeldDecision = "public.flow_console_held_decision(text,integer)"
+
+// heldDecisionReadable reports whether the console may call the held
+// revision's decision helper: a schema before 0085 or roles provisioned
+// before its grant read the holds without it.
+func (r *flowReader) heldDecisionReadable() bool {
+	if r.err != nil {
+		return false
+	}
+	var ok bool
+	if err := r.tx.QueryRowContext(r.ctx, `SELECT COALESCE(has_function_privilege(to_regprocedure($1),'EXECUTE'),false)`, flowConsoleHeldDecision).Scan(&ok); err != nil {
+		r.err = err
+		return false
+	}
+	return ok
 }
 
 func (r *flowReader) admissions(j *FlowJournal) {
@@ -595,20 +784,79 @@ func (r *flowReader) traceReadable() bool {
 	return ok
 }
 
+// noChangeReadable reports whether the console may read the no-change
+// diagnostic (0076 and its column grants). Roles provisioned before the grant
+// still read every other execution column; their stops show no diagnostic.
+func (r *flowReader) noChangeReadable() bool {
+	if r.err != nil {
+		return false
+	}
+	var ok bool
+	if err := r.tx.QueryRowContext(r.ctx, `SELECT count(*)=2 FROM information_schema.columns WHERE table_schema='public' AND table_name='execution_failures' AND column_name IN ('no_change_cause','no_change_counts')`).Scan(&ok); err != nil {
+		r.err = err
+		return false
+	}
+	return ok
+}
+
+// modelStopReadable reports whether the console may read the model call stop
+// of a model-failure exit (0091 and its column grant). Roles provisioned
+// before the grant still read every other execution column; their stops
+// show the bare worker exit, as before.
+func (r *flowReader) modelStopReadable() bool {
+	if r.err != nil {
+		return false
+	}
+	var ok bool
+	if err := r.tx.QueryRowContext(r.ctx, `SELECT EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='execution_failures' AND column_name='model_stop')`).Scan(&ok); err != nil {
+		r.err = err
+		return false
+	}
+	return ok
+}
+
+// syntaxReadable reports whether the console may read the syntax gate's
+// location of a syntax-invalid exit (0106 and its column grant). Roles
+// provisioned before the grant still read every other execution column;
+// their stops show the stage without a location.
+func (r *flowReader) syntaxReadable() bool {
+	if r.err != nil {
+		return false
+	}
+	var ok bool
+	if err := r.tx.QueryRowContext(r.ctx, `SELECT count(*)=2 FROM information_schema.columns WHERE table_schema='public' AND table_name='execution_failures' AND column_name IN ('syntax_path','syntax_line')`).Scan(&ok); err != nil {
+		r.err = err
+		return false
+	}
+	return ok
+}
+
 func (r *flowReader) executions(j *FlowJournal) {
 	trace := "''"
 	if r.traceReadable() {
 		trace = "COALESCE(c.generation_trace,'')"
 	}
+	noChange := "'',''"
+	if r.noChangeReadable() {
+		noChange = "COALESCE(f.no_change_cause,''),COALESCE(f.no_change_counts,'')"
+	}
+	modelStop := "''"
+	if r.modelStopReadable() {
+		modelStop = "COALESCE(f.model_stop,'')"
+	}
+	syntax := "'',0"
+	if r.syntaxReadable() {
+		syntax = "COALESCE(f.syntax_path,''),COALESCE(f.syntax_line,0)"
+	}
 	r.query(`SELECT r.id,r.work_item_uuid::text,r.attempt,r.repository,r.state,r.stop_reason,r.created_at,r.updated_at,r.expires_at,r.claim_until,
- COALESCE(l.phase,''),COALESCE(l.cleanup_state,''),COALESCE(l.cleanup_attempts,0),l.created_at,l.updated_at,f.exit_code,f.observed_at,c.changes,c.model_calls,c.created_at,`+trace+`
+ COALESCE(l.phase,''),COALESCE(l.cleanup_state,''),COALESCE(l.cleanup_attempts,0),l.created_at,l.updated_at,f.exit_code,f.observed_at,c.changes,c.model_calls,c.created_at,`+trace+`,`+noChange+`,`+modelStop+`,`+syntax+`
  FROM execution_requests r LEFT JOIN execution_lifecycles l ON l.request_id=r.id LEFT JOIN execution_failures f ON f.request_id=r.id
  LEFT JOIN execution_candidates c ON c.request_id=r.id WHERE r.created_at>=$1 ORDER BY r.created_at DESC LIMIT $2`, func(rows *sql.Rows) error {
 		var v FlowExecution
 		var claim, lifeAt, lifeUpdated, failedAt, candidateAt sql.NullTime
 		var exitCode, changes, calls sql.NullInt64
 		if err := rows.Scan(&v.ID, &v.WorkItem, &v.Attempt, &v.Repository, &v.State, &v.StopReason, &v.CreatedAt, &v.UpdatedAt, &v.ExpiresAt, &claim,
-			&v.Phase, &v.Cleanup, &v.CleanupAttempts, &lifeAt, &lifeUpdated, &exitCode, &failedAt, &changes, &calls, &candidateAt, &v.Trace); err != nil {
+			&v.Phase, &v.Cleanup, &v.CleanupAttempts, &lifeAt, &lifeUpdated, &exitCode, &failedAt, &changes, &calls, &candidateAt, &v.Trace, &v.NoChangeCause, &v.NoChangeCounts, &v.ModelStop, &v.SyntaxPath, &v.SyntaxLine); err != nil {
 			return err
 		}
 		v.ClaimUntil, v.LifecycleAt, v.LifecycleUpdated, v.FailedAt, v.CandidateAt = timePtr(claim), timePtr(lifeAt), timePtr(lifeUpdated), timePtr(failedAt), timePtr(candidateAt)
@@ -675,8 +923,9 @@ func (r *flowReader) verdicts(query string, target *[]FlowVerdict) {
 }
 
 // optionalTables reports which optional journals the console may read: the
-// table exists, the role holds SELECT on every granted column, and the
-// observer's row-security policy exists.
+// table exists with every granted column (a schema older than the column's
+// migration skips the table instead of failing the read), the role holds
+// SELECT on each, and the observer's row-security policy exists.
 func (r *flowReader) optionalTables() map[string]bool {
 	out := map[string]bool{}
 	for _, table := range flowConsoleOptionalTables {
@@ -686,7 +935,8 @@ func (r *flowReader) optionalTables() map[string]bool {
 		var ok bool
 		// The grant alone is not enough: without the 0047 policy, forced row
 		// security would hide every row and the journal would look empty.
-		err := r.tx.QueryRowContext(r.ctx, `SELECT COALESCE(bool_and(has_column_privilege(to_regclass($1),c,'SELECT')),false)
+		err := r.tx.QueryRowContext(r.ctx, `SELECT COALESCE(bool_and(CASE WHEN EXISTS(SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass($1) AND attname=c AND attnum>0 AND NOT attisdropped)
+  THEN has_column_privilege(to_regclass($1),c,'SELECT') ELSE false END),false)
  AND EXISTS(SELECT 1 FROM pg_policy WHERE polrelid=to_regclass($1) AND polname='flow_console_reader') FROM unnest(string_to_array($2,',')) c`,
 			"public."+table, strings.Join(flowConsoleColumns[table], ",")).Scan(&ok)
 		if err != nil {
@@ -760,15 +1010,37 @@ func (r *flowReader) repairs(j *FlowJournal) {
 	})
 }
 
-func (r *flowReader) repairDecisions(j *FlowJournal) {
-	r.query(`SELECT r.work_item_uuid::text,r.attempt,r.repository,h.verification_id,h.outcome,h.created_at
+// repairedKindOf is the repair kind of the refused candidate (alias r) from
+// its own lineage row, whatever its age; repairedKindNone stands in when the
+// console cannot read execution_repairs.
+const (
+	repairedKindOf = `COALESCE((SELECT CASE WHEN x.parent_verification_id IS NULL THEN 'review' ELSE 'verification' END
+ FROM execution_repairs x WHERE x.child_request_id=r.id),'')`
+	repairedKindNone = `''`
+)
+
+func (r *flowReader) repairDecisions(j *FlowJournal, repaired string) {
+	r.query(`SELECT r.work_item_uuid::text,r.attempt,r.repository,h.verification_id,h.outcome,h.created_at,`+repaired+`
  FROM verification_repair_handoffs h JOIN verification_requests v ON v.id=h.verification_id JOIN execution_requests r ON r.id=v.candidate_id
  WHERE h.created_at>=$1 ORDER BY h.created_at DESC LIMIT $2`, func(rows *sql.Rows) error {
 		var v FlowRepairDecision
-		if err := rows.Scan(&v.WorkItem, &v.Attempt, &v.Repository, &v.VerificationID, &v.Outcome, &v.CreatedAt); err != nil {
+		if err := rows.Scan(&v.WorkItem, &v.Attempt, &v.Repository, &v.VerificationID, &v.Outcome, &v.CreatedAt, &v.RepairedKind); err != nil {
 			return err
 		}
 		j.RepairDecisions = append(j.RepairDecisions, v)
+		return nil
+	})
+}
+
+func (r *flowReader) reviewRepairDecisions(j *FlowJournal, repaired string) {
+	r.query(`SELECT r.work_item_uuid::text,r.attempt,r.repository,h.review_id,h.outcome,h.created_at,`+repaired+`
+ FROM review_repair_handoffs h JOIN review_runs v ON v.id=h.review_id JOIN execution_requests r ON r.id=v.candidate_id
+ WHERE h.created_at>=$1 ORDER BY h.created_at DESC LIMIT $2`, func(rows *sql.Rows) error {
+		var v FlowReviewRepairDecision
+		if err := rows.Scan(&v.WorkItem, &v.Attempt, &v.Repository, &v.ReviewID, &v.Outcome, &v.CreatedAt, &v.RepairedKind); err != nil {
+			return err
+		}
+		j.ReviewRepairDecisions = append(j.ReviewRepairDecisions, v)
 		return nil
 	})
 }
@@ -805,6 +1077,94 @@ func (r *flowReader) verificationStops(j *FlowJournal) {
 		}
 		return nil
 	})
+}
+
+// engineMetrics attaches each listed execution's engine self-report
+// (execution_engine_metrics, 0094). One row per execution at most, so the
+// read is bounded by the listed executions. A row whose tools do not decode
+// as per-tool counts of admitted names (never written by the worker) is
+// skipped.
+func (r *flowReader) engineMetrics(j *FlowJournal) {
+	if r.err != nil || len(j.Executions) == 0 {
+		return
+	}
+	index := make(map[string]int, len(j.Executions))
+	ids := make([]string, 0, len(j.Executions))
+	for i, v := range j.Executions {
+		index[v.ID] = i
+		ids = append(ids, v.ID)
+	}
+	rows, err := r.tx.QueryContext(r.ctx, `SELECT request_id,worker_exit_code,status,reason,runs,valid_runs,engine_version,engine_revision,exit_kind,budget_kind,
+ launcher_budget,budget_agreement,no_change_cause,error_class,iterations,model_calls,failed_model_calls,tool_calls,tool_ok,tool_errors,tool_refused,
+ mcp_calls,refused_writes,prompt_tokens,completion_tokens,cached_tokens,model_wait_ms,run_ms,total_ms,max_request_bytes,files_written,tools::text,observed_at
+ FROM execution_engine_metrics WHERE request_id=ANY($1::text[]) AND self_reported LIMIT $2`, ids, len(ids))
+	if err != nil {
+		r.err = err
+		return
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id, tools string
+		var e FlowEngine
+		if err := rows.Scan(&id, &e.WorkerExitCode, &e.Status, &e.Reason, &e.Runs, &e.ValidRuns, &e.EngineVersion, &e.EngineRevision, &e.ExitKind, &e.BudgetKind,
+			&e.LauncherBudget, &e.BudgetAgreement, &e.NoChangeCause, &e.ErrorClass, &e.Iterations, &e.ModelCalls, &e.FailedModelCalls, &e.ToolCalls, &e.ToolOK, &e.ToolErrors, &e.ToolRefused,
+			&e.MCPCalls, &e.RefusedWrites, &e.PromptTokens, &e.CompletionTokens, &e.Cached, &e.ModelWaitMs, &e.RunMs, &e.TotalMs, &e.MaxRequestBytes, &e.Files, &tools, &e.ObservedAt); err != nil {
+			r.err = err
+			return
+		}
+		if json.Unmarshal([]byte(tools), &e.Tools) != nil || len(e.Tools) > enginetelemetry.MaxTools {
+			continue
+		}
+		admitted := true
+		for name := range e.Tools {
+			admitted = admitted && enginetelemetry.ToolNameAllowed(name)
+		}
+		if i, ok := index[id]; ok && admitted {
+			e.ObservedAt = e.ObservedAt.UTC()
+			j.Executions[i].Engine = &e
+		}
+	}
+	if err := rows.Err(); err != nil {
+		r.err = err
+	}
+}
+
+// reviewFindings attaches each listed review's enumerated findings
+// (review_findings, 0086) to its verdict, in ordinal order. It reads every
+// finding of the listed reviews, never cut by the row limit: the schema
+// holds at most reviewresult.MaxFindings per review, so the read is bounded
+// by the listed reviews alone and a review never shows part of its
+// findings. A row outside the closed sets (never written by the verifier)
+// is skipped.
+func (r *flowReader) reviewFindings(j *FlowJournal) {
+	if r.err != nil || len(j.Reviews) == 0 {
+		return
+	}
+	index := make(map[string]int, len(j.Reviews))
+	ids := make([]string, 0, len(j.Reviews))
+	for i, v := range j.Reviews {
+		index[v.ID] = i
+		ids = append(ids, v.ID)
+	}
+	rows, err := r.tx.QueryContext(r.ctx, `SELECT f.review_id,f.criterion,f.category,f.severity FROM review_findings f
+ WHERE f.review_id=ANY($1::text[]) ORDER BY f.review_id,f.ordinal LIMIT $2`, ids, len(ids)*reviewresult.MaxFindings)
+	if err != nil {
+		r.err = err
+		return
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id string
+		var f reviewresult.Finding
+		if err := rows.Scan(&id, &f.Criterion, &f.Category, &f.Severity); err != nil {
+			r.err = err
+			return
+		}
+		if i, ok := index[id]; ok && f.Valid() {
+			j.Reviews[i].Findings = append(j.Reviews[i].Findings, f)
+		}
+	}
+	r.err = rows.Err()
 }
 
 // deliveries reads the delivery journal: runs created since the window

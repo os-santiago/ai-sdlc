@@ -147,7 +147,7 @@ func TestStopKillsTheRunningChild(t *testing.T) {
 		_ = PublishStop(stopDirectory, expected)
 	}()
 	started := time.Now()
-	_, err := runObserved(sccCtx, "/bin/sleep", t.TempDir(), nil, []string{"20"}, nil)
+	_, err := runObserved(sccCtx, "/bin/sleep", t.TempDir(), nil, []string{"20"}, nil, nil)
 	byStop := stopped()
 	if time.Since(started) > 10*time.Second || !stoppedOnRequest(byStop, err, runCtx.Err() != nil) {
 		t.Fatal("stopped child", err, byStop, time.Since(started))

@@ -44,6 +44,16 @@ type Lifecycle struct {
 	stopped   bool
 	model     *lifecycleModel
 	captured  bool
+	// formatter runs a manifest's formatter before capture (format.go),
+	// nil when the installation does not enable format pods; format is
+	// the attempt capture decides, nil without one.
+	formatter formatter
+	format    *formatAttempt
+	// engine is how far the attempt's engine self-report row (issue #1702)
+	// got: the worker exit the controller observed and whether a row was
+	// already attempted, so an attempt that ends without one still gets an
+	// unavailable row (recordEngineFallback).
+	engine engineProgress
 }
 
 // EffectInput contains only immutable copies and previously acknowledged UIDs.

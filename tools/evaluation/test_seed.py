@@ -20,7 +20,11 @@ import seed
 CORPUS = Path(__file__).resolve().parent / 'corpus' / 'v1' / 'corpus.json'
 WRITES = {('label', 'create'), ('issue', 'create'), ('issue', 'edit'), ('issue', 'close'), ('label', 'edit'), ('label', 'delete')}
 
-FAKE_GH = r'''
+PINS = {'os-santiago/ai-sdlc-sample': '4a66ca9da5c4f7d0fce6a13715875aeb95f46640',
+        'os-santiago/ai-sdlc-sample-python': '65b2d78d6c3c3be8a82bfc0132f26d53b2c3aaf9',
+        'os-santiago/quarkus-super-heroes': 'd88a3ca1cfc7f86dd9248fc27aac2dddbdd66552'}
+
+FAKE_GH = 'PINS = %r\n' % PINS + r'''
 import json, os, sys
 state_path, log_path = os.environ['FAKE_GH_STATE'], os.environ['FAKE_GH_LOG']
 state = json.load(open(state_path))
@@ -49,11 +53,21 @@ elif args[:2] == ['issue', 'create']:
     data['issues'].append({'number': number, 'title': opt('--title'), 'body': sys.stdin.read(), 'state': 'OPEN',
                            'labels': [{'name': opt('--label')}]})
     print('https://github.com/%s/issues/%d' % (repo, number))
+elif args[:1] == ['api'] and '/git/tags/' in args[1]:
+    # An annotated tag object: the fake names it by the reversed commit.
+    print('commit ' + args[1].rsplit('/', 1)[1][::-1])
 elif args[:1] == ['api']:
     owner_repo, _, tag = args[1][len('repos/'):].partition('/git/ref/tags/')
-    if tag not in state.get(owner_repo, {}).get('tags', []):
+    # tags: a list of names (each naming its pinned commit through an
+    # annotated tag) or {name: commit} for a lightweight tag.
+    tags = state.get(owner_repo, {}).get('tags', [])
+    if tag not in tags:
         sys.stderr.write('Not Found')
         sys.exit(1)
+    if isinstance(tags, dict):
+        print('commit ' + tags[tag])
+    else:
+        print('tag ' + PINS[owner_repo][::-1])
 else:
     sys.stderr.write('unexpected %r' % args)
     sys.exit(2)
@@ -170,6 +184,46 @@ class SeedTests(unittest.TestCase):
         self.assertEqual(self.writes(), [], 'the Go and Java repositories are planned but not written')
         self.assertTrue(any(r.get('action') == 'not-created' for r in rows))
         self.assertFalse(rows[-1]['applied'])
+
+    def tagged_state(self, go_tags):
+        self.state.write_text(json.dumps({'os-santiago/ai-sdlc-sample': {'labels': ['ai-sdlc-eval:v1'], 'tags': go_tags, 'issues': []},
+                                          'os-santiago/ai-sdlc-sample-python': {'labels': ['ai-sdlc-eval:v1'], 'tags': ['eval-v1'], 'issues': []},
+                                          'os-santiago/quarkus-super-heroes': {'labels': ['ai-sdlc-eval:v1'], 'tags': ['eval-v1'], 'issues': []}}))
+
+    def test_a_baseline_tag_on_the_pinned_commit_passes(self):
+        # The annotated tag is dereferenced to its commit; a lightweight tag
+        # naming the pinned commit passes too.
+        for go_tags in (['eval-v1'], {'eval-v1': PINS['os-santiago/ai-sdlc-sample']}):
+            with self.subTest(go_tags=go_tags):
+                self.tagged_state(go_tags)
+                self.log.write_text('')
+                code, rows = self.run_seed('--check')
+                self.assertEqual(code, 1, 'only the issues would change')
+                self.assertFalse(any('conflict' in r or r.get('warning') for r in rows))
+                self.assertEqual(rows[-1]['conflicts'], 0)
+                derefs = [c for c in self.calls() if c[:1] == ['api'] and '/git/tags/' in c[1]]
+                self.assertEqual(len(derefs), 3 if isinstance(go_tags, list) else 2)
+
+    def test_a_moved_baseline_tag_is_a_conflict_and_creates_nothing(self):
+        moved = 'd' * 40
+        for extra in (('--check',), ()):
+            with self.subTest(extra=extra):
+                self.tagged_state({'eval-v1': moved})
+                self.log.write_text('')
+                code, rows = self.run_seed(*extra)
+                self.assertEqual(code, 2)
+                self.assertEqual(self.writes(), [])
+                conflict = [r for r in rows if r.get('conflict')]
+                self.assertEqual(conflict, [{'repository': 'os-santiago/ai-sdlc-sample', 'role': 'go', 'baseline': 'eval-v1',
+                                             'commit': moved, 'pinned': PINS['os-santiago/ai-sdlc-sample'],
+                                             'conflict': 'baseline tag moved'}])
+                self.assertEqual((rows[-1]['conflicts'], rows[-1]['applied']), (1, False))
+
+    def test_a_tag_that_names_no_commit_fails_without_writes(self):
+        self.tagged_state({'eval-v1': 'not-a-sha'})
+        code, _ = self.run_seed()
+        self.assertEqual(code, 3)
+        self.assertEqual(self.writes(), [])
 
     def test_configured_trigger_label_is_never_added_and_is_reported(self):
         self.run_seed('--trigger-label', 'ai-sdlc:go')

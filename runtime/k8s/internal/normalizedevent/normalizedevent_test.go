@@ -97,7 +97,8 @@ func TestExtractAcceptanceCriteriaToleratesHeadingVariants(t *testing.T) {
 		"## **Acceptance criteria**", "## **Acceptance criterion**:", "## **Acceptance criteria:**", "## Acceptance criterion ##", "## Criterios de aceptación", "## Criterios de Aceptacion:",
 		"## CRITERIOS DE ACEPTACIÓN", "# Acceptance criterion",
 	} {
-		body := "Report odd numbers.\n\n" + heading + "\r\n- `is_odd(n)` reports whether n is odd.\n2. Tests cover 0.\n\n## Notes\n- not a criterion\n"
+		body := "Report odd numbers.\n\n" + heading + "\r\n- `is_odd(n)` reports whether n is odd.\n2. Tests cover 0.\n\n" +
+			heading[:strings.IndexByte(heading, ' ')] + " Notes\n- not a criterion\n"
 		got := ExtractAcceptanceCriteria(body)
 		if len(got) != 2 || got[0] != "`is_odd(n)` reports whether n is odd." || got[1] != "Tests cover 0." {
 			t.Fatalf("%q: criteria = %#v", heading, got)
@@ -124,6 +125,39 @@ func TestExtractAcceptanceCriteriaKeepsTheGate(t *testing.T) {
 		if got := ExtractAcceptanceCriteria(body); got != nil {
 			t.Fatalf("%s: criteria = %#v, want none", name, got)
 		}
+	}
+}
+
+// #1347: deeper sub-headings inside the criteria section belong to it; the
+// section ends at a heading of the same or a higher level only.
+func TestExtractAcceptanceCriteriaReadsSubHeadings(t *testing.T) {
+	body := "## Problem\nx\n\n## Acceptance criteria\n\n### Villains\n" +
+		"- `GET /api/villains/{id}` returns `404` for an unknown id\n\n### Heroes\n" +
+		"- `GET /api/heroes/{id}` returns `404` for an unknown id\n\n## Notes\n- not a criterion\n"
+	want := "`GET /api/villains/{id}` returns `404` for an unknown id|" +
+		"`GET /api/heroes/{id}` returns `404` for an unknown id"
+	if got := ExtractAcceptanceCriteria(body); strings.Join(got, "|") != want {
+		t.Fatalf("criteria = %#v", got)
+	}
+	// The tolerated tier follows the same rule.
+	got := FindAcceptance("## Acceptance criterion\n### Group\n- one\n#### Deeper\n- two\n## Next\n- three\n")
+	if strings.Join(got.Criteria, "|") != "one|two" || !got.Tolerated {
+		t.Fatalf("got %#v", got)
+	}
+	// A level-1 section ends only at another level-1 heading.
+	got = FindAcceptance("# Acceptance criteria\n- one\n## Sub\n- two\n# End\n- three\n")
+	if strings.Join(got.Criteria, "|") != "one|two" {
+		t.Fatalf("got %#v", got)
+	}
+}
+
+// #1347 comment: '+' is a bullet marker, like '-' and '*' (CommonMark).
+func TestExtractAcceptanceCriteriaReadsPlusBullets(t *testing.T) {
+	got := ExtractAcceptanceCriteria("## Acceptance criteria\n" +
+		"+ `GET /api/heroes/{id}` returns `404` for an unknown id\n+ [ ] `POST /api/heroes` returns `201`\n")
+	want := "`GET /api/heroes/{id}` returns `404` for an unknown id|`POST /api/heroes` returns `201`"
+	if strings.Join(got, "|") != want {
+		t.Fatalf("criteria = %#v", got)
 	}
 }
 

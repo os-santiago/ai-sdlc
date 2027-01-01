@@ -31,7 +31,8 @@ func TestOrdinaryPublicationCannotRepublish(t *testing.T) {
 
 // The merge journal accepts a merge request only for the head the pushed
 // external review chain ends at: once a round is pushed, the published head
-// is refused, and the pushed head (with its tree) is accepted.
+// is refused, and the pushed head (with its tree and the recorded lineage,
+// the published head) is accepted (issue #1505).
 func TestMergeJournalAcceptsOnlyThePushedChainHead(t *testing.T) {
 	f, db, r, cmd := mergeJournalFixture(t)
 	ctx := context.Background()
@@ -62,6 +63,15 @@ func TestMergeJournalAcceptsOnlyThePushedChainHead(t *testing.T) {
 		func(c *merging.Command) { c.HeadSHA = head },                                     // the published tree with the pushed head
 		func(c *merging.Command) { c.TreeSHA = tree },                                     // the pushed tree with the published head
 		func(c *merging.Command) { c.HeadSHA, c.TreeSHA = strings.Repeat("7", 40), tree }, // another head
+		// The pushed head without its recorded lineage (a parent on the
+		// base), or with a lineage the chain never recorded.
+		func(c *merging.Command) { c.HeadSHA, c.TreeSHA = head, tree },
+		func(c *merging.Command) { c.HeadSHA, c.TreeSHA, c.Lineage = head, tree, strings.Repeat("7", 40) },
+		func(c *merging.Command) {
+			c.HeadSHA, c.TreeSHA, c.Lineage = head, tree, mergegate.LineageOf([]string{strings.Repeat("7", 40), cmd.HeadSHA})
+		},
+		// The published head with a lineage.
+		func(c *merging.Command) { c.Lineage = strings.Repeat("7", 40) },
 	} {
 		changed := cmd
 		change(&changed)
@@ -70,7 +80,7 @@ func TestMergeJournalAcceptsOnlyThePushedChainHead(t *testing.T) {
 		}
 	}
 	chained := cmd
-	chained.HeadSHA, chained.TreeSHA = head, tree
+	chained.HeadSHA, chained.TreeSHA, chained.Lineage = head, tree, cmd.HeadSHA
 	if e = db.QueueMerge(ctx, chainMergeRequest(t, f, r, chained)); e != nil {
 		t.Fatal("the pushed chain head was refused", e)
 	}
@@ -82,7 +92,7 @@ func chainMergeRequest(t *testing.T, f *lifecycleFixture, r store.MergeRequest, 
 	if json.Unmarshal(r.Gate, &gate) != nil {
 		t.Fatal("gate fixture")
 	}
-	gate.Expected = mergegate.Expected{Repository: c.Repository, PullRequest: c.PullRequest, HeadSHA: c.HeadSHA, BaseSHA: c.BaseSHA, TreeSHA: c.TreeSHA, Branch: c.Branch}
+	gate.Expected = c.Expected()
 	raw, _ := json.Marshal(gate)
 	c.GateSHA256 = authority.Digest(raw)
 	return signedMergeRequest(t, f, r, c, raw)

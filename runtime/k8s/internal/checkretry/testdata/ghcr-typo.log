@@ -1,0 +1,6 @@
+2026-12-16T18:02:11.0000000Z #5 [internal] load metadata for ghcr.io/acme/rest-vilains-base:1.0
+2026-12-16T18:02:12.0000000Z #5 ERROR: failed to resolve reference "ghcr.io/acme/rest-vilains-base:1.0": failed to authorize: failed to fetch anonymous token: unexpected status from GET request to https://ghcr.io/token?scope=repository%3Aacme%2Frest-vilains-base%3Apull&service=ghcr.io: 401 Unauthorized
+2026-12-16T18:02:12.0500000Z #6 ERROR: failed to resolve reference "ghcr.io/acme/private-base:2.3": failed to authorize: failed to fetch oauth token: unexpected status from POST request to https://ghcr.io/token: 403 Forbidden
+2026-12-16T18:02:12.0600000Z #7 ERROR: failed to resolve reference "ghcr.io/acme/rest-villains-base:9.9": ghcr.io/acme/rest-villains-base:9.9: not found
+2026-12-16T18:02:12.0700000Z 2026-12-16 18:02:12,070 ERROR [com.git.doc.api.asy.ResultCallbackTemplate] (docker-java-stream--1) Error during callback: com.github.dockerjava.api.exception.NotFoundException: Status 404: {"message":"manifest unknown"}
+2026-12-16T18:02:12.1000000Z ##[error]buildx failed with: ERROR: failed to solve

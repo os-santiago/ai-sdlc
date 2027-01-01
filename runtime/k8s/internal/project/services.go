@@ -84,13 +84,13 @@ const (
 	MaxVerificationSeconds = 1800
 	// RunOverheadSeconds is the fixed part of a run pod's deadline:
 	// repositorytests.PullSeconds + ReadySeconds + MarginSeconds.
-	RunOverheadSeconds = 480
+	RunOverheadSeconds = 600
 )
 
 // ErrServiceBudget refuses a manifest with services whose longest run (the
 // candidate, with every repetition and the analysis) cannot fit the signed
 // verification command's lifetime.
-var ErrServiceBudget = fmt.Errorf("%w: with verification.services, the candidate run's deadline (480 s of pulls, import wait and margin + the longest readySeconds + repeat x timeoutSeconds + analysis) exceeds the 1800 s verification command lifetime; lower timeoutSeconds, repeat, readySeconds or the analysis", ErrManifest)
+var ErrServiceBudget = fmt.Errorf("%w: with verification.services, the candidate run's deadline (600 s of pulls, import wait and margin + the longest readySeconds + repeat x timeoutSeconds + analysis) exceeds the 1800 s verification command lifetime; lower timeoutSeconds, repeat, readySeconds or the analysis", ErrManifest)
 
 // LongestRunSeconds is the deadline of the longest run pod, the candidate:
 // RunOverheadSeconds, the longest service readiness, every repetition's
@@ -129,18 +129,26 @@ func (v Verification) ServiceReadySeconds() int {
 	return longest
 }
 
-func validServices(services []Service) bool {
+// servicesProblem names the refused verification.services entry by index.
+func servicesProblem(services []Service) error {
 	if len(services) > MaxServices {
-		return false
+		return sizeErr("verification.services", len(services), 0, MaxServices)
 	}
 	names, ports := map[string]bool{}, map[int]bool{}
-	for _, s := range services {
-		if s.validate() != nil || names[s.Name] || ports[s.Port] {
-			return false
+	for i, s := range services {
+		field := fmt.Sprintf("verification.services[%d]", i)
+		if err := s.validate(field); err != nil {
+			return err
+		}
+		if names[s.Name] {
+			return invalid(field+".name", "repeats an earlier service")
+		}
+		if ports[s.Port] {
+			return invalid(field+".port", "%d repeats an earlier service's port", s.Port)
 		}
 		names[s.Name], ports[s.Port] = true, true
 	}
-	return true
+	return nil
 }
 
 // expandable reports a value that Kubernetes would rewrite: $(NAME) refers to
@@ -148,39 +156,65 @@ func validServices(services []Service) bool {
 // as written, so '$' is refused.
 func expandable(value string) bool { return strings.ContainsRune(value, '$') }
 
-func (s Service) validate() error {
-	if !serviceName.MatchString(s.Name) || !pinnedImage.MatchString(s.Image) || len(s.Image) > 512 ||
-		s.User < 1 || s.User > maxServiceID || (s.Group != nil && (*s.Group < 1 || *s.Group > maxServiceID)) ||
-		s.Port < MinServicePort || s.Port > MaxServicePort ||
-		s.ReadySeconds < MinServiceReadySeconds || s.ReadySeconds > MaxServiceReadySeconds ||
-		!cpuQuantity.MatchString(s.CPU) || !byteQuantity.MatchString(s.Memory) || !byteQuantity.MatchString(s.EphemeralStorage) ||
-		len(s.Args) > MaxServiceArgs || len(s.Env) > MaxServiceEnv || len(s.WritablePaths) > MaxServiceWritablePaths {
-		return ErrManifest
+// validate refuses a service, naming its fields under field (for example
+// verification.services[0]). Values (image, arguments, environment) are never
+// named: only positions, variable names in the reviewed character set and
+// integers.
+func (s Service) validate(field string) error {
+	switch {
+	case !serviceName.MatchString(s.Name):
+		return invalid(field+".name", "must start with a lowercase letter and be a DNS label of at most 15 characters")
+	case !pinnedImage.MatchString(s.Image) || len(s.Image) > 512:
+		return invalid(field+".image", "must be a reference of at most 512 bytes pinned by @sha256 digest")
+	case s.User < 1 || s.User > maxServiceID:
+		return invalid(field+".user", "%d is outside 1..%d", s.User, maxServiceID)
+	case s.Group != nil && (*s.Group < 1 || *s.Group > maxServiceID):
+		return invalid(field+".group", "%d is outside 1..%d", *s.Group, maxServiceID)
+	case s.Port < MinServicePort || s.Port > MaxServicePort:
+		return outside(field+".port", s.Port, MinServicePort, MaxServicePort)
+	case s.ReadySeconds < MinServiceReadySeconds || s.ReadySeconds > MaxServiceReadySeconds:
+		return outside(field+".readySeconds", s.ReadySeconds, MinServiceReadySeconds, MaxServiceReadySeconds)
+	case !cpuQuantity.MatchString(s.CPU):
+		return invalid(field+".cpu", cpuForm)
+	case !byteQuantity.MatchString(s.Memory):
+		return invalid(field+".memory", byteForm)
+	case !byteQuantity.MatchString(s.EphemeralStorage):
+		return invalid(field+".ephemeralStorage", byteForm)
+	case len(s.Args) > MaxServiceArgs:
+		return sizeErr(field+".args", len(s.Args), 0, MaxServiceArgs)
+	case len(s.Env) > MaxServiceEnv:
+		return sizeErr(field+".env", len(s.Env), 0, MaxServiceEnv)
+	case len(s.WritablePaths) > MaxServiceWritablePaths:
+		return sizeErr(field+".writablePaths", len(s.WritablePaths), 0, MaxServiceWritablePaths)
 	}
-	for _, arg := range s.Args {
+	for i, arg := range s.Args {
 		if arg == "" || len(arg) > 1024 || strings.IndexFunc(arg, hiddenRune) >= 0 || expandable(arg) {
-			return ErrManifest
+			return invalid(field+".args", "argument %d must be 1..1024 bytes without control, format or $ characters", i)
 		}
 	}
-	for name, value := range s.Env {
-		if !envName.MatchString(name) || strings.HasPrefix(name, "LD_") || value == "" || len(value) > MaxEnvValueBytes ||
-			strings.IndexFunc(value, hiddenRune) >= 0 || expandable(value) {
-			return ErrManifest
+	for _, name := range sortedKeys(s.Env) {
+		value := s.Env[name]
+		if !envName.MatchString(name) || strings.HasPrefix(name, "LD_") {
+			return invalid(field+".env", "has a variable name outside [A-Z][A-Z0-9_]{0,63} or an LD_* name")
+		}
+		if value == "" || len(value) > MaxEnvValueBytes || strings.IndexFunc(value, hiddenRune) >= 0 || expandable(value) {
+			return invalid(keyField(field+".env", name), "must be 1..%d bytes without control, format or $ characters", MaxEnvValueBytes)
 		}
 	}
 	for i, p := range s.WritablePaths {
+		entry := fmt.Sprintf("%s.writablePaths[%d]", field, i)
 		if len(p) < 2 || len(p) > MaxToolchainRootBytes || p[0] != '/' || cleanPath(p[1:]) != nil {
-			return ErrManifest
+			return invalid(entry, "is not an absolute, clean directory of 2..%d bytes other than /", MaxToolchainRootBytes)
 		}
 		for _, excluded := range serviceExcluded {
 			if underRoot(excluded, p) {
-				return ErrManifest
+				return invalid(entry, "is or is under %s", excluded)
 			}
 		}
 		// Distinct and not nested, so every mount has its own directory.
-		for _, other := range s.WritablePaths[:i] {
+		for j, other := range s.WritablePaths[:i] {
 			if underRoot(other, p) || underRoot(p, other) {
-				return ErrManifest
+				return invalid(entry, "is, contains or lies under writablePaths[%d]", j)
 			}
 		}
 	}

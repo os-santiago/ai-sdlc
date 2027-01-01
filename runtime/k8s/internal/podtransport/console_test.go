@@ -25,11 +25,11 @@ import (
 	"math/big"
 	"net"
 	"net/http"
-	"net/http/httptest"
 	"reflect"
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -64,7 +64,6 @@ type consoleFixture struct {
 	rs      apps.ReplicaSet
 	p       core.Pod
 	ep      discovery.EndpointSlice
-	api     *httptest.Server
 	client  *Client
 	adapter *ConsoleDeployment
 	patches int
@@ -73,6 +72,11 @@ type consoleFixture struct {
 }
 
 func newConsoleFixture(t *testing.T) *consoleFixture {
+	t.Helper()
+	return loopback.newConsoleFixture(t)
+}
+
+func (network fixtureNetwork) newConsoleFixture(t *testing.T) *consoleFixture {
 	t.Helper()
 	_, ca := consoleCertificate(t)
 	f := &consoleFixture{t: t}
@@ -88,13 +92,7 @@ func newConsoleFixture(t *testing.T) *consoleFixture {
 	}
 	f.target = releasing.Target{Version: releasing.TargetVersion, Scope: "kind-test-production", Repository: "os-santiago/saferus", Environment: consoleNS, ClusterUID: consoleUID(1), NamespaceUID: consoleUID(2), Namespace: consoleNS, Deployment: consoleName, DeploymentUID: consoleUID(3), Container: "console", DeploymentSpecSHA256: dh, Service: consoleName, ServiceUID: consoleUID(4), ServiceSpecSHA256: sh, PullSecret: "ai-sdlc-release-reader", PullSecretUID: consoleUID(5), TLSSecretUID: consoleUID(6), TLSCA: ca, TLSHostname: "saferus-console", BaselineImage: f.d.Spec.Template.Spec.Containers[0].Image, BaselineRuntimeDigest: "sha256:" + strings.Repeat("8", 64), RolloutSeconds: 300, SmokeSeconds: 30, ApprovedAt: time.Now().Add(-time.Minute).UnixMilli(), ExpiresAt: time.Now().Add(time.Hour).UnixMilli()}
 	f.ready()
-	f.api = httptest.NewTLSServer(http.HandlerFunc(f.serve))
-	t.Cleanup(f.api.Close)
-	apiCA := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: f.api.Certificate().Raw})
-	f.client, e = NewClient(Config{APIServer: f.api.URL, CA: apiCA, BearerToken: strings.Repeat("x", 40)})
-	if e != nil {
-		t.Fatal(e)
-	}
+	f.client = network.client(t, http.HandlerFunc(f.serve), Config{BearerToken: strings.Repeat("x", 40)})
 	f.adapter, e = NewConsoleDeployment(f.client, f.target)
 	if e != nil {
 		t.Fatal(e)
@@ -569,27 +567,35 @@ func TestConsoleEndpointConvergenceRemainsBoundedAndNeverGrantsEarlyHealth(t *te
 }
 
 func TestConsoleRollbackRPCDoesNotOutliveOriginalClaimDeadline(t *testing.T) {
-	f := newConsoleFixture(t)
+	synctest.Test(t, testConsoleRollbackDeadline)
+}
+
+func testConsoleRollbackDeadline(t *testing.T) {
+	start := time.Now()
+	f := inMemory.newConsoleFixture(t)
 	before, e := f.adapter.Observe(context.Background())
 	if e != nil {
-		t.Fatal(e)
+		t.Fatalf("observe baseline after %s: %v", time.Since(start), e)
 	}
 	effects := &ConsoleEffects{Deployment: f.adapter, Gate: allowConsoleGate()}
 	original, e := effects.Apply(context.Background(), f.plan(), before)
 	if e != nil {
-		t.Fatal(e)
+		t.Fatalf("apply after %s: %v", time.Since(start), e)
 	}
 	current, e := f.adapter.Observe(context.Background())
 	if e != nil {
-		t.Fatal(e)
+		t.Fatalf("observe current after %s: %v", time.Since(start), e)
 	}
 	// Simulate the last short remainder of an original claim, while the target
 	// remains approved for much longer. The real TLS API delays only PATCH ACK.
+	start = time.Now()
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()
 	until, _ := ctx.Deadline()
 	gateCalled := false
-	responseDelayed := make(chan struct{})
+	responseDelayed := make(chan time.Time, 1)
+	releaseACK := make(chan struct{})
+	defer close(releaseACK)
 	effects.Gate = consoleGate{func(gctx context.Context, _ ConsoleSnapshot, _ string, rollback bool) error {
 		deadline, ok := gctx.Deadline()
 		if !ok || deadline.After(until) || !rollback {
@@ -600,22 +606,26 @@ func TestConsoleRollbackRPCDoesNotOutliveOriginalClaimDeadline(t *testing.T) {
 	}}
 	f.tamper = func(_ string, obj any) any {
 		if d, ok := obj.(apps.Deployment); ok && d.Generation == original.After.Generation+1 {
-			close(responseDelayed)
-			<-ctx.Done()
+			responseDelayed <- time.Now()
+			// Withhold the ACK past expiry so a detached RPC returns late.
+			<-releaseACK
 		}
 		return obj
 	}
 	receipt, e := effects.Rollback(ctx, original, current)
-	if !errors.Is(e, ErrConsoleUncertain) || receipt != (ConsoleReceipt{}) || !errors.Is(ctx.Err(), context.DeadlineExceeded) || !gateCalled {
-		t.Fatal("RPC deadline or uncertainty was lost", e)
+	if !time.Now().Equal(until) || !errors.Is(e, ErrConsoleUncertain) || receipt != (ConsoleReceipt{}) || !errors.Is(ctx.Err(), context.DeadlineExceeded) || !gateCalled {
+		t.Fatalf("rollback after %s (budget %s): gate=%t context=%v empty receipt=%t error=%v", time.Since(start), until.Sub(start), gateCalled, ctx.Err(), receipt == (ConsoleReceipt{}), e)
 	}
 	select {
-	case <-responseDelayed:
+	case observed := <-responseDelayed:
+		if !observed.Before(until) {
+			t.Fatalf("rollback PATCH observed after %s, budget %s", observed.Sub(start), until.Sub(start))
+		}
 	default:
-		t.Fatal("API did not observe the conditional rollback")
+		t.Fatalf("rollback PATCH not observed after %s, budget %s", time.Since(start), until.Sub(start))
 	}
 	if f.target.Validate(time.Now()) != nil {
-		t.Fatal("fixture target expired instead of caller authority")
+		t.Fatalf("validate target after %s: expiry in %s", time.Since(start), time.Until(time.UnixMilli(f.target.ExpiresAt)))
 	}
 }
 

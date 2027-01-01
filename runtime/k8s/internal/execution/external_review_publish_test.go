@@ -114,17 +114,17 @@ func TestExternalReviewMergeHeadFollowsOnlyThePushedChain(t *testing.T) {
 		t.Run(scenario, func(t *testing.T) {
 			f := execution.NewPublishedMergeTestFixture(t)
 			d, e1 := strings.Repeat("d", 40), strings.Repeat("e", 40)
-			want, wantTree, refused := publishedHead, publishedTree, false
+			want, wantTree, wantLineage, refused := publishedHead, publishedTree, "", false
 			switch scenario {
 			case "planned":
 				insertExternalRound(t, f, externalRoundRow{round: 1, parent: publishedHead, state: "planned"})
 			case "pushed":
 				insertExternalRound(t, f, externalRoundRow{round: 1, parent: publishedHead, state: "pushed", resultHead: d, resultTree: e1, handoff: handoffID('1'), republication: "publication-" + strings.Repeat("9", 64)})
-				want, wantTree = d, e1
+				want, wantTree, wantLineage = d, e1, publishedHead
 			case "two-pushed":
 				insertExternalRound(t, f, externalRoundRow{round: 1, parent: publishedHead, state: "pushed", resultHead: d, resultTree: e1, handoff: handoffID('1'), republication: "publication-" + strings.Repeat("9", 64)})
 				insertExternalRound(t, f, externalRoundRow{round: 2, parent: d, state: "pushed", resultHead: strings.Repeat("f", 40), resultTree: strings.Repeat("1", 40), handoff: handoffID('2'), republication: "publication-" + strings.Repeat("8", 64)})
-				want, wantTree = strings.Repeat("f", 40), strings.Repeat("1", 40)
+				want, wantTree, wantLineage = strings.Repeat("f", 40), strings.Repeat("1", 40), mergegate.LineageOf([]string{d, publishedHead})
 			case "wrong-parent":
 				// A pushed round that does not fast-forward from the published
 				// head is not a chain the merge may expect.
@@ -155,6 +155,10 @@ func TestExternalReviewMergeHeadFollowsOnlyThePushedChain(t *testing.T) {
 			} else if e != nil || head != want || tree != wantTree {
 				t.Fatal("merge head", head, tree, e)
 			}
+			target, e := f.DB.ExternalReviewMergeTarget(context.Background(), f.PublicationID, publishedHead, publishedTree)
+			if refused != (e != nil) || !refused && target != (store.ExternalReviewMergeTarget{Head: want, Tree: wantTree, Lineage: wantLineage}) {
+				t.Fatal("merge target", target, e)
+			}
 			// The merge controller expects exactly that head, and the store
 			// refuses a merge request for any other.
 			observed := ""
@@ -163,7 +167,7 @@ func TestExternalReviewMergeHeadFollowsOnlyThePushedChain(t *testing.T) {
 				return publicationflow.ReviewPolicy{Profile: f.ReviewProfile, Configuration: f.ReviewConfiguration}, nil
 			}, Identity: func() (authority.Identity, error) { return f.Identity, nil }, GatePolicy: func(string) (mergegate.Policy, error) { return mergegate.PilotPolicy(), nil }}
 			r.Gates = mergeGatesFunc(func(_ context.Context, e mergegate.Expected, _ mergegate.Policy) (mergegate.Observation, error) {
-				observed = e.HeadSHA + "/" + e.TreeSHA
+				observed = e.HeadSHA + "/" + e.TreeSHA + "/" + e.Lineage
 				return mergegate.Observation{Expected: e, PolicySHA256: strings.Repeat("a", 64), ChecksSHA256: strings.Repeat("b", 64), ReviewsSHA256: strings.Repeat("c", 64), Ready: true, Reasons: []string{}, ObservedAt: time.Now()}, nil
 			})
 			r.Writer = mergeWriterFunc(func(ctx context.Context, e mergegate.Expected, issue int, fence mergewriter.Fence) (mergewriter.Receipt, error) {
@@ -183,7 +187,7 @@ func TestExternalReviewMergeHeadFollowsOnlyThePushedChain(t *testing.T) {
 				}
 				return
 			}
-			if e != nil || state != "merge-complete" || writes != 1 || observed != want+"/"+wantTree {
+			if e != nil || state != "merge-complete" || writes != 1 || observed != want+"/"+wantTree+"/"+wantLineage {
 				t.Fatal(state, e, writes, observed)
 			}
 		})

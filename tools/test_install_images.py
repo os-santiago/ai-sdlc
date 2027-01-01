@@ -796,7 +796,9 @@ class SignatureVerificationTests(unittest.TestCase):
         # The OIDC job runs only the first-party artifact download; SBOM
         # generation and registry login actions stay out of it.
         self.assertEqual(set(re.findall(r'uses: ([^@\s]+)@', sign)), {'actions/download-artifact'})
-        self.assertIn('anchore/sbom-action', images_job)
+        # Syft is the checksum-pinned binary (issue #1824), never sbom-action.
+        self.assertIn('run: python3 tools/ci_install_syft.py\n', images_job)
+        self.assertNotIn('anchore/sbom-action', workflow)
         self.assertNotIn('docker/login-action', sign)
         self.assertIn('--password-stdin', sign)
         # The workflow's cosign pin is the installer's pin.
@@ -821,15 +823,24 @@ class SignatureVerificationTests(unittest.TestCase):
         self.assertEqual(len(smoke), 1)
         self.assertLess(smoke[0], len(steps) - 1)
         self.assertIn("if: matrix.component == 'playwright-java'", steps[smoke[0]])
-        # The SBOM step retries once with the same pinned action; only the
-        # first attempt may fail without failing the job.
-        sbom = [step for step in steps if 'anchore/sbom-action@' in step]
-        self.assertEqual(len(sbom), 2)
-        self.assertEqual(len({re.search(r'anchore/sbom-action@([0-9a-f]{40})', step).group(1) for step in sbom}), 1)
-        self.assertIn('continue-on-error: true', sbom[0])
-        self.assertNotIn('continue-on-error', sbom[1])
-        self.assertIn("if: steps.sbom.outcome == 'failure'", sbom[1])
-        self.assertEqual(sum('continue-on-error' in step for step in steps), 1)
+        # The checksum-pinned Syft is installed before the one SBOM step, which
+        # retries its scan exactly once and may not fail without failing the
+        # job (issue #1824 replaced sbom-action and its retry step).
+        installs = [index for index, step in enumerate(steps) if 'run: python3 tools/ci_install_syft.py' in step]
+        sbom = [index for index, step in enumerate(steps) if 'run: |' in step and 'syft scan' in step]
+        self.assertEqual(len(installs), 1)
+        self.assertEqual(len(sbom), 1)
+        self.assertLess(installs[0], sbom[0])
+        # The install runs under the scan's own condition (tools/check_syft_pins.py
+        # requires the two to be identical), so pull requests skip the download.
+        condition = "        if: github.event_name == 'push' && github.ref == 'refs/heads/main'\n"
+        self.assertIn(condition, steps[installs[0]])
+        self.assertIn(condition, steps[sbom[0]])
+        self.assertIn('timeout-minutes: 7\n', steps[installs[0]])
+        self.assertEqual(steps[sbom[0]].count('syft scan "$IMAGE" -o "cyclonedx-json=$SBOM"'), 2)
+        self.assertNotIn('continue-on-error', steps[sbom[0]])
+        self.assertIn('set -euo pipefail', steps[sbom[0]])
+        self.assertEqual(sum('continue-on-error' in step for step in steps), 0)
 
 if __name__ == '__main__':
     unittest.main()

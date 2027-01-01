@@ -100,6 +100,9 @@ type prepared struct {
 	// changes is the verified candidate's changed hunks, which the review
 	// broker puts first in a compressed read of a changed file (#1026).
 	changes reviewview.Changes
+	// criteria is the number of acceptance criteria the review was given
+	// (the bound for a finding's criterion index, issue #1504).
+	criteria int
 }
 
 // reviewItems returns the review context of an external review repair
@@ -242,6 +245,7 @@ func prepare(ctx context.Context, db *store.DB, policy verificationflow.PolicyLo
 	}
 	note := dependencyVersionsNote(reviewBody, behavior)
 	note += excludedFilesNote(reviewBody+note, excluded)
+	note += executedTestsNote(reviewBody+note, behavior, excluded)
 	changes := reviewview.New(source, delta)
 	note += changesNote(reviewBody+note, changes)
 	items, e := reviewItems(record)
@@ -273,7 +277,7 @@ func prepare(ctx context.Context, db *store.DB, policy verificationflow.PolicyLo
 		return prepared{}, ErrReview
 	}
 	run := store.ReviewRun{ID: store.ReviewID(id, authority.Digest(raw), a.ProfileSHA256, config.Digest(), authority.Digest(assignment)), VerificationID: id, CandidateID: command.CandidateID, WorkItem: command.WorkItemID, BehaviorDigest: authority.Digest(raw), ProfileDigest: a.ProfileSHA256, ConfigurationDigest: config.Digest(), AssignmentDigest: authority.Digest(assignment), ExpiresAt: time.UnixMilli(command.ExpiresAt)}
-	return prepared{run: run, command: command, binding: podtransport.Binding{Namespace: config.Namespace, WorkerImage: config.WorkerImage, MailboxImage: config.MailboxImage, RuntimeClass: config.SandboxRuntimeClass(), Assignment: assignment, Profile: config.Profile, ADev: config.ADev}, source: sourceRaw, tree: treeDigest, config: config, items: items, changes: changes}, nil
+	return prepared{run: run, command: command, binding: podtransport.Binding{Namespace: config.Namespace, WorkerImage: config.WorkerImage, MailboxImage: config.MailboxImage, RuntimeClass: config.SandboxRuntimeClass(), Assignment: assignment, Profile: config.Profile, ADev: config.ADev}, source: sourceRaw, tree: treeDigest, config: config, items: items, changes: changes, criteria: len(a.AcceptanceCriteria)}, nil
 }
 
 type currentAuthority struct {
@@ -345,6 +349,67 @@ func excludedFilesNote(body string, excluded []string) string {
 	return note
 }
 
+// executedTestsNote is the review data's list of the changed test files
+// that verification executed and passed (issue #1022): the level
+// substitution rule (executor.ReviewLevelSubstitutionRule) lets a
+// stronger-level test stand in for a named level only if its file is listed
+// here; same-level coverage is judged as before
+// (executor.ReviewExecutedCoverageRule). It reads only the bound behavior
+// proof's decision, never the candidate's content: the ExecutedTestFiles of
+// a passed v2 decision (decide/v11) with a per-test report whose candidate
+// runs all exited 0, minus any file verification's test selection excludes.
+// It never falls back to the changed test files matching the test globs,
+// which may be tests the runner skips, helpers or fixtures. When the report
+// has passing classed cases that map to no changed file (a Go import path,
+// a pytest class), the note says only that the mapping failed
+// (UnmatchedExecutionNote). It is "" otherwise: no changed test files, a
+// report without classes, a weak decision, or a decision from an earlier
+// rule version, or when the note does not fit the body bound after body,
+// like excludedFilesNote.
+func executedTestsNote(body string, b verificationflow.BehaviorProof, excluded []string) string {
+	if b.Version != verificationflow.BehaviorProofV2 {
+		return ""
+	}
+	var d repositorytests.Decision
+	if authority.DecodeStrict(b.Decision, &d) != nil || !d.Passed || len(d.Summary.ChangedTestFiles) == 0 {
+		return ""
+	}
+	executed, confirmable := []string{}, false
+	if d.Summary.TestReport && !d.Summary.Weak && d.Summary.CandidateExitCode == 0 && d.Summary.CandidateRuns >= 1 {
+		skip := map[string]bool{}
+		for _, path := range excluded {
+			skip[path] = true
+		}
+		confirmable = true
+		for _, path := range d.Summary.ExecutedTestFiles {
+			if !skip[path] {
+				executed = append(executed, path)
+			}
+		}
+	}
+	note := ""
+	switch {
+	case len(executed) > 0:
+		raw, _ := json.Marshal(executed)
+		note = "\n\nChanged test files that verification executed and passed (its candidate report has a passing test in each, every candidate run passed, and its test selection does not exclude them): " + string(raw) + "."
+	case confirmable && d.Summary.ExecutedTestFilesUnmatched:
+		note = "\n\n" + UnmatchedExecutionNote
+	}
+	if note == "" || len(body)+len(note) > executor.MaxBodyBytes {
+		return ""
+	}
+	return note
+}
+
+// UnmatchedExecutionNote is the review data's fixed statement when the
+// candidate report has passing cases with classes but none of its classes
+// maps to a changed test file (Summary.ExecutedTestFilesUnmatched, for
+// example a Go package import path or a pytest class): no level
+// substitution may rely on a changed test file, and same-level coverage is
+// judged as without the note. It never says that no test passed. A report
+// without per-test classes gets no note at all.
+const UnmatchedExecutionNote = "Verification's candidate report has per-test classes, but they could not be matched to the changed test files, so no level substitution may rely on a changed test file. This says nothing about whether those tests ran; same-level coverage is judged as usual."
+
 // changesNote is the review data's deterministic list of the candidate's
 // changes (reviewview.Changes.Note: changed candidate lines per file and the
 // test methods added or modified per test file, issue #1026), or "" when
@@ -377,6 +442,15 @@ func verificationSummary(b verificationflow.BehaviorProof) string {
 		text += fmt.Sprintf(" %d of the failing-to-passing tests count only because the base code could not compile the candidate's test files %s: this shows they depend on the change, not that they check the requested behaviour. Judge whether they do.",
 			s.CompileFailToPass, compiled)
 	}
+	if s.CollectionFailToPass > 0 {
+		collected, _ := json.Marshal(s.CollectionErrorFiles)
+		text += fmt.Sprintf(" %d of the failing-to-passing tests count only because their test modules %s could not be imported (collected) on the base code: this is file-level evidence that the modules depend on the change, not that any test checks the requested behaviour, and a module that fails to import for an unrelated reason or whose tests assert nothing would count the same way. Judge whether they do.",
+			s.CollectionFailToPass, collected)
+	}
+	if s.BaselineNoise > 0 || s.CrossNoise > 0 {
+		text += fmt.Sprintf(" Not counted as failing-to-passing: %d tests already failing in the baseline, and %d tests failing on the base code in test files the candidate did not change. They pass on the candidate, but their failure on the base code does not show that they check the change; the count above excludes them.",
+			s.BaselineNoise, s.CrossNoise)
+	}
 	if d.Reason == repositorytests.DependencyMaintenance && s.DependencyMaintenance {
 		text += " This verification passed in dependency maintenance mode (an installation policy), not by a failing test: no test fails on the base code. It passed only because the candidate changes no test file, every other change upgrades a dependency to a strictly newer release resolved into a sealed overlay, and the repository's existing, unchanged test suite passes on the base code and on the candidate. That shows only that the existing tests still pass, not that behaviour is unchanged where they do not reach, nor that the update is the one requested or safe: judge whether the version changes match the issue, and request changes for anything else."
 	}
@@ -401,9 +475,16 @@ func dependencyVersionsNote(body string, b verificationflow.BehaviorProof) strin
 	}
 	note := "\n\nThe candidate changes dependency versions in pom.xml (nothing else in those files): " + dependencyVersionList(d.Summary.DependencyVersionChanges) +
 		". Judge whether this is the update the issue asks for; a release missing from the offline dependency cache would have failed the candidate run."
+	for _, c := range d.Summary.DependencyVersionChanges {
+		if c.Added {
+			note += " The added BOM import is accepted only because the issue names exactly this advised dependency override (issue #1531); dependency maintenance mode never accepts it, so it passed on a test that fails on the base code and passes with the candidate, but the rules do not check what that test asserts. Check that the new test asserts the resolved version of the advised package, not only a code change, and judge whether the import is the one the issue names."
+			break
+		}
+	}
 	var other []project.DependencyVersionChange
 	for _, c := range d.Summary.DependencyVersionChanges {
-		if !repositorytests.Upgrade(c) {
+		// An advised override's added import is named as such above.
+		if !repositorytests.Upgrade(c) && !c.Added {
 			other = append(other, c)
 		}
 	}
@@ -439,6 +520,12 @@ func dependencyVersionList(changes []project.DependencyVersionChange) string {
 		}
 		section := ""
 		switch {
+		case c.Added:
+			part := fmt.Sprintf("%s %s:%s (advised override: BOM import added to dependencyManagement ahead of every other BOM import, as the issue's advised override names; moves all versions it manages) added at %s", c.Path, c.GroupID, c.ArtifactID, c.To)
+			parts, size = append(parts, part), size+len(part)
+			continue
+		case c.Plugin:
+			section = " (build plugin, moved with the platform BOM)"
 		case c.BOM:
 			section = " (BOM import in dependencyManagement: moves all versions it manages)"
 		case c.Managed:

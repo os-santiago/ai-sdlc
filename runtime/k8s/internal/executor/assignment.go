@@ -108,12 +108,11 @@ type Assignment struct {
 	ContextPack *contextpack.Pack `json:"contextPack,omitempty"`
 	// ModelCalls is the first attempt's model call allocation when the
 	// work item budget keeps a repair reserve (the profile allows a repair,
-	// #955). The launcher clamps SCC's step budget to ModelCalls-1, so a
-	// generation ends on its step budget (exported and captured for
-	// verification and review) before the call ledger refuses a call: SCC
-	// counts every tool as a step and makes at most one model call per step
-	// plus the final answer. First attempts only; omitted keeps the original
-	// assignment bytes and step budget.
+	// #955). The model mailbox serves at most ModelCalls calls (CallLimit,
+	// #957) and then ends the generation on its step budget (exported and
+	// captured for verification and review) before the call ledger refuses
+	// a call; SCC keeps the profile's step budget. First attempts only;
+	// omitted keeps the original assignment bytes and no call limit.
 	ModelCalls int `json:"modelCalls,omitempty"`
 	// Publication is the reviewed manifest's publication scope: the paths a
 	// published change may touch and its size limits (#982). The prompt
@@ -132,6 +131,37 @@ type Assignment struct {
 	// never issue or model text; omitted (no manifest, or a command that
 	// excludes no tests) keeps the original assignment bytes and prompt.
 	TestExclusions []string `json:"testExclusions,omitempty"`
+	// Analysis is the reviewed manifest's static analysis commands
+	// (verification.analysis), which verification runs on the candidate
+	// and whose new failure refuses it as "candidate-analysis" (issue
+	// #1872). The generation prompt lists them, and a candidate-analysis
+	// repair names the failed one. Installation-controlled, never issue or
+	// model text; omitted (no manifest or no analysis) keeps the original
+	// assignment bytes and prompt.
+	Analysis *Analysis `json:"analysis,omitempty"`
+}
+
+// Analysis is installation-controlled assignment context, never issue or
+// model text: verification.analysis.commands and verification.workingDir
+// from the repository's reviewed project manifest. It only informs the
+// prompt.
+type Analysis struct {
+	Commands   [][]string `json:"commands"`
+	WorkingDir string     `json:"workingDir,omitempty"`
+}
+
+// valid applies the manifest's own command rules to every command, within
+// the manifest's command count.
+func (a Analysis) valid() bool {
+	if len(a.Commands) < 1 || len(a.Commands) > project.MaxAnalysisCommands {
+		return false
+	}
+	for _, command := range a.Commands {
+		if !project.ValidCommand(command, a.WorkingDir) {
+			return false
+		}
+	}
+	return true
 }
 
 // testExclusions are the assignment's TestExclusions with their patterns, or
@@ -156,8 +186,9 @@ func testExclusions(args []string) []project.TestExclusion {
 
 // Publication is installation-controlled assignment context: the allow and
 // deny patterns and size limits of the repository's reviewed manifest
-// (project.Publication without its commit identity). It only informs the
-// prompt; verification and publication enforce the manifest itself.
+// (project.Publication without its commit identity). It informs the prompt
+// and the launcher's scope check before handoff (scope_check.go), which
+// grants nothing; verification and publication enforce the manifest itself.
 type Publication struct {
 	Allow           []string `json:"allow"`
 	Deny            []string `json:"deny,omitempty"`
@@ -169,7 +200,7 @@ type Publication struct {
 // valid applies the manifest's own publication rules (bounded counts, safe
 // glob characters), so every pattern the prompt states is reviewed data.
 func (p Publication) valid() bool {
-	return project.Publication{Allow: p.Allow, Deny: p.Deny, MaxChangedFiles: p.MaxChangedFiles, MaxChangedBytes: p.MaxChangedBytes, MaxFileBytes: p.MaxFileBytes}.Validate() == nil
+	return p.project().Validate() == nil
 }
 
 // Verification is installation-controlled assignment context, never issue or
@@ -203,15 +234,48 @@ type Profile struct {
 	// docs/operations/review-model-guard.md). Reviewer profiles only; omitted
 	// keeps the original fail-closed policy and identical profile digests.
 	VerdictReask bool `json:"verdictReask,omitempty"`
-	// VerificationRepair lets a "candidate-failed", missing-tests
-	// ("no-test-change", "no-failing-test") or publication scope
+	// VerificationRepair lets a "candidate-failed", "candidate-analysis",
+	// missing-tests ("no-test-change", "no-failing-test") or publication scope
 	// ("out-of-publication-scope", "delta-too-large") verification refusal of a
-	// generation derive its one repair (docs/operations/verification-repair.md).
+	// generation derive a repair (docs/operations/verification-repair.md).
 	// Generation profiles only, present only as true and only with
-	// maxRepairs 1. Bound into the original signed generation through the
+	// maxRepairs 1 (the shared budget) or 2 (MaxRepairsPerKind). Bound into the original signed generation through the
 	// profile digest, so enabling it later never authorizes repair of an
 	// earlier candidate; omitted keeps identical profile digests.
 	VerificationRepair bool `json:"verificationRepair,omitempty"`
+}
+
+// MaxRepairsPerKind is the per-kind repair budget (issue #1876): maxRepairs
+// 2 allows one verification repair and one review repair per issue, so at
+// most three attempts, and a repair never follows a repair of the same kind.
+// It is legal only in a generation profile with verificationRepair. A
+// profile with maxRepairs 1 keeps the shared budget (one repair of either
+// kind) and its exact bytes and digest.
+const MaxRepairsPerKind = 2
+
+// RepairAllowed reports whether the profile allows any repair (maxRepairs 1
+// or 2): the opt-in every repair path requires.
+func (p Profile) RepairAllowed() bool {
+	return p.MaxRepairs == 1 || p.MaxRepairs == MaxRepairsPerKind
+}
+
+// PerKindRepairs reports whether the profile has the per-kind repair budget,
+// so a repair of one kind may follow a repair of the other kind.
+func (p Profile) PerKindRepairs() bool {
+	return p.MaxRepairs == MaxRepairsPerKind && p.VerificationRepair && p.Version == ProfileVersion
+}
+
+// MaxRepairAttempt is the highest attempt a repair child can have under the
+// profile: 2 with the shared budget, 3 with the per-kind budget, and 1 (no
+// repair child) without repairs.
+func (p Profile) MaxRepairAttempt() int {
+	switch {
+	case p.PerKindRepairs():
+		return 3
+	case p.RepairAllowed():
+		return 2
+	}
+	return 1
 }
 
 // ToolProfile bounds the generator's tool calls: how many and how long each
@@ -383,7 +447,10 @@ func parseProfile(raw []byte, expected, version string) (Profile, error) {
 	if strictBound(raw, expected, MaxProfileBytes, keys, &p) != nil || p.Version != version || !modelPattern.MatchString(p.Model) || p.MaxSteps < 1 || p.MaxSteps > modelmailbox.MaxRequests || p.MaxSeconds < 1 || p.MaxSeconds > MaxGenerationSeconds || p.MaxTokens < 1 || p.MaxTokens > 8192 || !workspacebundle.ValidDigest(p.ADevSHA256) {
 		return Profile{}, ErrInvalid
 	}
-	if p.MaxRepairs < 0 || p.MaxRepairs > 1 {
+	// 1 is the shared repair budget; 2 is the per-kind budget (one
+	// verification repair and one review repair), which needs both kinds and
+	// so verificationRepair (checked below), in generation profiles only.
+	if p.MaxRepairs < 0 || p.MaxRepairs > MaxRepairsPerKind || (p.MaxRepairs == MaxRepairsPerKind && (version != ProfileVersion || !p.VerificationRepair)) {
 		return Profile{}, ErrInvalid
 	}
 	if window && (p.CallSeconds < DefaultCallSeconds || p.CallSeconds > MaxCallSeconds || p.CallSeconds > p.MaxSeconds) {
@@ -396,7 +463,7 @@ func parseProfile(raw []byte, expected, version string) (Profile, error) {
 	if reask && (version != ReviewProfileVersion || !p.VerdictReask) {
 		return Profile{}, ErrInvalid
 	}
-	if verificationRepair && (version != ProfileVersion || !p.VerificationRepair || p.MaxRepairs != 1) {
+	if verificationRepair && (version != ProfileVersion || !p.VerificationRepair || p.MaxRepairs < 1) {
 		return Profile{}, ErrInvalid
 	}
 	return p, nil
@@ -465,11 +532,14 @@ func ParseAssignment(raw []byte, expected string, now time.Time) (Assignment, er
 	if fields["testExclusions"] != nil {
 		keys = append(keys, "testExclusions")
 	}
+	if fields["analysis"] != nil {
+		keys = append(keys, "analysis")
+	}
 	room := reviewItemsBytes(fields["externalReviewItems"]) + memberRoom(fields["contextPack"], "contextPack", MaxContextPackBytes)
 	if strictBound(raw, expected, MaxWireAssignmentBytes, keys, &a) != nil || len(raw) > MaxAssignmentBytes+room || a.Version != AssignmentVersion || !uuidPattern.MatchString(a.WorkItemID) || a.Attempt < 1 || a.Attempt > 16 || len(a.Repository) > 256 || !repoPattern.MatchString(a.Repository) || !workspacebundle.ValidSourceSHA(a.SourceSHA) || !workspacebundle.ValidDigest(a.TreeSHA256) || !workspacebundle.ValidDigest(a.ProfileSHA256) || !workspacebundle.ValidDigest(a.AuthorityRevision) {
 		return Assignment{}, ErrInvalid
 	}
-	if a.Repair != nil && (a.Attempt != 2 || !a.Repair.Valid() || a.TreeSHA256 != a.Repair.Reference.ParentTreeSHA256) {
+	if a.Repair != nil && (a.Attempt < 2 || a.Attempt > 3 || !a.Repair.Valid() || a.TreeSHA256 != a.Repair.Reference.ParentTreeSHA256) {
 		return Assignment{}, ErrInvalid
 	}
 	// An external review round is admitted only before its own deadline, not
@@ -502,6 +572,9 @@ func ParseAssignment(raw []byte, expected string, now time.Time) (Assignment, er
 		return Assignment{}, ErrInvalid
 	}
 	if fields["testExclusions"] != nil && testExclusions(a.TestExclusions) == nil {
+		return Assignment{}, ErrInvalid
+	}
+	if fields["analysis"] != nil && (a.Analysis == nil || !a.Analysis.valid()) {
 		return Assignment{}, ErrInvalid
 	}
 	for _, part := range strings.Split(a.Repository, "/") {

@@ -78,8 +78,10 @@ cannot point it at another repository, and reads the id back: anything but
 HTTP 404 is reported as not confirmed deleted.
 
 `create` refuses a repository that already exists, a work directory or
-manifest that already exists, and a baseline that is not an annotated tag on
-the cloned commit. It needs a `gh` login that can create repositories in the
+manifest that already exists, a baseline that is not an annotated tag on
+the cloned commit, and a tag that names another commit than the corpus pins
+(`baselines` in `corpus.json`; `--commit` for an unpinned tag), all before any
+remote write. It needs a `gh` login that can create repositories in the
 organization and push workflow files (`repo` and `workflow` scopes); `delete`
 also needs `delete_repo`. The repository's own workflows come with the
 baseline, so its first pull request produces the required check (`test` for

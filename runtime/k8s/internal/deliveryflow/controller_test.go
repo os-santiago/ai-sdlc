@@ -84,7 +84,7 @@ func TestDeliveryBuildsReleasesDeploysAndVerifies(t *testing.T) {
 		params[p.(map[string]any)["name"].(string)] = p.(map[string]any)["value"].(string)
 	}
 	if spec["pipelineRef"].(map[string]any)["name"] != "ai-sdlc-maven-image" || params["repository"] != testRepo || params["revision"] != testSHA ||
-		params["module"] != "rest-villains" || params["base-image"] != testDelivery().BaseImage || params["registry-address"] != "10.96.200.50:5000" ||
+		params["module"] != "rest-villains" || params["path"] != "rest-villains" || params["base-image"] != testDelivery().BaseImage || params["registry-address"] != "10.96.200.50:5000" ||
 		created["metadata"].(map[string]any)["name"] != PipelineRunName(run.ID) || created["metadata"].(map[string]any)["namespace"] != "ai-sdlc-ci" {
 		t.Fatal("pipeline run", created)
 	}
@@ -782,6 +782,21 @@ func TestImageRequestValidation(t *testing.T) {
 	if _, err := good.PipelineRun(); err != nil {
 		t.Fatal(err)
 	}
+	// A root module builds "." into the image its name names.
+	root := good
+	root.Module, root.Path = "otel-example-quarkus", "."
+	run, err := root.PipelineRun()
+	if err != nil {
+		t.Fatal("a root module is refused", err)
+	}
+	params := map[string]any{}
+	for _, p := range run["spec"].(map[string]any)["params"].([]any) {
+		params[p.(map[string]any)["name"].(string)] = p.(map[string]any)["value"]
+	}
+	if params["module"] != "otel-example-quarkus" || params["path"] != "." ||
+		run["metadata"].(map[string]any)["labels"].(map[string]any)["ai-sdlc.io/target"] != "otel-example-quarkus" {
+		t.Fatal("root module run", params)
+	}
 	// A RuntimeClass name is a DNS-1123 subdomain, as the installer, the
 	// chart schema and the executor accept it (#1172): a dotted or long
 	// class must not pass the installer and fail the build.
@@ -804,6 +819,10 @@ func TestImageRequestValidation(t *testing.T) {
 		"address":            func(r *ImageRequest) { r.RegistryAddress = "registry:5000" },
 		"ipv6":               func(r *ImageRequest) { r.RegistryAddress = "[fd00::1]:5000" },
 		"module":             func(r *ImageRequest) { r.Module = "../x" },
+		"root module name":   func(r *ImageRequest) { r.Module = "." },
+		"path traversal":     func(r *ImageRequest) { r.Path = "../x" },
+		"path dot segment":   func(r *ImageRequest) { r.Path = "a/./b" },
+		"path absolute":      func(r *ImageRequest) { r.Path = "/x" },
 		"repository":         func(r *ImageRequest) { r.Repository = "x" },
 		"runtimeClass":       func(r *ImageRequest) { r.RuntimeClass = "" },
 		"runtimeClass upper": func(r *ImageRequest) { r.RuntimeClass = "Kata" },

@@ -154,37 +154,31 @@ func TestRunWithMailboxWiresSummarizeAndForwardsTheDecision(t *testing.T) {
 					continue
 				}
 				next := i + 1
-				// Issue #1102: the only step allowed in between is the
-				// reviewer's confirmation of an already-satisfied refusal,
-				// gated on verification repair, which may only replace the
-				// error with the one reviewAlreadySatisfied returns.
-				if review, ok := n.List[next].(*ast.IfStmt); ok && review.Init != nil && next+1 < len(n.List) {
-					init, _ := review.Init.(*ast.AssignStmt)
-					var gate *ast.CallExpr
-					if init != nil && len(init.Rhs) == 1 {
-						gate, _ = init.Rhs[0].(*ast.CallExpr)
+				// Issue #1102: the only step allowed in between is
+				// settleAlreadySatisfied, gated on verification repair and
+				// the reviewer, whose question may only replace the error
+				// with the one reviewAlreadySatisfied returns. Without them
+				// it is unconfirmed (issue #1337, settleAlreadySatisfied's
+				// own test).
+				if set, ok := n.List[next].(*ast.AssignStmt); ok && next+1 < len(n.List) {
+					var settle *ast.CallExpr
+					if len(set.Lhs) == 1 && isIdent(set.Lhs[0], errName.Name) && len(set.Rhs) == 1 {
+						settle, _ = set.Rhs[0].(*ast.CallExpr)
 					}
-					if gate == nil || !isIdent(gate.Fun, "alreadySatisfiedRefusal") || len(gate.Args) != 1 || !isIdent(gate.Args[0], errName.Name) {
-						t.Error("only the already-satisfied review may follow compareRuns")
+					if settle == nil || !isIdent(settle.Fun, "settleAlreadySatisfied") || len(settle.Args) != 4 ||
+						!isIdent(settle.Args[0], errName.Name) || !isIdent(settle.Args[1], "repairable") || !isIdent(settle.Args[2], "confirm") {
+						t.Error("only settleAlreadySatisfied(e, repairable, confirm, ask) may follow compareRuns")
 						continue
 					}
-					gated := false
-					ast.Inspect(review.Cond, func(m ast.Node) bool {
-						if id, ok := m.(*ast.Ident); ok && id.Name == "repairable" {
-							gated = true
-						}
-						return true
-					})
-					if !gated {
-						t.Error("the already-satisfied review must apply only with verification repair")
-					}
-					last, _ := review.Body.List[len(review.Body.List)-1].(*ast.AssignStmt)
+					ask, _ := settle.Args[3].(*ast.FuncLit)
 					var reviewed *ast.CallExpr
-					if last != nil && len(last.Lhs) == 1 && isIdent(last.Lhs[0], errName.Name) && len(last.Rhs) == 1 {
-						reviewed, _ = last.Rhs[0].(*ast.CallExpr)
+					if ask != nil && len(ask.Body.List) > 0 {
+						if ret, ok := ask.Body.List[len(ask.Body.List)-1].(*ast.ReturnStmt); ok && len(ret.Results) == 1 {
+							reviewed, _ = ret.Results[0].(*ast.CallExpr)
+						}
 					}
 					if reviewed == nil || !isIdent(reviewed.Fun, "reviewAlreadySatisfied") {
-						t.Error("the already-satisfied review must end by replacing the error with its outcome")
+						t.Error("the already-satisfied question must end by returning reviewAlreadySatisfied's outcome")
 					}
 					next++
 				}

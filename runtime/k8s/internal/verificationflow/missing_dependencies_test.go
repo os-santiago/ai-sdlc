@@ -72,7 +72,10 @@ func TestCompareRunsStopsAMissingDependencyAsInfrastructure(t *testing.T) {
 	if got := stopDecision("comparison-failed", refused); got != "" {
 		t.Fatal("an infrastructure reason names a refusal", got)
 	}
-	if lines := OperatorDiagnostics(err); len(lines) != 2 || !strings.Contains(lines[0], "run=candidate") || !strings.Contains(lines[0], "Failed to collect dependencies") {
+	// The cross run's failed test digests come first (run order), then the
+	// failed candidate repetitions' excerpts.
+	if lines := OperatorDiagnostics(err); len(lines) != 3 || lines[0] != `run=cross repetition=1 exitCode=1 failed="`+added+`"` ||
+		!strings.Contains(lines[1], "run=candidate") || !strings.Contains(lines[1], "Failed to collect dependencies") {
 		t.Fatal("operator diagnostics", lines)
 	}
 	if err.Error() != "verification stopped: candidate-dependencies-unavailable" {

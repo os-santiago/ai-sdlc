@@ -301,6 +301,40 @@ func TestCheckResponseToolsRefusesToolCallsInContent(t *testing.T) {
 	}
 }
 
+// embeddedMarkup and the gateway's Python mirror
+// (tools/codexcli_openai_wrapper.py EMBEDDED_MARKUP) read one shared decision
+// table, so the two engines cannot drift apart: RE2's ASCII \w, \b and \s and
+// its simple case folding differ from Python's Unicode defaults.
+func TestEmbeddedMarkupSharedFixtures(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("testdata", "embedded_markup.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var table struct {
+		Cases []struct {
+			Content string `json:"content"`
+			Markup  bool   `json:"markup"`
+			Why     string `json:"why"`
+		} `json:"cases"`
+	}
+	if err := json.Unmarshal(data, &table); err != nil {
+		t.Fatal(err)
+	}
+	if len(table.Cases) == 0 {
+		t.Fatal("no fixtures")
+	}
+	for _, c := range table.Cases {
+		if got := embeddedMarkup.MatchString(c.Content); got != c.Markup {
+			t.Errorf("embeddedMarkup(%+q) = %v, want %v (%s)", c.Content, got, c.Markup, c.Why)
+		}
+		encoded, _ := json.Marshal(c.Content)
+		refused := checkResponseTools(answer(`{"role":"assistant","content":`+string(encoded)+`}`), SurfaceCI) != nil
+		if refused != c.Markup {
+			t.Errorf("checkResponseTools refused %+q = %v, want %v (%s)", c.Content, refused, c.Markup, c.Why)
+		}
+	}
+}
+
 // On the ci surface an answer proposing mcp_validate never reaches SCC: the
 // client gets a retryable 502, never the answer. Every other answer, and every
 // non-200 answer, is delivered byte for byte.
@@ -405,7 +439,7 @@ func TestWithheldProposalAfterCommitAbortsTheBody(t *testing.T) {
 
 // mirroredSCCPin is the SCC revision checkResponseTools and embeddedMarkup
 // mirror.
-const mirroredSCCPin = "e3d15621e47f0aa48af23ef6144692241f282652"
+const mirroredSCCPin = "1f2367abf0ded5cfb15009d633094a6570ed3d04"
 
 // checkResponseTools mirrors how one SCC revision reads tool calls from an
 // answer. Bumping the pin must revisit it (and embeddedMarkup), whether the
@@ -427,6 +461,26 @@ func TestCheckResponseToolsMirrorsThePinnedSCC(t *testing.T) {
 		if o.pin != mirroredSCCPin {
 			t.Errorf("%s pins SCC %s: re-check checkResponseTools against its tool-call parsing, then update this test", o.file, o.pin)
 		}
+	}
+}
+
+// readmeReviewedPin is the reviewed default the "Engine source pin" section
+// of runtime/k8s/README.md states.
+var readmeReviewedPin = regexp.MustCompile("The reviewed default is\\s+`([0-9a-f]{40}|v?[0-9]+\\.[0-9]+\\.[0-9]+(?:[-.][0-9A-Za-z.-]+)?)`")
+
+// The README states the reviewed default in prose, outside sccPinValue's
+// reach, so a pin bump could leave it naming the previous revision (#1725).
+func TestReadmeStatesThePinnedSCC(t *testing.T) {
+	raw, err := os.ReadFile("../../README.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := readmeReviewedPin.FindAllSubmatch(raw, -1)
+	if len(m) != 1 {
+		t.Fatalf("runtime/k8s/README.md states %d reviewed SCC defaults, want 1", len(m))
+	}
+	if got := string(m[0][1]); got != mirroredSCCPin {
+		t.Errorf("runtime/k8s/README.md states the reviewed SCC default %s, the pin is %s: describe the new revision in \"Engine source pin\"", got, mirroredSCCPin)
 	}
 }
 

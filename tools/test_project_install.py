@@ -1,4 +1,5 @@
 import json
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -28,6 +29,25 @@ def write(value):
 class ProjectManifestInstallTests(unittest.TestCase):
     def tearDown(self):
         github_merge_policy._PROJECT.clear()
+
+    def test_a_manifest_without_a_junit_report_disables_verification_repair_by_name(self):
+        for verification in (None, {}, {'result': {'exitCode': True}}, {'result': {'exitCode': True, 'junitPath': ''}},
+                             {'result': {'exitCode': True, 'junitPath': 7}}, {'result': 'x'}, 'x'):
+            with self.subTest(verification=verification):
+                warning = project_install.repair_disabled({'verification': verification})
+                self.assertEqual(warning, project_install.REPAIR_DISABLED)
+                self.assertIn('verification repair is disabled', warning)
+                self.assertIn('no-test-report', warning)
+        self.assertEqual(project_install.repair_disabled(None), project_install.REPAIR_DISABLED)
+        self.assertIsNone(project_install.repair_disabled(
+            {'verification': {'result': {'exitCode': True, 'junitPath': 'ai-sdlc-junit.xml'}}}))
+
+    def test_the_context_peer_battery_example_loads_with_a_junit_report(self):
+        example = Path(__file__).resolve().parent.parent / 'examples/context-peer.project.json'
+        manifest = project_install.load(example, 'os-santiago/context-peer')
+        self.assertIsNone(project_install.repair_disabled(manifest))
+        self.assertIn('--junitxml=ai-sdlc-junit.xml', manifest['verification']['command'][-1])
+        self.assertEqual(manifest['merge']['rulesetID'], 1)
 
     def test_load_accepts_only_the_installation_repository(self):
         path = write(MANIFEST)
@@ -84,6 +104,53 @@ class ProjectManifestInstallTests(unittest.TestCase):
         self.assertIn('--network=none', args)
         self.assertEqual(args[-1], 'compile-project-installation')
         self.assertEqual(payload['manifest']['repository'], 'example/service')
+
+    def _refused(self, stderr, returncode=1):
+        def run(args, **kwargs):
+            raise subprocess.CalledProcessError(returncode, args, '', stderr)
+        return project_install.compile_installation(run, 'podman', 'registry.example/migrator@sha256:' + 'e' * 64,
+                                                    {'repository': 'example/service'}, MANIFEST)
+
+    def test_compile_refusal_names_the_migrator_reason(self):
+        stderr = ('2026/12/27 10:00:00 invalid project manifest: verification.timeoutSeconds 1200 is outside 30..600\n')
+        with self.assertRaises(ValueError) as caught:
+            self._refused(stderr)
+        self.assertEqual(str(caught.exception), 'The pinned migrator refused the project manifest: '
+                         'invalid project manifest: verification.timeoutSeconds 1200 is outside 30..600')
+        self.assertIs(caught.exception.__suppress_context__, True)
+        self.assertIsNone(caught.exception.__cause__)
+        # The fixed refusals of the migrator are shown too.
+        with self.assertRaises(ValueError) as caught:
+            self._refused('2026/12/27 10:00:00 project manifest does not match the installation repository')
+        self.assertIn('does not match the installation repository', str(caught.exception))
+
+    def test_compile_refusal_never_echoes_other_output(self):
+        secret = 'ghp_' + 'Q' * 36
+        stderr = ('panic: runtime error\n{"manifest": {"verification": {"env": {"TOKEN": "' + secret + '"}}}}\n'
+                  'goroutine 1 [running]:\n')
+        with self.assertRaises(subprocess.CalledProcessError) as caught:
+            self._refused(stderr)
+        self.assertIsNone(project_install.refusal_reason(stderr))
+        # A refusal line that only embeds the prefix is not a refusal.
+        self.assertIsNone(project_install.refusal_reason('echo ' + secret + ' invalid project manifest: x'))
+        self.assertIsNone(project_install.refusal_reason(None))
+        self.assertEqual(caught.exception.returncode, 1)
+
+    def test_compile_refusal_is_sanitized_and_bounded(self):
+        reason = project_install.refusal_reason(b'invalid project manifest: verification.cpu \x1b[31mred\xe2\x80\xae\n')
+        self.assertEqual(reason, 'invalid project manifest: verification.cpu  [31mred')
+        long_line = 'invalid project manifest: ' + 'x' * 5000
+        reason = project_install.refusal_reason('other\n' + long_line + '\ntrailing noise')
+        self.assertEqual(len(reason), project_install.REFUSAL_LIMIT)
+        self.assertTrue(reason.endswith('...'))
+        exact = 'invalid project manifest: ' + 'y' * (project_install.REFUSAL_LIMIT - len('invalid project manifest: '))
+        self.assertEqual(project_install.refusal_reason(exact), exact)
+        self.assertEqual(project_install.refusal_reason(exact + 'z'), exact[:-3] + '...')
+        self.assertEqual(project_install.refusal_reason('2026/12/27 10:00:00 a reference repository uses its built-in manifest'),
+                         'a reference repository uses its built-in manifest')
+        # The last refusal wins.
+        self.assertEqual(project_install.refusal_reason('invalid project manifest: a b\ninvalid project manifest: c d'),
+                         'invalid project manifest: c d')
 
     def test_merge_floor_and_ruleset_come_from_the_manifest(self):
         github_merge_policy.register_project(MANIFEST)

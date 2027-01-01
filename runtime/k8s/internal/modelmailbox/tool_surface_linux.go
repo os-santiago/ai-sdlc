@@ -188,6 +188,8 @@ func checkResponseTools(raw []byte, surface string) error {
 // matches is parsed for tool calls. JavaScript's \s also matches Unicode
 // spaces, so the class lists them; Go's case folding is a superset of the
 // JavaScript non-Unicode /i, so this matches at least what SCC matches.
+// The gateway's Python mirror (tools/codexcli_openai_wrapper.py) must decide
+// identically; testdata/embedded_markup.json is the table both suites run.
 var embeddedMarkup = regexp.MustCompile(`(?i)<\|channel\||</?(?:[a-zA-Z][\w-]*:)?(?:tool_call|invoke|function_calls|function_call)\b|<function[\s\x{0B}\x{A0}\x{1680}\x{2000}-\x{200A}\x{2028}\x{2029}\x{202F}\x{205F}\x{3000}\x{FEFF}=>]`)
 
 // checkMessageTools checks one assistant message (checkResponseTools). A null

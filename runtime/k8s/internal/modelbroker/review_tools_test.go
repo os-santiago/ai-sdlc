@@ -34,7 +34,7 @@ func TestReviewGatewayToolAllowlistMatchesThePolicy(t *testing.T) {
 		if !ok {
 			args = `{"path":"a"}`
 		}
-		if reviewArguments(name, args) {
+		if reviewArguments(name, args) == "" {
 			accepted = append(accepted, name)
 		}
 	}

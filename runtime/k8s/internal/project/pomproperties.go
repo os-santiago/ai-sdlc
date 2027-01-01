@@ -36,6 +36,9 @@ import (
 // property is inherited by child modules and can be filtered into resources,
 // so BuildTrees also requires PropertyReferencesIsolated over the whole
 // candidate tree.
+//
+// A property that a BOM import and the build plugins of the BOM's group read
+// together is a platform version move instead (pomplatform.go, issue #1499).
 
 // propertyChange is one changed project property.
 type propertyChange struct{ name, from, to string }
@@ -53,9 +56,16 @@ var (
 	// reservedPropertyPrefixes are the namespaces Maven fills itself or
 	// plugins read as parameters (maven.compiler.release, for example), so
 	// changing one could change the build rather than a dependency.
-	reservedPropertyPrefixes = []string{"project.", "pom.", "parent.", "env.", "settings.", "maven.", "java.", "user.", "os.", "line.", "file.", "path.",
-		"surefire.", "failsafe.", "jacoco.", "sonar.", "quarkus.", "kotlin."}
-	reservedPropertyNames = map[string]bool{"basedir": true, "project": true, "pom": true, "settings": true, "env": true, "version": true, "groupId": true, "artifactId": true}
+	reservedPropertyPrefixes = append(append([]string{}, builtinPropertyPrefixes...), pluginPropertyPrefixes...)
+	// builtinPropertyPrefixes are the namespaces Maven and the JVM fill
+	// themselves (project.version, maven.version, java.version): never
+	// changed, not even by a platform version move (pomplatform.go).
+	builtinPropertyPrefixes = []string{"project.", "pom.", "parent.", "env.", "settings.", "maven.", "java.", "user.", "os.", "line.", "file.", "path."}
+	// pluginPropertyPrefixes are the namespaces plugins read as parameters.
+	// A platform version move may change a name of these ending in
+	// ".version" (quarkus.version), and nothing else of them.
+	pluginPropertyPrefixes = []string{"surefire.", "failsafe.", "jacoco.", "sonar.", "quarkus.", "kotlin."}
+	reservedPropertyNames  = map[string]bool{"basedir": true, "project": true, "pom": true, "settings": true, "env": true, "version": true, "groupId": true, "artifactId": true}
 )
 
 // versionProperty reports whether name is a property a version update may
@@ -84,7 +94,7 @@ func compareProperties(a, b *pomNode) ([]propertyChange, bool) {
 		if sameNode(x, y) {
 			continue
 		}
-		if x.isText() || y.isText() || x.name != y.name || x.name.Space != "" || !versionProperty(x.name.Local) {
+		if x.isText() || y.isText() || x.name != y.name || x.name.Space != "" || !platformProperty(x.name.Local) {
 			return nil, false
 		}
 		from, ok := leafText(x)
@@ -105,7 +115,20 @@ func compareProperties(a, b *pomNode) ([]propertyChange, bool) {
 // dependency of the candidate that reads it. ok is false when a property is
 // defined or read anywhere else.
 func propertyVersionChanges(file string, a, b *pomNode, properties []propertyChange, changes *[]DependencyVersionChange) bool {
+	// A platform version move (pomplatform.go) is the whole change: one
+	// property and nothing else, not even a literal version.
+	if len(properties) == 1 && len(*changes) == 0 {
+		if moved, ok := platformMove(file, a, b, properties[0]); ok {
+			*changes = append(*changes, moved...)
+			return true
+		}
+	}
 	for _, p := range properties {
+		// compareProperties also admits the names only a platform move may
+		// change; any other update needs a plain version property.
+		if !versionProperty(p.name) {
+			return false
+		}
 		var users []dependencyUse
 		for side, root := range []*pomNode{a, b} {
 			found, ok := propertyUses(root, p.name)
@@ -151,8 +174,17 @@ type dependencyUse struct {
 // exactly "${name}", and ok when the property is defined exactly once, in
 // project/properties, and read nowhere else.
 func propertyUses(root *pomNode, name string) ([]dependencyUse, bool) {
+	uses, plugins, ok := propertyReads(root, name)
+	return uses, ok && len(plugins) == 0
+}
+
+// propertyReads is propertyUses that also admits a read as the whole version
+// leaf of a build plugin (pluginVersionLeafOf), returned apart: only a
+// platform version move accepts those.
+func propertyReads(root *pomNode, name string) ([]dependencyUse, []*pomNode, bool) {
 	ref := "${" + name + "}"
 	var uses []dependencyUse
+	var plugins []*pomNode
 	definitions := 0
 	// Any mention of the name counts, not only "${name}": Maven also reads
 	// a property through other expressions, such as
@@ -164,11 +196,16 @@ func propertyUses(root *pomNode, name string) ([]dependencyUse, bool) {
 				return true
 			}
 			dependency, managed, ok := versionLeafOf(chain)
+			plugin, isPlugin := pluginVersionLeafOf(chain)
 			version := chain[len(chain)-1]
-			if !ok || n.text != ref || n.fragments != 1 || len(version.attrs) != 0 || len(version.children) != 1 {
+			if (!ok && !isPlugin) || n.text != ref || n.fragments != 1 || len(version.attrs) != 0 || len(version.children) != 1 {
 				return false
 			}
-			uses = append(uses, dependencyUse{dependency: dependency, managed: managed})
+			if isPlugin {
+				plugins = append(plugins, plugin)
+			} else {
+				uses = append(uses, dependencyUse{dependency: dependency, managed: managed})
+			}
 			return true
 		}
 		for _, attr := range n.attrs {
@@ -184,7 +221,7 @@ func propertyUses(root *pomNode, name string) ([]dependencyUse, bool) {
 		}
 		return true
 	})
-	return uses, ok && definitions == 1
+	return uses, plugins, ok && definitions == 1
 }
 
 // versionLeafOf returns the dependency whose version element ends chain (the

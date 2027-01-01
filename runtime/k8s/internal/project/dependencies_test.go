@@ -358,7 +358,9 @@ func TestReactorSelectionVectorsSharedWithTheInstaller(t *testing.T) {
 				t.Fatalf("%s: got %v", c.Name, err)
 			}
 		case "unreadable":
-			if !errors.Is(err, ErrReactorSelection) || !errors.Is(err, ErrManifest) || !strings.Contains(err.Error(), fmt.Sprintf("(found %q: ", c.Found)) ||
+			// The word is manifest content and is never quoted (issue #1839).
+			if !errors.Is(err, ErrReactorSelection) || !errors.Is(err, ErrManifest) || !strings.Contains(err.Error(), "(found ") ||
+				(c.Found != "" && strings.Contains(err.Error(), fmt.Sprintf("%q", c.Found))) ||
 				!strings.Contains(err.Error(), "check cannot read") || strings.Contains(err.Error(), "selects Maven reactor projects") {
 				t.Fatalf("%s: got %v", c.Name, err)
 			}

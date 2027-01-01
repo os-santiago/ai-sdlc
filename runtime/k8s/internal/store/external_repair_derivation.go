@@ -189,10 +189,17 @@ type ExternalRepairReservation struct {
 	ExpiresAt                                                                time.Time
 }
 
+// maxExternalRepairAttempt is the highest external review repair child
+// attempt: the published candidate is at most attempt 3 (an original and
+// two repairs under the per-kind repair budget, issue #1876), followed by
+// at most externalreview.MaxRoundsLimit (3) rounds. The table's attempt
+// check repeats it (0112).
+const maxExternalRepairAttempt = 6
+
 func (r ExternalRepairReservation) valid() bool {
 	return externalRepairCandidateID.MatchString(r.ChildRequestID) && externalRoundID.MatchString(r.RoundID) && modelUUID.MatchString(r.WorkItemID) &&
 		externalRepairCandidateID.MatchString(r.StartCandidateID) && r.StartCandidateID != r.ChildRequestID && modelUUID.MatchString(r.ChildAllocationID) &&
-		r.Attempt >= 2 && r.Attempt <= 5 && modelDigest.MatchString(r.HandoffDigest) && len(r.Payload) >= 1 && len(r.Payload) <= 16384 &&
+		r.Attempt >= 2 && r.Attempt <= maxExternalRepairAttempt && modelDigest.MatchString(r.HandoffDigest) && len(r.Payload) >= 1 && len(r.Payload) <= 16384 &&
 		validModelLimits(r.Limits, modelmailbox.MaxRequests, modelmailbox.MaxAllocationInputBytes, modelmailbox.MaxAllocationOutputBytes) && r.ResponseLimit >= 1 && int64(r.ResponseLimit) <= r.Limits.OutputBytes && !r.ExpiresAt.IsZero()
 }
 

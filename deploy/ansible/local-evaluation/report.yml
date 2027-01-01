@@ -1,7 +1,10 @@
 ---
-# Measure the cell's runtime database (measure role, read only), fetch the
-# flow console's /api/factory and /api/work documents and join them with the
-# battery report (tools/evaluation/eval_report.py). An existing report is kept.
+# Measure the cell's runtime database (measure role, read only) from the
+# cell's first attempt start, fetch the flow console's /api/factory and
+# /api/work documents and join them with the battery report
+# (tools/evaluation/eval_report.py, scoped to the cell's repository, so a
+# cluster that also serves other repositories reports only this cell). An
+# existing report is kept.
 - name: Report the evaluation cell
   hosts: localhost
   gather_facts: false
@@ -10,5 +13,16 @@
   roles:
     - common
     - evaluation
-    - measure
-    - report
+  tasks:
+    - name: Measure from the cell's first attempt
+      ansible.builtin.import_role:
+        name: evaluation
+        tasks_from: since
+
+    - name: Measure the cell
+      ansible.builtin.import_role:
+        name: measure
+
+    - name: Report the cell
+      ansible.builtin.import_role:
+        name: report

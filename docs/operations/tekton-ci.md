@@ -122,6 +122,9 @@ and publishes `claim`.
 | `ai-sdlc-maven-dependencies-browser` | `maven-dependencies`, maven step in the pinned Playwright Java toolchain image | DNS + public HTTPS | trusted base-branch head only |
 | `ai-sdlc-maven-dependency-overlay` | `dependency-overlay-claim` (prepare), `maven-dependency-overlay`, `dependency-overlay-claim` (seal) | the API server only (prepare, seal); the repository manager only (resolve) | no: release coordinates only ([candidate overlays](dependency-cache.md#candidate-overlays)) |
 | `ai-sdlc-maven-dependency-cache` | `dependency-overlay-claim` (prepare, kind `cache`), `source-checkout`, `maven-dependencies` per module slot (and its browser fill), `dependency-overlay-claim` (seal) | the API server only (prepare, seal); GitHub (checkout); the repository manager only (fills) | trusted base revision only ([automated refresh and seal](dependency-cache.md#automated-refresh-and-seal)) |
+| `ai-sdlc-maven-update` | `maven-update` (edit, then `mvn -B verify`) | the repository manager only | trusted base-branch head only, with the planned `pom.xml` edit (cluster administrators) |
+| `ai-sdlc-maven-update-browser` | `maven-update`, maven step in the pinned Playwright Java toolchain image | the repository manager only | as `ai-sdlc-maven-update`, for `"browser": true` modules |
+| `ai-sdlc-maven-dependency-disposition` | `maven-dependency-disposition` (`dependency:list` and `dependency:tree`, then the embedded disposition check) | the repository manager only | trusted base-branch head only: Maven's dependency goals and the build extensions they load, no tests (cluster administrators) |
 
 **Browser variants (`-browser`).** A module whose tests drive a browser (the
 Playwright `UIResourceTests` of quarkus-super-heroes) runs in the `-browser`
@@ -210,16 +213,49 @@ the runtime base pinned by digest, labelled
 `org.opencontainers.image.source`. It pushes `<module>:<commit>`, reads the
 tag and the revision label back, and returns
 `image=registry.ai-sdlc-delivery.svc.cluster.local:5000/<module>@sha256:...`.
-Parameters: `repository`, `revision`, `module` (one lowercase segment, also
-the image name), `base-image` (a delivery registry image pinned by digest)
-and `registry-address` (the registry Service cluster IP and port). No container
+Parameters: `repository`, `revision`, `module` (one lowercase segment, the
+image name), `path` (the module directory `maven-build-test` builds and the
+append task reads: `"."` for a root module or a relative directory without
+dot segments that no symbolic link leaves; equal to `module` for a module
+directory named like its image), `base-image` (a delivery registry image
+pinned by digest) and `registry-address` (the registry Service cluster IP and
+port). Both the module directory and its `target/quarkus-app` must be real
+directories inside the checkout. Every component of the path, from the
+checkout root, is checked: a symbolic link anywhere on it (for example a
+`target` that points at another module's build output) or a component name
+with a control character or newline is refused. Then the exact physical path
+(read without losing trailing newlines) must equal the expected one, and
+nothing is packaged. `maven-build-test` and `maven-dependencies` apply the
+same check to the module directory before Maven starts. Directory names with
+control characters are refused even when legitimate.
+
+`path` is a required parameter, added with root-module delivery. Rollout:
+
+- Reinstall the catalog (`./install.sh local ... --tekton-ci`) and the
+  delivery controller from the same revision. A controller or
+  `tools/tekton_ci_run.py` from before `path` creates image runs without it,
+  and Tekton refuses them against the new pipeline (a missing parameter
+  without a default); the old caller fails, it never builds another
+  directory. Update `tools/tekton_ci_run.py` with the checkout.
+- PipelineRuns created before the reinstall keep the pipeline and task
+  specifications Tekton resolved when they started, so a run in progress
+  finishes with the old shape. To avoid mixing shapes in one delivery,
+  reinstall while no `ai-sdlc-maven-image` run is pending
+  (`kubectl -n ai-sdlc-ci get pipelineruns -l ai-sdlc.io/pipeline=ai-sdlc-maven-image`).
+  A delivery whose image run failed on the missing parameter fails at its
+  image build; deliver again (or rerun the production role) after the
+  reinstall.
+- Rolling back to a release before `path` reinstalls the old catalog and
+  controller together; manifests must drop `delivery.modules[].path` first. No container
 engine runs: buildah and kaniko need privileges that restricted Pod Security
 refuses, and `Dockerfile.jvm` installs packages. The base comes from the
 production Ansible role. Only cluster administrators and the
 [delivery controller](delivery-controller.md)'s service account may create
 these runs (admission; the chart further limits the controller to its
 repository, modules and base image); the push credential (`ai-sdlc-registry-push`, a Docker config
-Secret written by that role) is mounted read-only into the push step alone.
+Secret written by that role) is mounted read-only into the push and attach
+steps alone. After the push, the task inventories the image and attaches a
+CycloneDX SBOM to it ([Delivery SBOM](#delivery-sbom)).
 Manual run:
 
 ```bash
@@ -229,14 +265,354 @@ python3 tools/tekton_ci_run.py maven-image --cluster ai-sdlc-quarkus \
   --registry-address 10.96.200.50:5000 --wait 1800   # --revision defaults to the base-branch head
 ```
 
+`--module` names the catalog module, which is its directory; `--image` names
+the image (default: the module). A single-module repository, whose catalog
+module is the root `"."`, needs it:
+
+```bash
+python3 tools/tekton_ci_run.py maven-image --cluster ai-sdlc-quarkus \
+  --project runtime/k8s/deploy/tekton-ci/projects/otel-example-quarkus.json --module . \
+  --image otel-example-quarkus \
+  --base-image registry.ai-sdlc-delivery.svc.cluster.local:5000/superheroes-jvm-base@sha256:<digest> \
+  --registry-address 10.96.200.50:5000 --wait 1800
+```
+
 Measured 2026-12-02 on the quarkus cluster: rest-villains and rest-heroes at
 fork main each built and pushed in about 65 s, from the existing verify cache,
 with no missing dependency.
 
+#### Delivery SBOM
+
+Every image `oci-image-append` pushes gets a CycloneDX 1.5 JSON SBOM of
+exactly that digest, stored next to it in the delivery registry as an OCI 1.1
+referrer. It is the first slice of the delivery inventory epic (#1533: SBOM per
+delivered image and inventory publication). The delivery controller does not
+read the SBOM yet; a later slice verifies it at the release stage.
+
+1. **push** (crane, push credential): after the digest, tag and label checks,
+   `crane pull --format=oci <registry>/<module>@<digest> /work/oci` copies the
+   pushed image, by digest, into an OCI layout on the task's `work` emptyDir.
+2. **sbom** (pinned `ghcr.io/anchore/syft:<version>-debug-nonroot`, no
+   credential, no volume beyond the task's `home` and `work`): `syft scan
+   oci-dir:/work/oci` with the image as the document's subject
+   (`metadata.component`: `name` is `<registry>/<module>`, `version` the image
+   digest). Every network lookup syft offers is off (`SYFT_JAVA_USE_NETWORK`,
+   the Go, JavaScript and Python remote license searches, the update check),
+   and the pod has no DNS anyway. The file catalogers are off
+   (`SYFT_FILE_METADATA_SELECTION=none`), so the document lists packages, not
+   files: the fast-jar's Maven jars with their resolved versions
+   (`pkg:maven/...`, from each jar's `pom.properties`), the base's RPMs
+   (`pkg:rpm/...`, the JDK included) and its operating system. A jar built
+   without `pom.properties` (Gradle-built OpenTelemetry and gRPC jars, for
+   example) gives syft no groupId, and syft guesses one
+   (`pkg:maven/io.opentelemetry.api/opentelemetry-api` instead of
+   `pkg:maven/io.opentelemetry/opentelemetry-api`), which hides it from
+   purl-matching advisories ([Maven coordinates](#maven-coordinates)).
+3. **normalize** (the catalog's pinned Python image, the one
+   `dependency-overlay-claim` uses; no credential): runs
+   `tools/sbom_quarkus_coordinates.py`, embedded byte for byte (a test keeps
+   the copies equal). It decodes syft's document with Python's standard
+   `json` module, never by text matching, and refuses anything that is not
+   one complete JSON object: truncated, trailing data, a stray character, a
+   repeated key, `NaN`, a number that is not finite (`1e400`). It then checks
+   the document (CycloneDX 1.5, the expected subject, at least one Maven
+   package, meaning a purl `pkg:maven/<groupId>/<artifactId>@<version>` with
+   optional `key=value` qualifiers and a subpath, every part non-empty and,
+   raw and percent-decoded, free of whitespace and control characters (C0,
+   DEL, C1, Unicode spaces and separators) and of lone surrogates, with no
+   raw `#`, `?`, `@`, `&` or `=` inside a part (percent-encode them), at
+   most 16 MiB)
+   and corrects
+   the guessed Maven coordinates ([Maven coordinates](#maven-coordinates)).
+   syft writes a random `serialNumber` and the scan time; the step replaces
+   them with a UUID derived from `<registry>/<module>@<digest>` and the
+   commit's committer time (the new `commit-time` result of
+   `source-checkout`). The output is canonical,
+   `json.dumps(indent=2, ensure_ascii=True)` in syft's key order plus a line
+   feed, so the same image and commit time always yield the same bytes,
+   whatever syft's own formatting. Any refused document fails the task
+   before a digest or result is written.
+4. **attach** (pinned `ghcr.io/oras-project/oras:<version>`, push
+   credential): checks the SBOM's SHA-256 against the `sbom-sha256` result,
+   runs `oras attach --artifact-type application/vnd.cyclonedx+json` with the
+   commit time as `org.opencontainers.image.created` (so the referrer's own
+   digest is reproducible), then reads it back. `oras discover` must succeed
+   (its exit status is checked before its output: a listing that prints the
+   digest and then fails is no evidence) and list the referrer exactly. The
+   served manifest must hash to the referrer digest and be exactly the
+   manifest the pinned oras writes: artifact type
+   `application/vnd.cyclonedx+json`, the empty config, the document as its
+   one and only layer (media type, digest and size), the pushed image's own
+   descriptor as `subject` and the commit time as its creation. That
+   descriptor is read before anything is pushed, by oras's own parser
+   (`oras manifest fetch --oci-layout`, offline), from the OCI layout the
+   push step pulled and syft inventoried: oras verifies each listed manifest
+   against its blob, the media type must be the manifest's own, and
+   `index.json` must be, through the end of the file, exactly the
+   single-entry index crane writes (no extra, duplicate or reformatted
+   entry, and no trailing byte, line feeds included: the file is compared
+   with `cmp`, not through a command substitution, which drops trailing
+   line feeds). Structured data is never read with line counters. Anything else, an extra layer included, fails the step. oras
+   uses the registry's referrers API, or the referrers tag scheme
+   (`sha256-<hex>`) where the registry lacks it. On the OpenShift
+   integrated registry (`--delivery-registry internal`) the step writes that
+   index itself ([Integrated registry](#sbom-on-the-openshift-integrated-registry)).
+   A failed attach fails the task, so the image run never reports an image
+   without its SBOM.
+
+The normalize step also records the image's platform (`os`, `architecture`
+and `variant` from its config) in `/work/image.platform`. It reads the
+manifest and the config by digest from the pulled layout, checks each blob
+against its digest, and decodes them strictly (no repeated key, no
+`NaN`). Only lowercase letters and digits are accepted, at most 32 per
+word. The file is advisory: an image whose config names no such platform
+gets no file, and the SBOM is still produced. Only the integrated
+registry's attach needs the file, and it refuses to run without one.
+
+##### SBOM on the OpenShift integrated registry
+
+The integrated registry has no referrers API, and it stores every tagged
+manifest as an `Image` object. For an image index, each entry must name an
+`os` and an `architecture`. The referrers tag scheme index that oras writes
+has no `platform` on its entries, so the registry refuses it with HTTP 500:
+
+```text
+CreateImageStreamMapping ... Image.image.openshift.io "sha256:..." is invalid:
+[dockerImageManifests[0].architecture: Required value, dockerImageManifests[0].os: Required value]
+```
+
+oras then reports `Error response from registry: unknown: unknown error:
+map[]`, and the delivery stops as `image-push-failed`. Every OpenShift
+delivery with `internal` ended that way from #1534 until the fix for #1583.
+
+Observed on OpenShift 4.21 with the pinned crane and oras, in a scratch
+namespace:
+
+- The referrer manifest itself (empty config, `subject` set) is accepted
+  (201).
+- A manifest pushed by digest alone is served only after a tagged
+  manifest names it.
+- The same index with `"platform":{"architecture":"amd64","os":"linux"}` on
+  its entry is accepted. `oras discover`, automatic or tag scheme, then
+  lists the referrer, and the referrer and the document read back byte for
+  byte.
+
+With `--delivery-registry internal`, the installer's rewrite of the Task
+(`tools/delivery_registry.py`) therefore changes only the attach step, and
+the other modes keep the committed Task:
+
+1. `oras attach --distribution-spec v1.1-referrers-api` pushes the referrer
+   and writes no index (the flag tells oras the registry indexes referrers
+   itself). The arguments are otherwise the same, so the manifest and its
+   digest are the same.
+2. The step rebuilds the referrer's exact bytes (the same head, image
+   descriptor and tail as the read-back below) and checks that they hash to
+   the digest oras reported. It refuses an `image.platform` that is not two
+   or three plain words, or whose value read by the shell is not the whole
+   file byte for byte (`cmp`; a command substitution drops trailing line
+   feeds and NUL bytes).
+3. It pushes the OCI 1.1 referrers tag scheme index under
+   `<module>:sha256-<image hex>`: one entry, the referrer's descriptor with
+   its `artifactType`, its creation annotation, and the image's own
+   platform. It replaces any earlier index of the image, so the tag names
+   the SBOM referrer of the latest attach. Re-running the step for the same
+   image and document is idempotent (same referrer, same index). The index
+   is not merged: any other referrer listed under the same `sha256-<hex>`
+   tag (written by another tool into the delivery repository) is dropped
+   from it, and that referrer becomes undiscoverable and prunable. Only this
+   step writes referrers to the delivery namespace's repositories (Tekton
+   Chains stores signatures and attestations under its own `.sig` and
+   `.att` tags), so do not share that tag with other tools.
+4. The read-back runs unchanged: `oras discover` must list the referrer, and
+   the served manifest must be exactly the expected one.
+
+The SBOM therefore stays bound to the image as in the other modes. The
+referrer's `subject` is the image digest, its only layer is the document
+whose SHA-256 the `sbom-sha256` result carries, and any OCI 1.1 client
+discovers it from the image digest through the tag scheme. The step's log
+records the mode, for example `Indexed sha256:<referrer> under the
+referrers tag sha256-<image hex> (platform linux amd64)`. The
+`sha256-<hex>` tag shows up in the ImageStream next to `<commit>`.
+
+Alternatives considered:
+
+- **A cosign attestation in the `sha256-<digest>.att` layout.** It needs a
+  signing key in the push Task, and no pinned task image ships cosign.
+  Tekton Chains signs TaskRuns and images with its own key, which is a
+  separate concern.
+- **Skipping the attach where the registry lacks the referrers API.** It
+  would leave the integrated registry with an image whose SBOM no reader
+  can find from the digest.
+- **A separate OCI-artifact registry for SBOMs.** Supported today by
+  selecting it as the whole delivery registry (`--delivery-registry
+  external`, for example Quay or distribution with the referrers API, or
+  zot). Keeping images and SBOMs in different registries would split the
+  binding.
+
+An `external` registry that lacks the referrers API and also refuses an
+index entry without a platform (another OpenShift registry exposed through
+a Route, for example) is not supported. Select `internal` on that cluster
+instead.
+
+New results, on the task and the `ai-sdlc-maven-image` pipeline (each well
+below the 4 KiB Tekton result bound; the document itself is never a result):
+
+| Result | Value |
+|---|---|
+| `sbom` | `<registry>/<module>@sha256:<referrer manifest digest>` |
+| `sbom-sha256` | `sha256:<hex>` of the document (the referrer's layer) |
+| `sbom-components` | the number of top-level components (decimal) |
+
+`tools/tekton_ci_run.py` reports them as `sbom` (`reference`, `sha256`,
+`components`) for image runs. To read an SBOM from inside the cluster (zot
+allows anonymous reads):
+
+```bash
+oras discover --plain-http --artifact-type application/vnd.cyclonedx+json \
+  10.96.200.50:5000/rest-villains@sha256:<image digest>
+oras pull --plain-http -o . 10.96.200.50:5000/rest-villains@sha256:<referrer digest>
+```
+
+On the OpenShift integrated registry, read it through the registry's
+default route (`oc registry info --public` prints it when the route is
+exposed), as a user who may pull from the delivery namespace. The token
+goes to oras on standard input:
+
+```bash
+registry="$(oc registry info --public)"
+oc whoami -t | oras login "$registry" --username unused --password-stdin
+oras discover --artifact-type application/vnd.cyclonedx+json \
+  "$registry/ai-sdlc-production/rest-villains@sha256:<image digest>"
+oras pull -o . "$registry/ai-sdlc-production/rest-villains@sha256:<referrer digest>"
+```
+
+Measured locally on 2026-12-20 with the pinned syft over the public
+`quay.io/quarkus-super-heroes/rest-villains:java21-latest-amd64` image (a
+Quarkus 3.36 fast-jar on the UBI 10 OpenJDK 21 runtime; the layout was 185 MB):
+381 components (253 `pkg:maven`, 127 `pkg:rpm`, 1 operating system), 1.5 MB,
+about 4 s and 52 MB of memory; two runs gave identical bytes and the document
+passes `cyclonedx validate --input-version v1_5`. Without the file catalogers
+off, the same image gives 6216 components (5835 of them files) and 3.9 MB.
+
+##### Maven coordinates
+
+syft takes a jar's groupId from its `META-INF/maven/**/pom.properties`. A jar
+built without one (every OpenTelemetry and gRPC jar, for example) gets a
+guessed groupId: on `otel-example-quarkus`, 41 of 233 jars came out wrong, so
+purl-matching consumers (Ortelius, OSV) missed their advisories (#1541).
+Quarkus names every fast-jar library `lib/main/<groupId>.<artifactId>-<version>.jar`
+(`lib/boot` alike), and that name carries the real groupId. The `normalize`
+step's program (`tools/sbom_quarkus_coordinates.py`) works on the decoded
+JSON, so every spelling of the same document (escapes, whitespace) gets the
+same decision:
+
+- It touches only components syft's `java-archive-cataloger` found at exactly
+  one `/deployments/lib/{main,boot}/*.jar` path, outside any other archive,
+  with no `group` and no `pom.properties` evidence (no
+  `syft:metadata:-:groupID` or `syft:metadata:-:artifactID` property), and
+  whose properties are all exactly `{"name": string, "value": string}`.
+  Anything it does not recognize is left as syft wrote it, never rewritten.
+- When the file name is exactly `<group>.<name>-<version>.jar` with syft's own
+  name and version, the name holds no dot, `<name>-<version>` has exactly one
+  `-<digit>` boundary, and the purl is `pkg:maven/<x>/<name>@<version>` with
+  no qualifier, it writes `group` and the purl
+  `pkg:maven/<group>/<name>@<version>` and records the property
+  `ai-sdlc:maven:coordinates=quarkus-fast-jar-filename`.
+- Otherwise it leaves the component as syft wrote it and records
+  `ai-sdlc:maven:coordinates=syft-inferred`: the groupId is syft's guess.
+
+Deterministic and offline: no lookup, an image the catalog already pins, the
+same bytes for the same input. The file name comes from the same build output as `pom.properties`,
+which syft already trusts. A build that can rename a jar in `lib/main` can
+also write a `pom.properties`, so the name is no weaker evidence than what syft
+reads. The property records which source set the coordinates, so a consumer
+can tell a file-name coordinate from a `pom.properties` one. It was chosen over syft's Maven Central lookup by SHA-1
+(`SYFT_JAVA_USE_NETWORK`), which needs egress the pod does not have, and over
+a build-side SBOM, which describes the Maven build rather than the delivered
+image and would need merging with the image's RPMs. On a local rest-villains
+fast-jar (234 jars, pinned syft, 2026-12-20): of 250 top-level jar packages,
+201 carry `pom.properties` and are untouched, 45 get their coordinates from the
+file name (33 of them had a wrong groupId, every OpenTelemetry and gRPC jar
+among them), and 4 stay `syft-inferred`; the 8 packages nested in other jars
+pass through. The normalize step ran in the pinned Python image as UID 65532
+with a read-only root filesystem.
+
+Limits of this slice:
+
+- A `syft-inferred` component may still carry a wrong purl: a file name that
+  splits two ways (`opentelemetry-micrometer-1.5-2.28.1-alpha.jar`: syft reads
+  version `1.5-2.28.1-alpha`), a dotted artifactId (`org.osgi.util.function`),
+  or a name syft took from the manifest rather than the file. `bom-ref` and
+  `cpe` keep syft's guess; `dependencies` refers to `bom-ref`, so it stays
+  consistent.
+- The canonical output escapes every non-ASCII character (`\uXXXX`) and does
+  not keep syft's own escaping of `<`, `>` and `&`. The document is the same
+  JSON, not the same bytes as syft's.
+- syft reads `pom.properties`: a shaded or relocated jar without it outside
+  `lib/main` or `lib/boot` gets a heuristic purl or none, and the
+  Quarkus-generated jars are not packages.
+  The document has no Maven scopes or dependency edges.
+- The OpenShift integrated registry (`--delivery-registry internal`) keeps
+  the referrer only through the `sha256-<image hex>` index tag. Image
+  pruning (`oc adm prune images`) keeps what a tag names, so deleting that
+  tag, or the image's `<commit>` tag, makes the referrer prunable.
+  The internal-mode attach was checked against a live 4.21 registry in a
+  scratch namespace (the rendered step run verbatim in the pinned oras
+  image, then run again). It has not yet run as part of a full delivery.
+- zot runs with `gc: true`. A referrer whose subject is a tagged image is kept;
+  deleting the image's tag lets garbage collection remove both.
+- The SBOM's OS findings describe the pinned base (`delivery.baseImage`),
+  which an application change cannot fix.
+
+- The image tag is pushed before the SBOM exists. If the pull, syft or the
+  attach fails afterwards, the run fails (the delivery controller and the
+  production role never use the image), but the registry keeps serving
+  `<module>:<commit>` without a referrer. Readers outside the delivery flow
+  must not take a tagged image as inventoried; the controller's SBOM check at
+  release (a later slice of #1533) is what enforces it for deliveries.
+
+##### Re-deliver a merge stopped at image-push-failed
+
+The delivery controller records one run per (merge, module), and
+`image-push-failed` is final: the controller never retries the run or
+re-enqueues the merge ([Delivery controller](delivery-controller.md#what-it-does)).
+The runtime has no command that delivers an already-merged commit again.
+The supported path:
+
+1. Install the fixed catalog (`./install.sh local ... --tekton-ci`, or
+   `openshift up`) while no `ai-sdlc-maven-image` run is pending (see
+   Rollout below).
+2. Merge a new change of the module through the normal flow, within
+   `delivery.windowHours` of its merge. The controller builds the merge
+   commit, so the earlier fix is delivered with it. The change must touch a
+   path of the module (its `paths` globs); a change that matches no module
+   path selects every module.
+
+A pipeline run started by hand (`tools/tekton_ci_run.py`) pushes and attaches
+an image but does not update production: only the controller patches the
+Deployment, and it patches only images it built for a recorded merge.
+
+Rollout: `commit-time` is a new required parameter of `oci-image-append`, fed
+by the new `source-checkout` result. Reinstall the catalog
+(`./install.sh local ... --tekton-ci`); the delivery controller needs no
+change because it creates runs of the pipeline, whose parameters did not
+change, and it ignores results it does not know. A PipelineRun keeps the
+pipeline specification it resolved when it started, but Tekton resolves the
+`oci-image-append` Task when it creates the image TaskRun. A run that had not
+reached its image task before the reinstall therefore runs the new Task
+without `commit-time` and fails parameter validation: nothing is pushed, and
+its delivery fails at the image build. A run whose image TaskRun already
+existed finishes with the old Task and attaches no SBOM. Reinstall while no
+`ai-sdlc-maven-image` run is pending
+(`kubectl -n ai-sdlc-ci get pipelineruns -l ai-sdlc.io/pipeline=ai-sdlc-maven-image`),
+or deliver again after the reinstall.
+
 **`source-checkout`** accepts `repository` (`owner/name`) and `revision`. The
 revision must be a full lowercase 40-character SHA; branch names and short
 SHAs are refused before any network access. It fetches exactly that commit
-with depth 1, checks it out detached, verifies `HEAD` and publishes `commit`.
+with depth 1, checks it out detached, verifies `HEAD` and publishes `commit`
+and `commit-time` (the committer time in seconds since the epoch, the delivery
+SBOM's timestamp).
 A pull-request head is fetchable by SHA even from a fork. Public repositories
 only: no credential is mounted.
 
@@ -341,6 +717,223 @@ Packages are names only (at most 16; no URLs, paths, versions or shell syntax):
 old and new versions (or `resolutionChanged` when only the resolved URL or
 integrity changed), the diff size and its SHA-256; the full diff and lockfile are
 written under `npm-lock-update/` in the run's source workspace.
+
+**`maven-update`** is the deterministic Maven update
+([#1570](https://github.com/os-santiago/ai-sdlc/issues/1570) stage 2), the
+Maven analogue of `npm-lock-update`. Its `plan` parameter is the JSON object
+of an intake issue's `ai-sdlc-maven-update` marker
+([deterministic Maven update](../architecture/vulnerability-intake.md#deterministic-maven-update)),
+exactly in canonical form, and it must name the `module` parameter.
+
+1. The `edit` step runs `tools/maven_update.py`, embedded byte for byte in the
+   Task (a test keeps the copy identical). It has no network and runs no
+   repository code. It applies exactly the planned edits to `<module>/pom.xml`
+   and writes the editor result and the unified diff under `maven-update/` in
+   the run's source workspace, outside the checkout. A refusal records its
+   stable code (`maven_update.REFUSALS`), and Maven does not run. The edit
+   step also writes its result to a small volume that only the edit and
+   summarize steps mount, and the summary reads that copy, so the Maven step,
+   which runs repository code, cannot change what the summary reports about
+   the edit.
+2. The egress gate runs, then `mvn -B verify` in the module. Tests run and are
+   never ignored, so Maven's exit code is the verdict. The catalog services
+   start as sidecars, as for `maven-dependencies`. Maven resolves only through
+   the repository manager's consumer settings (the `ai-sdlc-maven-settings`
+   ConfigMap, bound as a workspace) into a private local repository in the
+   pod. The repository's shared cache is mounted read-only as a
+   local-repository tail, so no shared cache is ever written. `.mvn` is pinned
+   to the checkout root. Maven arguments are an allowlist: the only accepted
+   arguments are the catalog's Surefire/Failsafe split (`-Dtest=!*IT` with
+   `-Dsurefire.failIfNoSpecifiedTests=false` and
+   `-Dfailsafe.failIfNoSpecifiedTests=false`), each at most once, under which
+   every test still runs. Every token of the root `.mvn/maven.config` is refused when it
+   changes settings, the POM, the reactor (`-N`, `-pl`, `-rf`, `-am`, `-amd`),
+   profiles (`-P`), offline mode, failure handling (`--fail-never`, `-fn`,
+   `--fail-at-end`) or the local repository, or when it ignores, skips,
+   selects or reruns tests (including `-Dgroups`, `-DexcludedGroups`, test
+   include and exclude files, JUnit 5 engine filters and
+   `rerunFailingTestsCount`) or loads Maven extensions
+   (`-Dmaven.ext.class.path`). Every token of `.mvn/jvm.config` is checked
+   against the same property set. Every token of both files must also be
+   plain: letters, digits and `. _ : / = + , @ % -` only. Maven 3.9 strips
+   quotes from `maven.config` entries (`"--fail-never"` works) and the `mvn`
+   script evaluates `jvm.config` in the shell, so quotes, escapes, expansions
+   and globs could otherwise hide a refused switch. Each config must be a
+   regular file of at most 64 KiB, not a symbolic link. A root
+   `.mvn/extensions.xml` is refused: core extensions load Maven code before
+   the build, and the catalog uses none. Other repository code (the POM's
+   plugins and the tests) runs under the base-head trust. A `"browser": true` module runs
+   `ai-sdlc-maven-update-browser`, whose maven step uses the Playwright Java
+   image, so its UI tests have Chromium.
+3. The summary carries `applied`, `refusal` and `reason`, the applied `edits`,
+   `diffBytes` (a bounded integer) and `diffSHA256`, `mavenExitCode` (null
+   when the edit was refused), test counts over the module and the reactor
+   modules below it, up to 10 failing test names, up to 5 compiler errors and
+   `missingDependencies`. Edit values are published whole or dropped, never
+   cut. It is trimmed to the termination message share
+   of the pod's eight containers (`truncated`). `reportsTruncated` is set when
+   the report scan is incomplete: more than 500 reports, more than 20000
+   visited directories, or a report without a countable `<testsuite>` header
+   in its first 4 MiB. The scan follows no symbolic links and skips `.git`
+   and `node_modules`, and it has no depth limit.
+
+The summary and the files under `maven-update/` are evidence, not the
+candidate. They come from a pod that ran repository code, so factory routing
+(stage 3) must re-create the candidate from the marker with the trusted editor
+and require that its `diffSHA256` equals the run's, and it must never use
+`maven-update/` outputs written after the maven step.
+
+The task holds no credential and publishes nothing. The candidate reaches
+GitHub only through the factory's verification, review and publication path
+(stage 3). The pods carry `ai-sdlc.io/ci-egress: repository-manager`, so the
+pipeline needs a repository manager (`--repository-manager nexus` or
+`--repository-manager-url`). An external manager that requires a reader
+credential cannot serve it, because no credential is mounted. Admission admits
+the pipeline only for cluster administrators until factory routing adds its
+own identity. `tools/tekton_ci_run.py` runs it only on the current base-branch
+head, for a catalog module, and only when the settings ConfigMap exists. That
+base-head check is client-side only, so factory routing must enforce it
+server-side or in the controller. A run passes only when `applied` is true,
+`mavenExitCode` is 0, at least one report and one test were counted, there are
+no failures or errors, and the report scan is complete (`reportsTruncated` is
+false). A trimmed `edits` echo does not fail a run, because `diffSHA256` binds
+the edits. The verdict covers
+the tests the build runs. A POM that sets `skipTests` or a test filter in its
+own build configuration is reviewed repository code that the task does not
+detect, so one module's reports can still pass a run in which another module
+skipped its tests.
+
+**`maven-dependency-disposition`** is the trusted producer of a module's
+dependency listing for no-change vulnerability dispositions
+([#1732](https://github.com/os-santiago/ai-sdlc/issues/1732) stage 2). Its
+`issue` parameter is the issue body that names the advisory (at most 16384
+characters); the advisory must name the `module` parameter.
+
+1. The egress gate runs, then the `maven` step runs
+   `maven-help-plugin:3.6.0:effective-pom`, `maven-dependency-plugin:3.8.1:list`
+   and `:tree` in the module in one Maven run, with `-N`. One run builds the
+   project model once, so the three goals share one set of active profiles
+   (separate runs could activate a profile differently, by a property or a
+   file, and hide its configuration from the effective POM); list and tree
+   append to one file, which the step splits byte for byte. Before it, a
+   baseline run of the list goal gets none of the overrides: they are inputs
+   of profile activation too (a profile activated by `!mdep.skip` is active
+   in every plain build and inactive in the overridden run). With no
+   `outputFile` the plugin logs the listing; the step keeps exactly the
+   `[INFO]` lines between the goal line and Maven's next separator, leaves
+   out `[WARNING]` lines (a relocation notice; a dropped line only makes the
+   comparison refuse), and any other line there, or no separator, is exit
+   3. The log must hold exactly one listing header. The baseline first runs `maven-help-plugin:3.6.0:all-profiles`, whose
+   block (up to the next goal) is kept for the profile check. Every goal parameter a pom property
+   could set is given on the command line, which wins over properties: at its
+   default or empty, and the tree's `scope` as `test`, the widest filter
+   (`maven-plugin-parameters.json` in the disposition fixtures lists them from
+   the plugins' descriptors, and a test compares). It resolves through
+   the repository manager's consumer settings into a private local
+   repository, with the shared cache as a read-only tail, and `.mvn` pinned to
+   the checkout root. The private repository comes from a generated global
+   settings file (`-gs`), not a property, and consumer settings that name
+   their own `<localRepository>` are refused. Maven runs under `env -i` with
+   only `PATH`, `HOME`, `JAVA_HOME`, `MAVEN_OPTS`, `MAVEN_BASEDIR`,
+   `MAVEN_SKIP_RC` and `LANG`; the two tail properties are the only `-D`
+   both runs share. Listing integrity:
+   - **One module per run.** A `pom.xml` that declares `<modules>` or
+     `<subprojects>` (anywhere, even in a profile or a comment) is refused,
+     and each goal's log must show it ran for exactly one project.
+   - **Atomic write.** The outputs go to temporary names. Only after both
+     Maven runs exited 0 are the files renamed, and a sentinel with the five
+     SHA-256 digests is written last.
+   - **Missing, empty or partial.** A goal that exits 0 without writing its
+     file, or writes an empty one, fails the step (exit 3).
+   - **Bounds.** 900 seconds for the baseline run and 1800 for the main run
+     (exit 124 or 137), and 4 MiB of log each (exit 141).
+   - **`.mvn`.** A build run elsewhere reads the `.mvn` nearest to where it
+     starts: the module (`cd module && mvn`), a directory above it, or an
+     aggregator anywhere that lists the module (`cd build && mvn` with
+     `<module>../svc</module>`). So every `.mvn` of the checkout is checked,
+     found case-insensitively (`.MVN` is `.mvn` on a case-insensitive file
+     system) and never through a symbolic link; a name that only case-folds
+     to `.mvn`, `maven.config`, `jvm.config` or `extensions.xml` is refused.
+     Every token of its
+     `maven.config` and `jvm.config` is checked against an allowlist (batch
+     mode, transfer-progress, error and version output, thread counts; heap,
+     stack and boolean `-XX` flags, `--add-opens`/`--add-exports`, encoding
+     and locale). Anything else (`-P`, `-D`, filters) is refused, as are
+     `extensions.xml` and a `.mvn` that is a symbolic link or a file. A wrapper-only
+     `.mvn`, as in each quarkus-super-heroes service, passes.
+   - **One listing header.** Maven logs a dependency POM's relocation
+     message verbatim, so a line break in it could forge a listing block in
+     the baseline log. The plugin always logs its own header, so a log with
+     more than one is exit 3.
+   The step's exit code is the resolver's: 2 for a refused input, 3 for an
+   integrity failure, otherwise Maven's or the time bound's.
+2. The `decide` step runs no repository code and opens no connection. The
+   pod's egress label allows the repository manager to every step, so that
+   is a property of the step's code, not of the network policy. It runs
+   after the maven step has ended, in the pinned Python image, with
+   `tools/vuln_disposition.py` embedded byte for byte (a test keeps the copy
+   identical). It hands the check the listing, the tree, the effective POM,
+   the baseline listing and the reported profiles only when the maven step
+   exited 0 and the sentinel names their exact
+   digests, computed over each whole file even when it is over its bound. The check then refuses:
+   - a missing or empty listing or effective POM (`resolution-failed`);
+   - a listing without its final newline, or a tree of the same run that
+     resolved other artifacts (`resolution-incomplete`). The tree is the
+     independent count that detects a listing cut at a line boundary;
+   - an effective POM that configures a list or tree parameter of
+     `maven-dependency-plugin` anywhere, including `pluginManagement` and an
+     inherited parent (`resolution-narrowed`): a plugin `<configuration>`
+     wins over the command line and narrows both goals alike;
+   - an effective POM that is malformed or belongs to another project
+     (`resolution-malformed`);
+   - a baseline listing that resolved other artifacts than the overridden
+     run (`resolution-drift`);
+   - a profile of the module or any parent activated by `jdk`, `os`, `file`,
+     an `env.*` property, a property with a dot or an underscore (every JVM
+     and Maven system property), or a property the task passes
+     (`resolution-profile-conditional`). The check reads the module's POM
+     and each parent where Maven did (the checkout, the private local
+     repository, then the cache), and the profile ids must be exactly those
+     `all-profiles` reported (`resolution-malformed` otherwise).
+     `activeByDefault` and plain property names such as `native` stay
+     allowed.
+   Every failure is `undetermined`, never `not_affected`. A disposition holds
+   for the default-profile build: a production build with `-P` or with a
+   profile's property set is out of scope, and the record lists those
+   profiles (`resolution.profiles`). Profiles of imported BOMs and of
+   dependency POMs are neither walked nor listed: Maven evaluates them with
+   the task image's JDK and OS, so one that changes a version by JDK or OS
+   can resolve differently in a production build on another JDK or OS, and
+   `not_affected` then holds only for the task's resolution.
+
+   The step writes these under `dependency-disposition/` in the source
+   workspace, outside the checkout:
+   - `disposition.json`, the record;
+   - `comment.md` and `vex.json`, only for `not_affected`;
+   - `dependency-list.txt`, `dependency-tree.txt`, `effective-pom.xml`,
+     `dependency-baseline.txt` and `maven-profiles.txt`;
+   - `summary.json`.
+
+The summary carries `outcome`, `justification`, `reason`, `mavenExitCode`,
+`listingVerified`, `listingArtifacts`, `listingSHA256`, `treeArtifacts`,
+`recordSHA256` (the SHA-256 of `disposition.json`), `comment` and `vex`. It
+also carries `outcome: null` with `reason: no-advisory` when the issue names
+no advisory, and `check-refused`, `issue-too-large` or `check-error` when the
+check could not run. The task holds no credential and publishes nothing.
+Admission admits the pipeline only for cluster administrators until factory
+routing (stage 3) adds its own identity, and bounds the issue body, the
+revision and the timestamp. `tools/tekton_ci_run.py` runs it only on the
+current base-branch head, for a catalog module, and only when the settings
+ConfigMap exists. A run passes only with Maven's exit code 0, a verified
+listing and a decided outcome (`not_affected` or `affected`).
+
+Parent POMs and imported BOMs come from the repository manager and are
+trusted as its content; their plugin configuration is in the effective POM
+and checked. Build extensions (`<extensions>`, and plugins with
+`<extensions>true</extensions>` such as every Quarkus module's) run in the
+Maven process, as in `maven-update`, and are trusted with the reviewed base
+revision: code there could write the outputs itself, which no configuration
+check rules out.
 
 **`dependency-audit`** reports known vulnerabilities of one npm lockfile or
 one Maven module (target must be a catalog npm directory or module). Neither
@@ -650,7 +1243,9 @@ code, so the build and test phases are equally untrusted; they run only in
   cluster Services, other pods or the host network. `maven-build-test` has no
   network at all. `oci-image-append` alone carries `ai-sdlc.io/ci-egress:
   registry` (`ai-sdlc-ci-registry`): TCP 5000 to the delivery registry pods
-  and nothing else, not even DNS.
+  and nothing else, not even DNS. `maven-dependency-overlay`, `maven-update`
+  and `maven-dependency-disposition` carry `ai-sdlc.io/ci-egress: repository-manager`
+  (`ai-sdlc-ci-repository-manager`): the repository manager only.
 
 **Remaining exposure, until the proxy exists:** `maven-dependencies` executes
 the base branch's build plugins and tests with public HTTPS egress. That code
@@ -717,6 +1312,26 @@ per service directory. Its upstream workflow `simple-build-test.yml` runs
      --revision "$sha" --directory ui-super-heroes/src/main/webui --mode audit-fix --wait 1800
    ```
 
+6. Apply an intake issue's deterministic Maven update to the base-branch head
+   and verify it (cluster administrators, with a repository manager). Pass
+   the issue body, or the marker's JSON object with `--plan`:
+
+   ```bash
+   gh issue view 42 -R OWNER/REPO --json body -q .body > /tmp/issue.md
+   python3 tools/tekton_ci_run.py maven-update --cluster ai-sdlc --project $P \
+     --marker-file /tmp/issue.md --wait 3600
+   ```
+
+7. Decide a dependency advisory against a module's dependency listing on the
+   base-branch head (cluster administrators, with a repository manager). The
+   issue body names the advisory and its module:
+
+   ```bash
+   gh issue view 124 -R OWNER/REPO --json body -q .body > /tmp/issue.md
+   python3 tools/tekton_ci_run.py maven-dependency-disposition --cluster ai-sdlc \
+     --project $P --issue-file /tmp/issue.md --wait 3600
+   ```
+
 The tool validates every input before cluster access, checks the cluster's
 ownership record, creates a PipelineRun that references the installed
 pipeline, and with `--wait` prints the outcome and exits nonzero on failure.
@@ -733,6 +1348,11 @@ Logs: `kubectl -n ai-sdlc-ci logs <pipelinerun>-build-test-pod -c step-maven`.
 | rest-fights | pending | mongodb, kafka | Needs MongoDB and Kafka sidecars. |
 | grpc-locations | pending | mariadb | Needs a MariaDB sidecar. |
 | ui-super-heroes | pending | none | Quinoa downloads Node.js/npm; tests need a browser. |
+
+`projects/otel-example-quarkus.json` catalogs `os-santiago/otel-example-quarkus`,
+a single-module repository: its one module is the root, `.` (`supported`,
+services `none`; H2 in memory and the OpenTelemetry SDK disabled in tests),
+reviewed from the repository files and not yet run on a cluster.
 
 Both supported modules set `"browser": true` and use `-Dtest=!*IT`, so
 Surefire runs every unit test including `UIResourceTests`, and Failsafe its

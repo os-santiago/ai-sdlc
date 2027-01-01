@@ -55,6 +55,11 @@ const (
 	requestTimeout        = 25 * time.Second
 )
 
+// RequestTimeout is the longest one forge write of this writer takes (its
+// client timeout). store.FeedbackSendWindow must exceed it plus the outcome
+// record's bound (mergeflow.SupersessionFinishTimeout), issue #1761.
+const RequestTimeout = requestTimeout
+
 func New(credential forge.Credential) (*Writer, error) {
 	if !project.Supported(credential.Repository) {
 		return nil, ErrMerge
@@ -103,6 +108,12 @@ func PlanMerge(e mergegate.Expected, issue int) (Plan, error) {
 		if !workspacebundle.ValidSourceSHA(sha) {
 			return Plan{}, ErrMerge
 		}
+	}
+	// A head with recorded rounds (several commits on the base) merges the
+	// same way: the merge commit's parents are the base and the head, so
+	// only the lineage's shape is checked here; the gate verified it.
+	if _, ok := e.Parents(); !ok {
+		return Plan{}, ErrMerge
 	}
 	title := "fix(ai-sdlc): integrate issue #" + strconv.Itoa(issue) + " [skip release]"
 	value := struct {

@@ -25,10 +25,21 @@ import (
 type laneSource struct {
 	issues map[int]forge.Issue
 	main   string
+	events map[int]int64
+	// The authorship reads (AuthorshipSource): by default the issue's REST
+	// author wrote the body, never edited, and the label event is now.
+	// authorship edits the facts of an issue; authFail and labelFail fail
+	// its reads; reads counts the GraphQL reads.
+	authorship map[int]func(*forge.Authorship)
+	authFail   map[int]error
+	labelFail  map[int]error
+	labelType  map[int]string
+	reads      int
 }
 
 func newLaneSource(numbers ...int) *laneSource {
-	s := &laneSource{issues: map[int]forge.Issue{}, main: strings.Repeat("a", 40)}
+	s := &laneSource{issues: map[int]forge.Issue{}, main: strings.Repeat("a", 40), events: map[int]int64{},
+		authorship: map[int]func(*forge.Authorship){}, authFail: map[int]error{}, labelFail: map[int]error{}, labelType: map[int]string{}}
 	for _, n := range numbers {
 		s.issues[n] = forge.Issue{ID: int64(1000 + n), Number: n, Title: fmt.Sprintf("feat: lane fixture %d", n), Body: "Fixture body", State: "open",
 			User: forge.Actor{ID: 42, Login: "fixture"}, Labels: []forge.Label{{Name: "ready"}}, UpdatedAt: time.Now().UTC()}
@@ -49,9 +60,34 @@ func (s *laneSource) Issues(ctx context.Context, since time.Time, page int) ([]f
 }
 func (s *laneSource) Issue(ctx context.Context, n int) (forge.Issue, error) { return s.issues[n], nil }
 func (s *laneSource) LabelActor(ctx context.Context, n int, label string) (forge.Actor, int64, error) {
+	if event, ok := s.events[n]; ok {
+		return forge.Actor{ID: 42, Login: "fixture"}, event, nil
+	}
 	return forge.Actor{ID: 42, Login: "fixture"}, 9, nil
 }
 func (s *laneSource) BaseSHA(context.Context, string) (string, error) { return s.main, nil }
+func (s *laneSource) LabelEvent(ctx context.Context, n int, id int64, label string, actor int64) (forge.LabelEvent, error) {
+	if err := s.labelFail[n]; err != nil {
+		return forge.LabelEvent{}, err
+	}
+	kind := "User"
+	if t, ok := s.labelType[n]; ok {
+		kind = t
+	}
+	return forge.LabelEvent{ID: id, Event: "labeled", Actor: forge.Actor{ID: actor, Login: "fixture"}, Label: forge.Label{Name: label}, CreatedAt: time.Now().UTC(), ActorType: kind}, nil
+}
+func (s *laneSource) Authorship(ctx context.Context, n int) (forge.Authorship, error) {
+	s.reads++
+	if err := s.authFail[n]; err != nil {
+		return forge.Authorship{}, err
+	}
+	issue := s.issues[n]
+	a := forge.Authorship{Number: n, DatabaseID: issue.ID, Body: issue.Body, UpdatedAt: issue.UpdatedAt, Author: &forge.Account{Type: "User", DatabaseID: issue.User.ID}}
+	if edit := s.authorship[n]; edit != nil {
+		edit(&a)
+	}
+	return a, nil
+}
 
 type laneFixture struct {
 	fixture
@@ -61,10 +97,20 @@ type laneFixture struct {
 func laneSetup(t *testing.T, numbers ...int) laneFixture {
 	t.Helper()
 	f := setup(t)
-	if _, err := f.admin.Pool.Exec(`TRUNCATE intake_lane_holds, planning_heads, admissions, plans, work_items, execution_requests, verification_requests, review_runs, external_review_rounds, review_repair_handoffs, verification_repair_handoffs, execution_repairs,
- publication_requests, publication_effects, published_records, merge_requests, merge_effects, delivery_runs CASCADE`); err != nil {
+	truncate := func() error {
+		_, err := f.admin.Pool.Exec(`TRUNCATE intake_lane_holds, planning_heads, admissions, plans, work_items, execution_requests, verification_requests, review_runs, external_review_rounds, review_repair_handoffs, verification_repair_handoffs, execution_repairs,
+ publication_requests, publication_effects, published_records, merge_requests, merge_effects, delivery_runs CASCADE`)
+		return err
+	}
+	if err := truncate(); err != nil {
 		t.Fatal(err)
 	}
+	// An active lane left by a test would hold the issues of later tests.
+	t.Cleanup(func() {
+		if err := truncate(); err != nil {
+			t.Error(err)
+		}
+	})
 	s := newLaneSource(numbers...)
 	f.poller.Source = s
 	return laneFixture{fixture: f, lanes: s}
@@ -231,7 +277,10 @@ func (f laneFixture) scan(t *testing.T) ScanResult {
 	return result
 }
 
-// recorded returns the base SHA of issue's newest intake revision, or "".
+// recorded returns the base SHA of issue's newest intake revision, or ""
+// when there is none or it is admission-only (issue #1355): planning never
+// dispatches an admission-only revision, so the issue is not recorded for
+// work.
 func (f laneFixture) recorded(t *testing.T, issue int) string {
 	t.Helper()
 	var raw []byte
@@ -246,7 +295,41 @@ func (f laneFixture) recorded(t *testing.T, issue int) string {
 	if err := json.Unmarshal(raw, &s); err != nil {
 		t.Fatal(err)
 	}
+	if s.AdmissionOnly {
+		return ""
+	}
 	return s.BaseSHA
+}
+
+// admissionOnly returns issue's newest intake revision when it is
+// admission-only (issue #1355), and whether it is.
+func (f laneFixture) admissionOnly(t *testing.T, issue int) (Snapshot, bool) {
+	t.Helper()
+	var raw []byte
+	err := f.admin.Pool.QueryRow(`SELECT r.payload FROM intake_heads h JOIN intake_revisions r ON r.repository=h.repository AND r.issue_number=h.issue_number AND r.generation=h.generation WHERE h.repository=$1 AND h.issue_number=$2`, f.poller.Config.Repository, issue).Scan(&raw)
+	if err == sql.ErrNoRows {
+		return Snapshot{}, false
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	var s Snapshot
+	if err := json.Unmarshal(raw, &s); err != nil {
+		t.Fatal(err)
+	}
+	return s, s.AdmissionOnly
+}
+
+// dispatchCounts counts the intake revisions and admission hand-offs that
+// planning may dispatch: every one but the admission-only ones.
+func (f laneFixture) dispatchCounts(t *testing.T) (int, int) {
+	t.Helper()
+	var records, events int
+	if err := f.admin.Pool.QueryRow(`SELECT (SELECT count(*) FROM intake_revisions WHERE convert_from(payload,'UTF8')::jsonb->>'admissionOnly' IS DISTINCT FROM 'true'),
+ (SELECT count(*) FROM authorized_outbox WHERE producer='intake' AND convert_from(payload,'UTF8')::jsonb->>'admissionOnly' IS DISTINCT FROM 'true')`).Scan(&records, &events); err != nil {
+		t.Fatal(err)
+	}
+	return records, events
 }
 
 // hold returns issue's active hold blocker, or 0.
@@ -267,14 +350,18 @@ func TestSecondIssueHeldUntilFirstLaneIsTerminalThenRecordedFromCurrentMain(t *t
 	f := laneSetup(t, 64, 65)
 	repo := f.poller.Config.Repository
 	first := f.scan(t)
-	if first.Recorded != 1 || len(first.Holds) != 1 || first.Holds[0] != (Hold{Issue: 65, Blocker: 64, Fresh: true}) || first.Held != 1 {
+	if first.Recorded != 1 || len(first.Holds) != 1 || first.Holds[0] != (Hold{Issue: 65, Blocker: 64, Reason: store.LaneHoldReason, Fresh: true}) || first.Held != 1 {
 		t.Fatalf("first scan %+v", first)
 	}
 	if f.recorded(t, 64) != strings.Repeat("a", 40) || f.recorded(t, 65) != "" || f.hold(t, 65) != 64 {
 		t.Fatal("the second issue was recorded while the first lane was in admission")
 	}
-	if records, events := f.counts(t); records != 1 || events != 1 {
+	if records, events := f.dispatchCounts(t); records != 1 || events != 1 {
 		t.Fatal("a held issue emitted work", records, events)
+	}
+	// The held issue is recorded for admission only (issue #1355), once.
+	if _, queued := f.admissionOnly(t, 65); !queued || len(first.Queued) != 1 || first.Queued[0] != 65 {
+		t.Fatalf("the held issue was not recorded for admission %+v", first)
 	}
 	// Planned and generating: still held, and the hold is not new.
 	item := f.workItem(t, repo, 64, "running", 0)
@@ -856,5 +943,62 @@ func TestRecordedWithdrawalEndsAwaitingMerge(t *testing.T) {
 	// The scan records 270's withdrawal first (creation order), then 271.
 	if result := f.scan(t); result.Recorded != 2 || f.recorded(t, 271) == "" || f.hold(t, 271) != 0 {
 		t.Fatalf("scan after the withdrawal %+v", result)
+	}
+}
+
+// Issue #1286: the trigger label removed and added again between two scans
+// is a new labeled event on an unchanged, labeled issue. It is a new
+// authorization, recorded (or held behind another issue's active lane)
+// exactly as after a re-label with a scan in between; repeating the scan
+// with the same event records nothing more.
+func TestQuickRelabelBetweenScansIsANewAuthorization(t *testing.T) {
+	for _, slow := range []bool{false, true} {
+		for _, busy := range []bool{false, true} {
+			name := map[bool]string{false: "quick", true: "slow"}[slow] + map[bool]string{false: "-free", true: "-busy"}[busy]
+			t.Run(name, func(t *testing.T) {
+				f := laneSetup(t, 280)
+				repo := f.poller.Config.Repository
+				if result := f.scan(t); result.Recorded != 1 {
+					t.Fatalf("first scan %+v", result)
+				}
+				_, _, generation := f.head(t, 280)
+				// 280's generation stopped and failed an hour ago.
+				item := f.workItem(t, repo, 280, "failed", 60)
+				f.execution(t, repo, item, "stopped", 60)
+				f.exec(t, `UPDATE execution_requests SET claim_until=clock_timestamp()-interval '1 hour'`)
+				if busy {
+					// Another issue's generation is queued: its lane is active.
+					other := f.workItem(t, repo, 281, "running", 0)
+					f.execution(t, repo, other, "queued", 0)
+				}
+				issue := f.lanes.issues[280]
+				if slow {
+					issue.Labels = nil
+					f.lanes.issues[280] = issue
+					f.lanes.events[280] = 10
+					if result := f.scan(t); result.Recorded != 1 {
+						t.Fatalf("withdrawal scan %+v", result)
+					}
+					issue.Labels = []forge.Label{{Name: "ready"}}
+					f.lanes.issues[280] = issue
+				} else {
+					generation-- // no withdrawal recorded in between
+				}
+				f.lanes.events[280] = 11
+				for range 2 {
+					result := f.scan(t)
+					_, _, now := f.head(t, 280)
+					if busy {
+						if result.Recorded != 0 || len(result.Holds) != 1 || result.Holds[0].Issue != 280 || result.Holds[0].Blocker != 281 || f.hold(t, 280) != 281 {
+							t.Fatalf("re-label not held %+v", result)
+						}
+						continue
+					}
+					if now != generation+2 || f.hold(t, 280) != 0 {
+						t.Fatalf("re-label not recorded once %+v: generation %d", result, now)
+					}
+				}
+			})
+		}
 	}
 }

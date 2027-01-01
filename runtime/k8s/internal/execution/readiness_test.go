@@ -117,6 +117,26 @@ func TestExecutionReadinessRejectsChangedDurableProof(t *testing.T) {
 	}
 }
 
+// A mixed fleet can bind a command to an admission-only revision (recorded
+// while the intake held the issue, issue #1355): it is never dispatched, so
+// evidence that describes one refuses the claim too (issue #1384 — defence
+// in depth; its content key already differs from a dispatchable revision's).
+func TestExecutionReadinessRejectsAnAdmissionOnlySnapshot(t *testing.T) {
+	f := newFixture(t)
+	snapshot := f.Snapshot(1, true)
+	snapshot.AdmissionOnly = true
+	f.seedReadinessSnapshot(t, snapshot)
+	if _, err := f.accept(f.envelope(t, f.command)); err != nil {
+		t.Fatal(err)
+	}
+	if claim, err := Claim(context.Background(), f.db, f.readyPolicy, f.command.ID()); err == nil || claim.Token != "" {
+		t.Fatal("an admission-only snapshot authorized execution")
+	}
+	if f.Count(t, `SELECT count(*) FROM execution_requests WHERE state='queued'`) != 1 {
+		t.Fatal("a refused claim advanced or retired the request")
+	}
+}
+
 func TestExecutionReadinessBindsCommandAndCurrentConfiguration(t *testing.T) {
 	for _, which := range []string{"source", "admission", "issue", "configuration"} {
 		t.Run(which, func(t *testing.T) {

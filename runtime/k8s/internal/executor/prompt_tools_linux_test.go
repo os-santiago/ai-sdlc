@@ -95,7 +95,7 @@ func TestToolPromptPlansRealisticCIRuns(t *testing.T) {
 
 // With at least two CI runs and no toolchain, the generator runs a CI tool
 // as soon as a first complete edit exists; with one run it keeps that run
-// for the complete change. Either way a fixed step notice names the clamped
+// for the complete change. Either way a fixed step notice names the
 // step limit and the step from which it stops adding scope:
 // LowSteps = max(3, 25% of the limit). A toolchain generation keeps its
 // prompt (TestSurfacesWithoutShellOmissionOrPackAreByteIdenticalToMain).
@@ -117,9 +117,23 @@ func TestToolPromptCompilesEarlyAndNarrowsNearTheStepLimit(t *testing.T) {
 	if early, notice, surface := strings.Index(prompt, "As soon as a first complete edit"), strings.Index(prompt, "limited to 32 steps"), strings.Index(prompt, "<untrusted-issue-data>"); early < 0 || notice < early || notice > surface {
 		t.Fatal("guidance and notice must precede the untrusted issue block")
 	}
-	// The notice follows the clamped limit (generationProfile, StepsForCalls).
-	live.MaxSteps = StepsForCalls(32, 9)
-	mustContain(t, BuildToolPrompt(a, "policy", live), "limited to 8 steps in total", "From step 6 on (3 steps or fewer\nleft)")
+	// A call limit that can end the generation before its steps (#957) adds
+	// the turn notice; one that cannot leaves the prompt unchanged.
+	limited := a
+	limited.ModelCalls = 24
+	turns := BuildToolPrompt(a, "policy", live)
+	mustNotContain(t, turns, "model turns")
+	turns = BuildToolPrompt(limited, "policy", live)
+	mustContain(t, turns, "limited to 32 steps in total", "From step 25 on",
+		"Your responses are also limited to 24 model turns (each response is one turn,\nhowever many tool calls it makes)",
+		"request independent reads and edits together in one turn. From turn 19 on (6\nturns or fewer left), add no new scope either.")
+	limited.ModelCalls = 33
+	if BuildToolPrompt(limited, "policy", live) != prompt {
+		t.Fatal("a call limit above the steps changed the prompt")
+	}
+	limited.ModelCalls = 3
+	mustContain(t, BuildToolPrompt(limited, "policy", live), "limited to 3 model turns", "together in one turn.\n")
+	mustNotContain(t, BuildToolPrompt(limited, "policy", live), "From turn")
 	live.MaxSteps = 3
 	small := BuildToolPrompt(a, "policy", live)
 	mustContain(t, small, "limited to 3 steps in total", "Add no scope beyond the smallest\ncomplete change")

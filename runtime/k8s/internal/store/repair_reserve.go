@@ -16,15 +16,20 @@ package store
 // derives the same values. It never raises a bound: the first attempt gets
 // budget minus reserve, and a repair gets the budget's remaining capacity
 // (the reserve plus whatever the first attempt left unused). The sum of both
-// attempts therefore never exceeds the budget.
+// attempts therefore never exceeds the budget. Under the per-kind repair
+// budget (maxRepairs 2, issue #1876) a second repair shares the same
+// reserve: it gets the budget's remaining capacity minus what the first
+// repair's allowance reserved, so all three attempts together never exceed
+// the budget either.
 const (
 	// RepairReserveMinCalls is the fewest calls the reserve keeps for a
 	// repair when the budget allows it: enough for a few reads, an edit,
 	// one CI tool run and the final answer.
 	RepairReserveMinCalls = 6
 	// repairReserveDivisor sets the reserve's share of a larger budget: a
-	// quarter (16 of the 64-call cap, so the first attempt gets 48 calls and
-	// 47 SCC steps; 12 of 48, 8 of 32).
+	// quarter (16 of the 64-call cap — model calls, not steps; SCC counts
+	// every tool as a step — so the first attempt gets 48 calls; 12 of 48,
+	// 8 of 32).
 	repairReserveDivisor = 4
 )
 
@@ -49,8 +54,9 @@ func RepairReserve(budget ModelLimits, responseLimit int) ModelLimits {
 }
 
 // FirstAttemptLimits is the first attempt's allocation. When a repair can
-// follow (the generation profile allows one: maxRepairs 1, which review
-// repair and verification repair both require), it is the budget minus
+// follow (the generation profile allows one: maxRepairs 1, or 2 for the
+// per-kind repair budget; review repair and verification repair both require
+// it), it is the budget minus
 // RepairReserve; otherwise no repair can use a reserve and the first attempt
 // keeps the whole budget. ActivateLifecycleModel refuses any other split.
 func FirstAttemptLimits(budget ModelLimits, responseLimit int, repair bool) ModelLimits {

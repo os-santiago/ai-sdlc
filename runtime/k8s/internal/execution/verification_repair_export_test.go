@@ -10,6 +10,7 @@ import (
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/executor"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/failuresummary"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/project"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/repair"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/store"
 )
 
@@ -37,6 +38,22 @@ type VerificationRepairOptionsForTest struct {
 	// "out-of-publication-scope", "delta-too-large") with the empty summary
 	// instead of "candidate-failed".
 	Reason string
+	// IssueBodyPrefix starts the issue body, for example the module
+	// declaration of a "module-mismatch" refusal.
+	IssueBodyPrefix string
+	// Analysis installs a manifest whose verification declares analysis
+	// commands (ruff check and ruff format --check); with Reason
+	// "candidate-analysis" and Summary, the refusal records that analysis
+	// summary (issue #1872).
+	Analysis bool
+	// AnalysisCommands, with Analysis, replaces the two ruff commands.
+	AnalysisCommands [][]string
+	// PerKind installs the per-kind repair budget (maxRepairs 2, issue
+	// #1876): one verification repair and one review repair per issue.
+	PerKind bool
+	// ReviewFirst leaves the original candidate's verification queued,
+	// unrefused, so a test can pass it and reject its review instead.
+	ReviewFirst bool
 }
 
 // NewVerificationRepairFixtureForTest refuses a captured original candidate
@@ -54,6 +71,12 @@ func NewVerificationRepairFixtureForTest(t *testing.T, o VerificationRepairOptio
 		if o.NoTestReport {
 			m.Verification.Result.JUnitPath = ""
 		}
+		if o.Analysis {
+			m.Verification.Analysis = &project.Analysis{Commands: [][]string{{"ruff", "check", "--no-cache", "."}, {"ruff", "format", "--check", "--no-cache", "."}}, TimeoutSeconds: 60}
+			if o.AnalysisCommands != nil {
+				m.Verification.Analysis.Commands = o.AnalysisCommands
+			}
+		}
 		if o.Tools && !o.NoRepositoryTools {
 			m.Tekton = &project.Tekton{Modules: map[string]project.TektonModule{"src": {Services: []string{}}},
 				Tools: []project.TektonTool{{Name: "build_test", Pipeline: project.TektonMavenBuildTest}}}
@@ -66,7 +89,11 @@ func NewVerificationRepairFixtureForTest(t *testing.T, o VerificationRepairOptio
 		f.Config.Repository = m.Repository
 		f.command.Repository = m.Repository
 		f.maxRepairs = 1
+		if o.PerKind {
+			f.maxRepairs = executor.MaxRepairsPerKind
+		}
 		f.verificationRepair = !o.Disabled
+		f.issueBodyPrefix = o.IssueBodyPrefix
 		if o.Tools {
 			f.profileSeconds = 600
 			f.profileTools = &executor.ToolProfile{Calls: 1, Seconds: 120}
@@ -84,10 +111,14 @@ func NewVerificationRepairFixtureForTest(t *testing.T, o VerificationRepairOptio
 		summary = *o.Summary
 	}
 	reason := store.VerificationFailureReason
-	if o.Reason != "" {
+	if o.Reason == repair.AnalysisRefusal {
+		reason = o.Reason
+	} else if o.Reason != "" {
 		reason, summary = o.Reason, failuresummary.Empty()
 	}
-	refuseRepairable(t, f.Admin, verifier, r.ID, reason, summary)
+	if !o.ReviewFirst {
+		refuseRepairable(t, f.Admin, verifier, r.ID, reason, summary)
+	}
 	// The installed independent review's public digests; a repaired
 	// candidate is reviewed under them.
 	review := store.ReviewRun{ProfileDigest: authority.Digest([]byte("review profile")), ConfigurationDigest: authority.Digest([]byte("review configuration")),
@@ -108,6 +139,14 @@ func RefuseRepairableForTest(t *testing.T, f RepairFixtureForTest, id string) {
 func RefuseMissingTestsForTest(t *testing.T, f RepairFixtureForTest, id, reason string) {
 	t.Helper()
 	refuseRepairable(t, f.Admin, f.Verifier, id, reason, failuresummary.Empty())
+}
+
+// RefuseAnalysisForTest refuses a queued verification "candidate-analysis"
+// with its analysis summary's record and refusal fact, through the verifier
+// role.
+func RefuseAnalysisForTest(t *testing.T, f RepairFixtureForTest, id string, summary failuresummary.Summary) {
+	t.Helper()
+	refuseRepairable(t, f.Admin, f.Verifier, id, repair.AnalysisRefusal, summary)
 }
 
 // failureRecord is verificationflow.FailureRecord (that package imports this
@@ -165,9 +204,12 @@ func refuseRepairable(t *testing.T, admin, verifier *store.DB, id, reason string
 	}
 }
 
-// recordVersion is verificationflow's record version for summary: v2 only
-// when a compiler error carries a message.
+// recordVersion is verificationflow's record version for summary: v4 for
+// an analysis summary, v2 only when a compiler error carries a message.
 func recordVersion(summary failuresummary.Summary) string {
+	if failuresummary.HasAnalysis(summary) {
+		return "ai-sdlc.verification-failure/v4"
+	}
 	if failuresummary.HasMessages(summary) {
 		return "ai-sdlc.verification-failure/v2"
 	}

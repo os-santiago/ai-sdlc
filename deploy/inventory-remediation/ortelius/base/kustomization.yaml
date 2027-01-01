@@ -1,0 +1,30 @@
+# Ortelius v12 for the inventory-driven remediation demo (#1572). ortelius.yaml is generated from
+# the pinned chart by tools/inventory_remediation_render.py; the rest is hand-written. The Secrets
+# arangodb, token-encryption, ortelius-admin-bootstrap and ortelius-admin are created in the
+# cluster by deploy/inventory-remediation/install.sh with generated values (never committed,
+# printed or written to disk). Add exactly one platform component (../platform/kubernetes or
+# ../platform/openshift).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: ortelius
+resources:
+  - namespace.yaml
+  - ortelius.yaml
+  - networkpolicies.yaml
+  - db-init.yaml
+  - admin-rotate.yaml
+configMapGenerator:
+  - name: ortelius-db-init
+    options:
+      disableNameSuffixHash: true
+      labels:
+        app.kubernetes.io/part-of: ai-sdlc-inventory-remediation
+    files:
+      - db-init.js
+  - name: ortelius-admin-rotate
+    options:
+      disableNameSuffixHash: true
+      labels:
+        app.kubernetes.io/part-of: ai-sdlc-inventory-remediation
+    files:
+      - admin_rotate.py

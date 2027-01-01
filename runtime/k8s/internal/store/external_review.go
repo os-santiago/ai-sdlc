@@ -71,6 +71,39 @@ func (db *DB) PlanExternalReviewRound(ctx context.Context, r ExternalReviewRound
 	return nil
 }
 
+// PlanCIFailureRound records a planned CI-failure repair round
+// (cifailureflow). Beyond PlanExternalReviewRound's bounds it refuses a late
+// round at the journal: when the publication has any merge request that is
+// queued, claimed or merged, or failed with an outcome other than provably
+// not sent — a recorded required-check-failed stop (MergeJournal.RefuseMerge)
+// included — the publication is over and no CI round may start. The
+// RefuseMerge the CI-failure step precedes cannot have recorded yet: the
+// round is planned in the same poll, and refusing a later recording is what
+// keeps the at-most-one-CI-round budget a journal invariant, not only a
+// planner decision.
+func (db *DB) PlanCIFailureRound(ctx context.Context, r ExternalReviewRound) error {
+	if !r.valid() {
+		return ErrExternalReview
+	}
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	if AssertComponent(ctx, db.Pool, "release-manager") != nil {
+		return ErrExternalReview
+	}
+	result, e := db.Pool.ExecContext(ctx, `INSERT INTO external_review_rounds(id,publication_id,round,lineage,lineage_sha256,items,feedback_sha256,deadline_at)
+ SELECT $1,$2,$3,$4,$5,$6,$7,$8 WHERE $8::timestamptz > clock_timestamp()
+  AND NOT EXISTS(SELECT 1 FROM merge_requests m WHERE m.publication_id=$2
+   AND (m.state IN ('queued','claimed','merged') OR m.reason NOT IN (`+mergeOpenReasons+`)))`,
+		r.ID, r.PublicationID, r.Round, r.Lineage, r.LineageSHA256, r.Items, r.FeedbackSHA256, r.DeadlineAt)
+	if e != nil {
+		return ErrExternalReview
+	}
+	if n, e := result.RowsAffected(); e != nil || n != 1 {
+		return ErrExternalReview
+	}
+	return nil
+}
+
 // ExternalReviewRounds returns a publication's rounds in round order.
 func (db *DB) ExternalReviewRounds(ctx context.Context, publicationID string) ([]ExternalReviewRoundRecord, error) {
 	if !publicationIDPattern.MatchString(publicationID) {
@@ -221,6 +254,33 @@ func (db *DB) FinishExternalReviewResolve(ctx context.Context, publicationID, th
 // seconds), so the sweep never races a live write.
 const ExternalReviewIntentAge = 10 * time.Minute
 
+// ExternalReviewIntentLive is the journal half of a reply's or resolution's
+// write fence (issue #1761): the row is still in intent (the reply, or with
+// resolve its resolution) and started within its send bound
+// (ExternalReviewIntentAge less FeedbackSendWindow, feedbackSendable), so
+// repository quiescence counts it until its forge request has ended and a
+// write is never sent for an intent quiescence stopped counting.
+func (db *DB) ExternalReviewIntentLive(ctx context.Context, publicationID, threadID string, resolve bool) (bool, error) {
+	if !publicationIDPattern.MatchString(publicationID) || !externalThreadID.MatchString(threadID) {
+		return false, ErrExternalReview
+	}
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	if AssertComponent(ctx, db.Pool, "release-manager") != nil {
+		return false, ErrExternalReview
+	}
+	predicate := `state='intent' AND ` + feedbackSendable("created_at", ExternalReviewIntentAge)
+	if resolve {
+		predicate = `resolve_state='intent' AND ` + feedbackSendable("resolve_started_at", ExternalReviewIntentAge)
+	}
+	var live bool
+	if e := db.Pool.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM external_review_replies WHERE publication_id=$1 AND thread_id=$2 AND `+predicate+`)`,
+		publicationID, threadID).Scan(&live); e != nil {
+		return false, ErrExternalReview
+	}
+	return live, nil
+}
+
 // SweepExternalReviewIntents records every reply or resolution left in
 // intent for longer than ExternalReviewIntentAge (a release manager killed
 // between the intent and its outcome, or a failed finish) as uncertain, and
@@ -276,7 +336,7 @@ func (db *DB) ExternalReviewPublicationLive(ctx context.Context, publicationID, 
 	if e := db.Pool.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM published_records f JOIN publication_requests p ON p.id=f.publication_id
  WHERE f.publication_id=$1 AND p.candidate_id=$2 AND p.state='published'
   AND NOT EXISTS(SELECT 1 FROM merge_requests m WHERE m.publication_id=f.publication_id
-   AND (m.state IN ('queued','claimed','merged') OR (m.state='failed' AND m.reason<>'`+MergeNotSent+`'))))`, publicationID, candidateID).Scan(&live); e != nil {
+   AND (m.state IN ('queued','claimed','merged') OR (m.state='failed' AND m.reason NOT IN (`+mergeOpenReasons+`)))))`, publicationID, candidateID).Scan(&live); e != nil {
 		return false, observationError(e)
 	}
 	return live, nil

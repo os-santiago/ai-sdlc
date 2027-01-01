@@ -69,7 +69,7 @@ func Decode(raw []byte) (Event, error) {
 // in-flight work compares its recorded criteria with a fresh extraction
 // (internal/execution readiness).
 var canonicalHeading = regexp.MustCompile(`(?im)^#{1,6}\s*(acceptance criteria|ac)\s*$`)
-var bulletLine = regexp.MustCompile(`^\s*(?:[-*]|\d+[.)])\s*(?:\[[ xX]\]\s*)?(.+?)\s*$`)
+var bulletLine = regexp.MustCompile(`^\s*(?:[-*+]|\d+[.)])\s*(?:\[[ xX]\]\s*)?(.+?)\s*$`)
 var nextHeading = regexp.MustCompile(`(?m)^#{1,6}\s`)
 
 // toleratedHeading is a heading line of the tolerated tier: a space after
@@ -146,6 +146,33 @@ func AcceptanceHeading(title string) bool {
 	return acceptanceTitles[t]
 }
 
+// headingLevel is the number of '#' that open a heading line.
+func headingLevel(line string) int {
+	level := 0
+	for level < len(line) && line[level] == '#' {
+		level++
+	}
+	return level
+}
+
+// sameOrHigherHeading is the offset in text of the first heading at the
+// section heading's level or higher (as many or fewer '#'). A deeper heading
+// (a ### group inside a ## section) belongs to the section and does not end
+// it. -1 when the section runs to the end of the text.
+func sameOrHigherHeading(text string, level int) int {
+	offset := 0
+	for {
+		loc := nextHeading.FindStringIndex(text[offset:])
+		if loc == nil {
+			return -1
+		}
+		if headingLevel(text[offset+loc[0]:]) <= level {
+			return offset + loc[0]
+		}
+		offset += loc[1]
+	}
+}
+
 // AcceptanceSection is the one section an issue's criteria come from.
 type AcceptanceSection struct {
 	// Criteria are its bullet lines; nil when there is no section or it has
@@ -172,15 +199,20 @@ type AcceptanceSection struct {
 //     space after '#', whose title AcceptanceHeading accepts but that is not
 //     the documented form (for example "## Acceptance Criteria:" or
 //     "## Criterios de aceptación"). Its bullets outside fenced code blocks, up to the next
-//     heading outside a fence, are the criteria.
+//     heading of the same or a higher level outside a fence, are the
+//     criteria.
+//
+// In both tiers the section ends at the next heading of the same or a higher
+// level only: a deeper sub-heading (### groups inside a ## section) belongs
+// to the section, so the bullets under it are criteria too (#1347).
 //
 // When neither tier yields a criterion, the result has no criteria and Line
 // -1: no section supplies criteria.
 func FindAcceptance(body string) AcceptanceSection {
 	if loc := canonicalHeading.FindStringIndex(body); loc != nil {
 		rest := body[loc[1]:]
-		if end := nextHeading.FindStringIndex(rest); end != nil {
-			rest = rest[:end[0]]
+		if end := sameOrHigherHeading(rest, headingLevel(body[loc[0]:])); end >= 0 {
+			rest = rest[:end]
 		}
 		var criteria []string
 		for _, line := range strings.Split(rest, "\n") {
@@ -211,13 +243,14 @@ func FindAcceptance(body string) AcceptanceSection {
 		return AcceptanceSection{Line: -1}
 	}
 	var criteria []string
+	level := headingLevel(lines[start])
 	end := len(lines)
 	for i := start + 1; i < len(lines); i++ {
 		line := strings.TrimRight(lines[i], "\r")
 		if fenced[i] {
 			continue
 		}
-		if nextHeading.MatchString(line) {
+		if nextHeading.MatchString(line) && headingLevel(line) <= level {
 			end = i
 			break
 		}

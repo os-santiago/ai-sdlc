@@ -3,6 +3,7 @@ package execution_test
 import (
 	"context"
 	"encoding/json"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -88,6 +89,14 @@ func TestConnectedVerificationRepairDerivesOneChildThenEndsTheRoute(t *testing.T
 	if parent != refused || calls != 3 {
 		t.Fatal("lineage or remaining allowance", parent, calls)
 	}
+	// The shared budget (maxRepairs 1) records today's lineage: attempt 2,
+	// budget 1, no chain (issue #1876).
+	var attempt, budget int
+	var chained *string
+	if e := f.Admin.Pool.QueryRow(`SELECT attempt,repair_budget,parent_repair_child FROM execution_repairs WHERE child_request_id=$1`, child).Scan(&attempt, &budget, &chained); e != nil ||
+		attempt != 2 || budget != 1 || chained != nil {
+		t.Fatal("shared lineage", attempt, budget, chained, e)
+	}
 	// The secret-bearing location was dropped (never rewritten) before the
 	// child could read it.
 	if strings.Contains(string(summary), execution.VerificationRepairSecretForTest) || !strings.Contains(string(summary), `"truncated":true`) {
@@ -138,6 +147,23 @@ func TestConnectedVerificationRepairDerivesOneChildThenEndsTheRoute(t *testing.T
 // verification through the signed verifier inbox.
 func captureRepairChild(t *testing.T, f execution.RepairFixtureForTest, child string, p execution.Prepared, l *execution.Lifecycle) {
 	t.Helper()
+	captureRepairChildAt(t, f, child, p, l, 2)
+}
+
+// repairFixturePath is the file a repair child at attempt adds: today's
+// name for attempt 2, its own for the second repair (a cumulative bundle
+// holds each path once).
+func repairFixturePath(attempt int) string {
+	if attempt == 2 {
+		return "repair-fixture.txt"
+	}
+	return "repair-fixture-" + strconv.Itoa(attempt) + ".txt"
+}
+
+// captureRepairChildAt is captureRepairChild for a child at attempt (3 for
+// the second repair of the per-kind budget, issue #1876).
+func captureRepairChildAt(t *testing.T, f execution.RepairFixtureForTest, child string, p execution.Prepared, l *execution.Lifecycle, attempt int) {
+	t.Helper()
 	ctx := context.Background()
 	bundle, e := workspacebundle.Decode(p.Source())
 	if e != nil {
@@ -159,8 +185,8 @@ func captureRepairChild(t *testing.T, f execution.RepairFixtureForTest, child st
 		}
 	}
 	scope, e := l.ActivateModel(ctx, func(context.Context) (execution.ModelPolicy, error) { return f.Runtime.Model, nil })
-	if e != nil || scope.Attempt != 2 {
-		t.Fatal("derived model activation", e)
+	if e != nil || scope.Attempt != attempt {
+		t.Fatal("derived model activation", scope.Attempt, e)
 	}
 	if e = l.RunEffect(ctx, "start", func(context.Context, execution.EffectInput) (store.LifecycleResult, error) {
 		return store.LifecycleResult{UID: pod}, nil
@@ -183,7 +209,7 @@ func captureRepairChild(t *testing.T, f execution.RepairFixtureForTest, child st
 	if _, e = f.Worker.AcknowledgeModelResponse(ctx, ref, authority.Digest(response), 200, len(response)); e != nil {
 		t.Fatal(e)
 	}
-	bundle.Files = append(bundle.Files, workspacebundle.File{Path: "repair-fixture.txt", Mode: 0644, Data: []byte("repaired\n")})
+	bundle.Files = append(bundle.Files, workspacebundle.File{Path: repairFixturePath(attempt), Mode: 0644, Data: []byte("repaired\n")})
 	exported, e := workspacebundle.Encode(bundle)
 	if e != nil {
 		t.Fatal(e)
@@ -615,4 +641,39 @@ func TestConnectedVerificationRepairReserveSurvivesAnExhaustedFirstAttempt(t *te
 		t.Fatal("derive", e)
 	}
 	requireReserveAllowance(t, f)
+}
+
+// Unobservable capacity is never exhaustion (#1015): when the allowance read
+// cannot prove the parent's ledger (here an in-flight model call still
+// "started" on the parent allocation), the handoff stops at the bounded
+// "repair-allowance-unavailable" stage, consumes NO terminal outcome — the
+// refusal is not forwarded, not stopped, not marked — and the next cycle
+// forwards the same refusal once the ledger is observable again.
+func TestConnectedVerificationRepairAllowanceReadFailureRetriesNextCycle(t *testing.T) {
+	ctx := context.Background()
+	f, refused := execution.NewVerificationRepairFixtureForTest(t, execution.VerificationRepairOptionsForTest{})
+	var alloc string
+	if e := f.Admin.Pool.QueryRow(`SELECT allocation_id FROM execution_candidates WHERE request_id=$1`, f.Command.ID()).Scan(&alloc); e != nil {
+		t.Fatal(e)
+	}
+	if _, e := f.Admin.Pool.Exec(`INSERT INTO model_calls(allocation_id,sequence,request_sha256,input_bytes,response_limit,expires_at,state) VALUES($1,63,repeat('f',64),10,1024,clock_timestamp()+interval '5 minutes','started')`, alloc); e != nil {
+		t.Fatal(e)
+	}
+	sent, e := repairflow.VerificationHandoff(ctx, f.Verifier, repairLoad(f, "verifier"))
+	if e == nil || sent || repairflow.FailureStage(e) != "repair-allowance-unavailable" {
+		t.Fatal("unobservable allowance not staged as repair-allowance-unavailable", sent, e)
+	}
+	var n int
+	if e := f.Admin.Pool.QueryRow(`SELECT count(*) FROM verification_repair_handoffs WHERE verification_id=$1`, refused).Scan(&n); e != nil || n != 0 {
+		t.Fatal("failed allowance read consumed the terminal outcome", n, e)
+	}
+	if _, e := f.Admin.Pool.Exec(`DELETE FROM model_calls WHERE allocation_id=$1 AND sequence=63`, alloc); e != nil {
+		t.Fatal(e)
+	}
+	if sent, e := repairflow.VerificationHandoff(ctx, f.Verifier, repairLoad(f, "verifier")); e != nil || !sent {
+		t.Fatal("handoff after restored ledger", sent, e)
+	}
+	if verificationOutcome(t, f, refused) != "forwarded" {
+		t.Fatal("refusal not forwarded on the retry")
+	}
 }

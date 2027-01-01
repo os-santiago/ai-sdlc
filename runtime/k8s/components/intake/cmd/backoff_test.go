@@ -16,6 +16,13 @@ type fakeResetter struct {
 	calls []string
 	err   error
 	reset intake.BackoffReset
+	// recheck is RecheckReadiness's answer.
+	recheck intake.ReadinessRecheck
+}
+
+func (f *fakeResetter) RecheckReadiness(ctx context.Context, base, actor, note string) (intake.ReadinessRecheck, error) {
+	f.calls = append(f.calls, "recheck|"+base+"|"+actor+"|"+note)
+	return f.recheck, f.err
 }
 
 func (f *fakeResetter) ResetBackoff(ctx context.Context, actor, note string) (intake.BackoffReset, error) {

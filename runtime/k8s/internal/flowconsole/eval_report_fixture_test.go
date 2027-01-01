@@ -24,6 +24,10 @@ var evalReportFixtures = []struct {
 	{"battery-29-partial", "evaluation-batteries-29-30.jsonl", time.Date(2026, 11, 25, 16, 10, 0, 0, time.UTC)},
 	// The live snapshot of 2026-12-01: issues 1, 2 and 14 of the public fork.
 	{"quarkus-live", "factory-live-2026-12-01.jsonl", liveFactoryNow},
+	// The same snapshot with one engine self-report per execution attempt
+	// (issue #1671): every document field but the engine blocks and totals
+	// must equal quarkus-live's (eval_report.py's golden test checks it).
+	{"quarkus-live-engine", "factory-live-2026-12-01-engine.jsonl", liveFactoryNow},
 }
 
 const evalReportFixtureDir = "../../../../tools/evaluation/fixtures/eval-report"

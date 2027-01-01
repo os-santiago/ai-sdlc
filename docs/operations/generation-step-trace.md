@@ -83,8 +83,8 @@ its input bucket is 0.
   and are unknown (`-`) without a bound manifest. The paths are matched, never
   kept.
 
-A trace keeps the first 64 steps (the launcher's step clamp, the 64-call model
-cap of [#1003](https://github.com/os-santiago/ai-sdlc/issues/1003); 48 before)
+A trace keeps the first 64 steps (the largest generation step budget, the
+64-call model cap of [#1003](https://github.com/os-santiago/ai-sdlc/issues/1003); 48 before)
 and counts every step up to 9999. A generation can overshoot its step
 budget by one batch of tool calls.
 
@@ -93,6 +93,8 @@ budget by one batch of tool calls.
 | Form | Grammar | Where |
 |---|---|---|
 | Helper output | `<steps>:<per-step>` | the `trace` helper's stdout |
+| No-change helper output | `<steps>:<per-step>;<refused>` | the `no-change-trace` helper's stdout, read only for a `generation-no-change` stop (#1331): the same trace plus the count of traced writes SCC refused by its policy ([no-change diagnostic](executor-failure-diagnostics.md#no-change-diagnostic)); never stored as a trace |
+| Exploration helper output | `<steps>:<per-step>~<repeatReads>~<guardStop>` | the `exploration-trace` helper's stdout, read only for an unchanged exit-25 stop with an exploration-only trace or any unchanged exit-23 stop (#1845, below): the same trace, the count of repeated identical reads, and `1` when SCC logged its exploration guard stop (else `0`); never stored |
 | Stored record | `<steps>:<testFiles>:<per-step>` | `execution_candidates.generation_trace` (migration 0056, widened by 0060), at most 264 bytes |
 | Counts | `n<steps>.r<n>.l<n>.s<n>.q<n>.e<n>t<testFiles>.b<n>.h<n>.o<n>.x<errors>` | flow event attribute `trace`, worker log line |
 
@@ -121,15 +123,23 @@ release.
   passing `build_test` run covered (exit 28,
   [build check](verification-repair.md#build-before-finishing-build-check))
   logs `generationEnded=unbuilt-final-edit`; its trace includes the steps of
-  any continuation the build check started (SCC appends to one audit log).
+  any continuation the build check or the
+  [scope check](verification-repair.md#scope-check-before-handoff) started
+  (SCC appends to one audit log). The scope check adds no trace field.
   A step-budget or livelock run that left no change, and so was not captured, adds
-  `trace=...` to its `stopped safely: worker-exit` line. So does a generation
-  whose capture was refused, for example
+  `trace=...` to its `stopped safely: worker-exit` line. When the run spent
+  its budget reading, the line also says `noProgress=exploration-budget
+  rereads=<n>` (see [Exploration budget](#exploration-budget) for when). A generation
+  whose capture was refused also adds `trace=...`, for example
   `stopped safely: repair-no-change ... trace=n11.r4.l0.s1.q0.e4t-.b2.h0.o0.x0`
   ([capture stops](executor-failure-diagnostics.md#candidate-capture-stops)),
   including a time-budget run that left no change (`capture-no-change`),
   with `t-` because the refused delta's test files are not counted. Neither
-  trace is stored: there is no candidate to keep it with.
+  trace is stored: there is no candidate to keep it with. An initial
+  generation that exited 10 (`generation-no-change`) reads the trace through
+  the `no-change-trace` helper instead and logs and stores only its
+  [no-change diagnostic](executor-failure-diagnostics.md#no-change-diagnostic)
+  counts (`noChangeCounts=...`), never the trace itself.
 - **Flow console.** The `execution/candidate` event carries the counts as
   attribute `trace` (flow-event v3). In `/api/factory`, the `generating`
   milestone carries `trace`: the summary line of the lineage head's newest
@@ -139,6 +149,55 @@ release.
   query, shell and other only when they are nonzero. A trace cut at 64 steps
   adds `(first 64 traced)`. The per-flow stepper and the progress bar's
   tooltip show the line.
+
+## Exploration budget
+
+A generation can spend its whole step budget reading
+([#1845](https://github.com/os-santiago/ai-sdlc/issues/1845)). A run that
+left no change is named `exploration-budget` in two cases:
+
+- **Step budget (exit 25)** with an **exploration-only** trace: every step
+  traced (64 at most), no edit or write step at all, not even a failed one, at
+  least 12 read-class steps (read, list, search, query), and read-class steps
+  at least half of the steps.
+- **SCC exit 23** whose audit log holds SCC's exploration guard stop event
+  (`{"type":"guard","guard":"exploration","action":"stop"}`, from
+  os-santiago/sc-agent-cli#661, opt-in with `SC_EXPLORATION_TURNS`). Exit 23 is
+  also SCC's tool livelock (consecutive responses without tool calls). A
+  livelock never logs that event and is **never** named, however read-heavy its
+  trace. Neither is an exit 23 whose exploration form cannot be read.
+
+The worker log line keeps the `worker-exit` stage, so the metric label and
+every decision are unchanged, and adds the name and the count:
+
+```text
+candidate reconciliation stopped safely: worker-exit ... workerExitCode=25 ... trace=n60.r43.l2.s5.q0.e0t0.b0.h10.o0.x0 noProgress=exploration-budget rereads=17
+```
+
+- **`rereads`** is the number of successful `read_file` steps whose call had
+  the same arguments (the same path and range) as an earlier successful
+  `read_file` call. SCC's audit log names no path. Its `tool_call` carries a
+  12-hex SHA-256 prefix of the arguments (`args_digest.sha256`), and the trace
+  compares only that prefix inside the pod; neither a digest nor a path leaves
+  the pod. A high count against `r` says the model read the same files again,
+  for example after SCC's context compaction cut their earlier results.
+- The count and the guard flag are read through the `exploration-trace`
+  helper only for such a stop, within the trace's own reserve. If it cannot be read, for example from
+  a helper of an earlier release during a rolling upgrade, an exit 25 line
+  keeps `noProgress=exploration-budget` without `rereads`; an exit 23 line
+  carries no `noProgress` field, because only the helper can confirm the
+  guard's stop event.
+- SCC releases with the exploration guard (os-santiago/sc-agent-cli#661), when
+  `SC_EXPLORATION_TURNS` is set, stop such a run early. They steer it once and
+  then exit 23 with `[SC_EXPLORATION_BUDGET]` (see the operator-only stderr
+  line) instead of running out the step budget. The launcher passes 23 through
+  unchanged.
+- SCC's audit log carries no tool call id, so a result is paired with its call
+  by iteration and tool name, first in first out: the finest key available.
+
+The name is a deterministic reading of counts, for the operator only. Like
+the trace, it comes from a log written inside the sandbox: a forged log can
+change only the counts and the name on this line.
 
 ## Upgrade
 

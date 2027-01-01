@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -88,7 +89,8 @@ func refusalReason(reason string) bool {
 	switch reason {
 	case "incomplete-evidence", "invalid-delta", "harness-changed", "test-deleted", "no-test-change", "uncertain",
 		"candidate-failed", "no-cross-report", "regression", "no-failing-test", "baseline-failing",
-		SecretRefusal, "candidate-analysis", project.OutOfPublicationScope, project.DeltaTooLarge, project.AlreadySatisfied:
+		SecretRefusal, "candidate-analysis", project.OutOfPublicationScope, project.DeltaTooLarge, project.AlreadySatisfied,
+		project.ModuleMismatch:
 		return true
 	}
 	return false
@@ -112,13 +114,40 @@ func stopDecision(reason string, refused DecisionError) string {
 	return ""
 }
 
+// stopDetail is the already-satisfied detail recorded with a refusal's stop
+// record (store.VerificationStopDetail, schema 79, issue #1371): the
+// independent reviewer's outcome and the evidence kind of a
+// "no-failing-test" refusal that an unconfirmed already-satisfied decision
+// led to (unconfirmedAlreadySatisfied), or of a confirmed already-satisfied
+// refusal; the same values reviewDetail prints in the stop log. Any other
+// stop records none. Stop feedback reads it to tell the author that tests
+// for the criteria already pass on the current code.
+func stopDetail(reason string, refused DecisionError) store.VerificationStopDetail {
+	if reason != "comparison-failed" || (refused.Reason != "no-failing-test" && refused.Reason != repositorytests.AlreadySatisfied) {
+		return store.VerificationStopDetail{}
+	}
+	detail := store.VerificationStopDetail{}
+	switch refused.Review {
+	case ReviewConfirmed, ReviewDisagreed, ReviewUncertain, ReviewNotAsked:
+		detail.Review = refused.Review
+	default:
+		return store.VerificationStopDetail{}
+	}
+	switch refused.Evidence {
+	case repositorytests.EvidenceNewTests, repositorytests.EvidenceModifiedFiles:
+		detail.Evidence = refused.Evidence
+	}
+	return detail
+}
+
 // verificationStopper records a plain stop (store.DB).
 type verificationStopper interface {
-	StopVerificationWithDecision(ctx context.Context, c store.VerificationClaim, reason, decision string) error
+	StopVerificationWithDetail(ctx context.Context, c store.VerificationClaim, reason, decision string, detail store.VerificationStopDetail) error
 }
 
 // stopVerification records a stop without a failure record: a decision
-// refusal with its decide reason, an infrastructure stop with its reason, or
+// refusal with its decide reason (and its already-satisfied detail,
+// stopDetail), an infrastructure stop with its reason, or
 // any other stop. A refusal or infrastructure stop that can no longer be
 // recorded with its decision (the claim lapsed between the check and the
 // update) is recorded again as a plain uncertain stop, without a decision.
@@ -129,8 +158,8 @@ type verificationStopper interface {
 // times.
 func stopVerification(ctx context.Context, db verificationStopper, claim store.VerificationClaim, reason string, refused DecisionError) {
 	decision := stopDecision(reason, refused)
-	if db.StopVerificationWithDecision(ctx, claim, reason, decision) != nil && (reason != "uncertain" || decision != "") {
-		_ = db.StopVerificationWithDecision(ctx, claim, "uncertain", "")
+	if db.StopVerificationWithDetail(ctx, claim, reason, decision, stopDetail(reason, refused)) != nil && (reason != "uncertain" || decision != "") {
+		_ = db.StopVerificationWithDetail(ctx, claim, "uncertain", "", store.VerificationStopDetail{})
 	}
 }
 
@@ -144,6 +173,42 @@ func RefusalDetail(err error) string {
 		return ""
 	}
 	return "rule=" + refused.Secret.Rule + " class=" + refused.Secret.PathClass
+}
+
+// killDetail is the bounded detail of an infrastructure kill stop (issue
+// #1303): the killed run and its repetition, for example
+// "run=candidate repetition=2", or "" for any other error.
+func killDetail(err error) string {
+	var refused DecisionError
+	if !errors.As(err, &refused) || (refused.Reason != repositorytests.VerificationTimeout && refused.Reason != repositorytests.VerificationOutOfMemory) ||
+		refused.Repetition < 1 || refused.Repetition > 3 {
+		return ""
+	}
+	switch refused.Run {
+	case repositorytests.RunBaseline, repositorytests.RunCross, repositorytests.RunCandidate:
+		return "run=" + refused.Run + " repetition=" + strconv.Itoa(refused.Repetition)
+	}
+	return ""
+}
+
+// analysisDetail is the bounded detail of a candidate-analysis refusal
+// (issue #1872): each new analysis failure's manifest index and exit code,
+// for example "analysis=commands[0]:exit=1,commands[1]:exit=1", or "" for
+// any other error. Only integers from the evidence; never command output.
+func analysisDetail(err error) string {
+	var refused DecisionError
+	if !errors.As(err, &refused) || refused.Reason != repositorytests.CandidateAnalysis || len(refused.Analysis) == 0 ||
+		len(refused.Analysis) > project.MaxAnalysisCommands {
+		return ""
+	}
+	parts := make([]string, 0, len(refused.Analysis))
+	for _, a := range refused.Analysis {
+		if a.Command < 0 || a.Command >= project.MaxAnalysisCommands || a.ExitCode < 1 || a.ExitCode > 255 {
+			return ""
+		}
+		parts = append(parts, "commands["+strconv.Itoa(a.Command)+"]:exit="+strconv.Itoa(a.ExitCode))
+	}
+	return "analysis=" + strings.Join(parts, ",")
 }
 
 // harnessDetail is the bounded detail of a harness-changed refusal, for
@@ -199,7 +264,9 @@ func testsDetailOf(err error) string {
 
 // StopDetail is the bounded detail the stop log appends to the stage: a
 // secret refusal's rule and path class (RefusalDetail), a harness-changed
-// refusal's kind (harnessDetail), or, for a stage
+// refusal's kind (harnessDetail), a candidate-analysis refusal's failed
+// command indexes and exit codes (analysisDetail), an infrastructure kill stop's run
+// (killDetail), or, for a stage
 // ending in observe-container, observe-service or observe-phase (also after a failed
 // cleanup), the container role and condition, for example "tests:oom-killed"
 // in "tests-observe-container tests:oom-killed", or with the runner's own
@@ -213,7 +280,13 @@ func StopDetail(err error) string {
 	if detail := harnessDetail(err); detail != "" {
 		return detail
 	}
+	if detail := analysisDetail(err); detail != "" {
+		return detail
+	}
 	if detail := reviewDetail(err); detail != "" {
+		return detail
+	}
+	if detail := killDetail(err); detail != "" {
 		return detail
 	}
 	stage := DiagnosticStage(err)
@@ -231,22 +304,38 @@ func StopDetail(err error) string {
 	return detail
 }
 
-// RunDiagnostic is one failed repository-tests run's output excerpt, for
-// operators only: untrusted repository text, sanitized by the runner and
-// again by runDiagnostics.
+// RunDiagnostic is one failed repository-tests run's operator-only detail:
+// Text is its output excerpt, untrusted repository text sanitized by the
+// runner and again by runDiagnostics. Failed is set instead for the cross
+// run, which never carries an excerpt (repositorytests.Diagnoses): the
+// sorted digests of the tests its report shows failed — digests, never
+// names, and bounded by MaxTests — so an operator can confirm a
+// "no-failing-test" refusal (issues #1317, #1321): which tests failed on
+// the base code with the candidate's test files and the summary discarded
+// as noise.
 type RunDiagnostic struct {
-	Run        string // baseline or candidate
+	Run        string // baseline, cross or candidate
 	Repetition int    // 1-based, for the candidate's repeated runs
 	ExitCode   int
-	Text       string
+	Text       string   // the output excerpt
+	Failed     []string // the cross run's failed test digests, sorted
+	// CollectionErrors is how many of Failed are pytest collection errors
+	// (repositorytests.Run.CollectionErrorModules, issue #1870): a test module
+	// that did not import on the base code. A count, never a name.
+	CollectionErrors int
 }
 
 // stopMarker is the phrase stop lines carry, in any case and spacing.
 var stopMarker = regexp.MustCompile(`(?i)stopped\s+safely`)
 
-// maxRunDiagnostics bounds the excerpts of one refusal: the baseline and
-// every candidate repetition.
-const maxRunDiagnostics = 1 + 3
+// maxListedFailures bounds the failed= line: it lists at most this many
+// digests, then how many more, so one log record stays small (MaxTests
+// digests could otherwise make it about 530 KB at 8192 cases).
+const maxListedFailures = 16
+
+// maxRunDiagnostics bounds the excerpts of one refusal: the baseline, the
+// cross run and every candidate repetition.
+const maxRunDiagnostics = 1 + 1 + 3
 
 // compareRuns is the repository-tests controller's results and comparison
 // stages: it collects every run's result lines in run order (collect also
@@ -289,6 +378,11 @@ func compareRunsWith(v project.Verification, changes []repositorytests.Change, p
 			// update reads very differently from a changed harness glob.
 			refused.Harness = repositorytests.HarnessKind(v, changes)
 		}
+		if decision.Reason == repositorytests.VerificationTimeout || decision.Reason == repositorytests.VerificationOutOfMemory {
+			// The log names which run was killed (issue #1303).
+			_, refused.Run, refused.Repetition = repositorytests.InfrastructureStop(repositorytests.Evidence{Baseline: results[repositorytests.RunBaseline][0],
+				Cross: results[repositorytests.RunCross][0], Candidate: results[repositorytests.RunCandidate]})
+		}
 		// Only a candidate failure (every repetition agreed on the exit code
 		// and test statuses, or Decide would have said uncertain) carries a
 		// failure summary, and only one its runner was asked for and that is
@@ -305,11 +399,26 @@ func compareRunsWith(v project.Verification, changes []repositorytests.Change, p
 			// fixed feedback, never anything read from the runs.
 			empty := failuresummary.Empty()
 			refused.Failure, refused.CandidateResultSHA256 = &empty, logs[repositorytests.LedgerKind(repositorytests.RunCandidate)]
+		} else if decision.Reason == repositorytests.CandidateAnalysis {
+			// The operator log names each new analysis failure's command
+			// index and exit code (issue #1872). With failure summaries
+			// the refusal also carries the analysis summary its repair
+			// reads (only with verification repair enabled;
+			// failureToRecord): the same commands and exit codes, and the
+			// known tool's locations in files the candidate changed.
+			baseline, first := results[repositorytests.RunBaseline][0], results[repositorytests.RunCandidate][0]
+			refused.Analysis = repositorytests.AnalysisExits(v, baseline, first)
+			if summary, ok := repositorytests.AnalysisSummary(v, baseline, first, changes, repositorytests.SecretLiterals(v.Env)); ok {
+				refused.Failure, refused.CandidateResultSHA256 = &summary, logs[repositorytests.LedgerKind(repositorytests.RunCandidate)]
+			}
 		} else if decision.Reason == repositorytests.AlreadySatisfied {
 			// No failure record (so never repaired as it stands), but the
-			// candidate result digest a reviewer's disagreement needs to
-			// record it as the repairable "no-failing-test" (issue #1102).
+			// candidate result digest an unconfirmed stop of modified-file
+			// evidence needs to record the repairable "no-failing-test"
+			// (unconfirmedAlreadySatisfied, issue #1337), and the evidence
+			// kind that decides it.
 			refused.CandidateResultSHA256 = logs[repositorytests.LedgerKind(repositorytests.RunCandidate)]
+			refused.Evidence = decision.Summary.AlreadySatisfiedEvidence
 		}
 		return decision, nil, refused
 	}
@@ -322,15 +431,25 @@ func decisionRefusal(reason string, v project.Verification, results map[string][
 	return DecisionError{Reason: reason, Diagnostics: runDiagnostics(v, results)}
 }
 
-// runDiagnostics collects the excerpts of the runs that failed, in run order,
-// sanitized again with the manifest's secret-named env values. Only the runs
-// the runner diagnoses count: the cross run never carries an excerpt, and
-// one there is ignored.
+// runDiagnostics collects the failed runs' operator-only detail, in run
+// order: the output excerpts of the runs the runner diagnoses, sanitized
+// again with the manifest's secret-named env values, and the cross run's
+// failed test digests. Only the runs the runner diagnoses carry an
+// excerpt: the cross run never has one, and one there is ignored.
 func runDiagnostics(v project.Verification, results map[string][]repositorytests.Run) []RunDiagnostic {
 	literals := repositorytests.SecretLiterals(v.Env)
 	var out []RunDiagnostic
 	for _, name := range repositorytests.RunNames() {
 		if !repositorytests.Diagnoses(name) {
+			// The cross run reports no excerpt; its failed test digests
+			// name a "no-failing-test" refusal's discarded evidence
+			// (issue #1321).
+			for i, run := range results[name] {
+				if failed := failedTests(run.Tests); len(failed) > 0 && len(out) < maxRunDiagnostics {
+					out = append(out, RunDiagnostic{Run: name, Repetition: i + 1, ExitCode: run.ExitCode, Failed: failed,
+						CollectionErrors: len(run.CollectionErrorModules)})
+				}
+			}
 			continue
 		}
 		for i, run := range results[name] {
@@ -345,14 +464,30 @@ func runDiagnostics(v project.Verification, results map[string][]repositorytests
 	return out
 }
 
-// OperatorDiagnostics renders a refusal's run excerpts as log lines, one per
+// failedTests returns, sorted, the digests of a run's failed tests.
+func failedTests(tests map[string]string) []string {
+	var out []string
+	for id, status := range tests {
+		if status == repositorytests.Fail {
+			out = append(out, id)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// OperatorDiagnostics renders a refusal's run details as log lines, one per
 // failed run, for example
 //
 //	run=baseline repetition=1 exitCode=1 output="[ERROR] ...\n..."
+//	run=cross repetition=1 exitCode=1 failed="<digest> <digest>"
+//	run=cross repetition=1 exitCode=1 failed="<16 digests> (+N more)"
+//	run=cross repetition=1 exitCode=2 failed="<digest>" collectionErrors=1
 //
-// The excerpt is Go-quoted, so it stays on one line and cannot forge another
-// log record. Any other error has none. The lines never say "stopped safely",
-// not even inside the excerpt, so tools that collect stop lines into reports
+// The excerpt and the digest list are Go-quoted, so each stays on one line
+// and cannot forge another log record. Any other error
+// has none. The lines never say "stopped safely", not even inside the
+// excerpt, so tools that collect stop lines into reports
 // (tools/evaluation/run_battery.py) never pick up repository output.
 func OperatorDiagnostics(err error) []string {
 	var refused DecisionError
@@ -361,6 +496,23 @@ func OperatorDiagnostics(err error) []string {
 	}
 	lines := make([]string, 0, len(refused.Diagnostics))
 	for _, d := range refused.Diagnostics {
+		if len(d.Failed) > 0 {
+			listed := d.Failed
+			suffix := ""
+			if len(listed) > maxListedFailures {
+				suffix = " (+" + strconv.Itoa(len(listed)-maxListedFailures) + " more)"
+				listed = listed[:maxListedFailures]
+			}
+			line := "run=" + d.Run + " repetition=" + strconv.Itoa(d.Repetition) + " exitCode=" + strconv.Itoa(d.ExitCode) +
+				" failed=" + strconv.Quote(strings.Join(listed, " ")+suffix)
+			if d.CollectionErrors > 0 {
+				// Issue #1870: which failures are test modules that did
+				// not import on the base code, by count.
+				line += " collectionErrors=" + strconv.Itoa(d.CollectionErrors)
+			}
+			lines = append(lines, line)
+			continue
+		}
 		lines = append(lines, "run="+d.Run+" repetition="+strconv.Itoa(d.Repetition)+" exitCode="+strconv.Itoa(d.ExitCode)+
 			" output="+strconv.Quote(stopMarker.ReplaceAllString(d.Text, "stopped-safely")))
 	}
@@ -392,9 +544,13 @@ func testsStage(stage string, err error) string {
 }
 
 func knownStage(stage string) bool {
+	// A renewal or fence stop names its cause (issue #1861).
+	if base, ok := renewalBase(stage); ok {
+		return renewalStageBase(base)
+	}
 	switch stage {
 	case "source-rate-limited", "source-credential-rejected", "source-credential-invalid", "sandbox-runtime-class", "runs-deadline", "runs-renew", "runs-context",
-		string(stopDependencyKey), string(stopDependencyUnavailable), "already-satisfied-review-renew":
+		verificationWindowStage, string(stopDependencyKey), string(stopDependencyUnavailable), "already-satisfied-review-renew":
 		return true
 	}
 	if base, step, ok := strings.Cut(stage, "-"); ok {

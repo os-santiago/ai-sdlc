@@ -76,18 +76,19 @@ verifier logs for operators; see
 
 | Reason | Meaning |
 |---|---|
-| `incomplete-evidence` | The number of candidate runs differs from `repeat` |
+| `incomplete-evidence` | The number of candidate runs differs from `repeat`, other than a candidate that stopped repeating after a killed run (below) |
 | `invalid-delta` | A changed path is invalid or contradictory |
 | `harness-changed` | A path matching the manifest's `harnessGlobs` (build, dependency, test configuration, helper or data files) or its dependency `keyGlobs` was changed, other than a [dependency version update](#dependency-version-updates) of a `pom.xml` |
 | `test-deleted` | A test file was deleted or renamed |
 | `no-test-change` | No test file was changed |
+| `verification-out-of-memory`, then `verification-timeout` | Not a refusal: the runner observed the baseline, the cross run or a candidate repetition being killed by the out-of-memory killer or by the verification timeout ([infrastructure kill rule](#infrastructure-kill-rule-decidev9-issue-1303)); the verifier stops safely, as `uncertain` |
 | `uncertain` | Candidate runs disagree |
 | `candidate-dependencies-unavailable` | Not a refusal: the candidate runs failed only because the offline cache lacks an artifact the candidate's dependency version update needs ([missing-dependency rule](#missing-dependency-rule-decidev6-issue-1082)). The verifier stops safely; the candidate is not repaired |
 | `candidate-failed` | The candidate fails |
 | `no-cross-report` | With a report, the candidate run produced none, or the cross run produced none and the compile-failure rule does not apply |
 | `regression` | With a report, a test that passed on the baseline no longer passes |
 | `baseline-failing` | Without a report, the baseline fails |
-| `already-satisfied` | No test fails on the base code, the candidate changes only test files, and its new tests pass on the base code: the requested behaviour appears to exist already ([already-satisfied rule](#already-satisfied-rule-decidev7-issue-1100)). The verifier stops safely; the candidate is not repaired |
+| `already-satisfied` | No test fails on the base code, the candidate changes only test files, and its new tests pass on the base code: the requested behaviour appears to exist already ([already-satisfied rule](#already-satisfied-rule-decidev7-issue-1100)). The verifier stops safely; the candidate is not repaired. Since issue #1337 the verifier records it only on the independent reviewer's explicit confirmation; otherwise it records `no-failing-test` |
 | `no-failing-test` | No test passes on the candidate and either fails explicitly on the base code or, by the compile-failure rule, could not compile there |
 | `dependency-maintenance` | Not a refusal: the candidate passed by the [dependency maintenance rule](#dependency-maintenance), an installation policy that is off by default |
 | `candidate-analysis` | With the optional `verification.analysis`, an analysis command that passes on the baseline fails on the candidate |
@@ -126,7 +127,14 @@ from any module or source root. This fits languages with one class per file
 named after it (Java, Kotlin, Scala, Groovy). Go, TypeScript and a Kotlin
 class in a file named otherwise never map, and are refused as before. The
 keys are digests, so class names never leave the runner. The result line
-bound is now 96 KiB, which fits 512 tests with their keys.
+bound is derived from the case bound (issue #1868): `MaxTests` (8192) times
+160 bytes (a test's 64-hex identity and status, and its class key) plus a
+20 KiB reserve for every other field (16 KiB before the analysis findings
+of issue #1872), about 1.27 MiB. A tests pod's log of at
+most three such lines (about 3.8 MiB) stays below the kubelet's default
+10 MiB log rotation size, so rotation cannot cut a result set. The identity
+and the encoding did not change: no digest was shortened, and a controller
+built before the change refuses a longer line instead of misreading it.
 
 *When the list is incomplete.* The runner names files from three compiler
 forms: Maven's `[ERROR] path:[line,column]` (javac, kotlinc, scalac), Go's
@@ -189,6 +197,69 @@ request). Every component (verifier, `model-mailbox` runner, orchestrator,
 reviewer and publication controllers) must come from the same revision. An
 old runner refuses the unknown `locate` argument, so a verifier newer than
 its runner fails every verification closed.
+
+**Collection-failure rule (#1870).** This is the compile-failure rule for
+pytest. The most direct failing test of a Python change is a new test module
+that imports a name only the change adds. On the base code that module does
+not import, so pytest writes one error case named after the module
+(`<testcase classname="" name="tests.test_autoupdate"><error message="collection failure">`)
+instead of the module's tests, and stops the session with exit code 2. Before
+`decide/v14` the module's tests were therefore missing from the cross report,
+not failing, and the candidate was refused `no-failing-test`. Run 12 of
+context-peer#47 was refused this way twice: the cross run's only failed
+digest was this error case. With a report, such a test now counts as failing
+to pass when all of these hold:
+
+| Condition | Why |
+|---|---|
+| The test passes on the candidate (every repetition agrees) and is in neither the baseline nor the cross report | Only new tests count. An existing test of a modified module is missing only because the module did not import, which makes it collateral, not evidence |
+| The cross run exited non-zero, not 124 or 125, and its runner recorded at least one collection error | An infrastructure failure is not an import failure |
+| Every collection error belongs to exactly one changed test file, which is a `.py` file, whose module key no other file of the candidate tree, and no directory holding a `conftest.py`, has (`SharedClassKeys`, now also computed for added test files) | An unchanged test file, helper or module that does not import means something other than the new tests failed. A key two files share cannot be attributed, and neither can the key of a directory that holds a `conftest.py`: pytest names an import error in `tests/sub/conftest.py` after the directory, `tests.sub`, which `tests/sub.py` would otherwise claim. An `__init__.py` that raises is reported under each module, and a data directory such as pytest-datadir's `tests/test_foo/` next to `tests/test_foo.py` shares nothing |
+| The error is not in the baseline report | A module the base code cannot import with its own tests was broken already |
+| The test's class is the module key of an attributed error | Only module functions of that module (classname `tests.test_autoupdate`) map. A pytest class method (`tests.test_autoupdate.TestX`) or a report with a classname prefix never maps, and is refused as before |
+
+A harness file is never evidence: a candidate that changes one is refused
+`harness-changed` before any rule reads the runs.
+
+*Runner.* With `locate`, a failed cross run's result line carries
+`collectionErrorModules`: the identity of each case with an empty classname whose
+first failure element is `<error message="collection failure">`, mapped to
+the 16-hex key of its name read as a path (`tests.test_autoupdate` keys
+`tests/test_autoupdate`, which `tests/test_autoupdate.py` has). These are
+digests only, like `classes`. `ParseRun` accepts the field only on a failed
+run, only for failing tests, and only for identities that are not in
+`classes`. So each test still adds at most 160 bytes to a line, and the
+result line bound is unchanged.
+
+*Summary and review.* The tests are counted in `failToPass` and in
+`collectionFailToPass`, and their files are listed in `collectionErrorFiles`.
+Both fields are omitted otherwise, so other summaries and their digests are
+unchanged. The reviewer is told that these tests count only because their
+module could not be imported on the base code. This is file-level evidence
+that the module depends on the change, not that any test checks the
+requested behavior. The cross run's operator log line adds
+`collectionErrors=N` (a count) when the run had collection errors.
+
+*Gaming.* As with the compile-failure rule, a candidate gains nothing it
+could not get from an explicit failure. The candidate's test code runs in the
+cross run, so it can forge an error case, rewrite the report or fail to
+import on purpose. But a module that imports on the candidate and not on the
+base code observes the candidate's non-test change, and a test can already
+observe that change explicitly (by importing the new name inside the test,
+or by reading a changed file). A module whose tests assert nothing passes
+this rule the same way those tests would pass the explicit one. The rules
+never judge what a test asserts, which is why the reviewer is told the
+evidence is file-level. The conditions guard against misattribution: an
+unchanged file, a shared key, a base that was already broken, and collateral
+existing tests.
+
+*Upgrade.* The rule changes the decision rules, so `RulesVersion` is now
+`decide/v14`: commands signed under `decide/v13` no longer verify. Drain the
+inner loop first, or re-label the affected work, as for every rules version.
+An older runner never records collection errors, so the rule does not
+apply. An older verifier refuses a result line that carries them (strict
+decoding), so it fails closed. Every component must come from the same
+revision.
 
 ### Dependency version updates
 
@@ -311,12 +382,101 @@ the property's base value to its new value, with `property` set to its name.
 The overlay therefore resolves exactly those coordinates through the
 repository manager, and the reviewer sees each one
 (`pom.xml g:a via property name 1.9 -> 1.10.0`). A property read by a plugin
-version stays harness, like a literal plugin version.
+version stays harness, like a literal plugin version, except in a platform
+version move.
+
+<a id="platform-version-moves"></a>
+*Platform version moves* (issue #1499). A platform such as Quarkus is
+upgraded through one property that both its BOM import and its build plugin
+read:
+
+```xml
+<quarkus.version>3.32.1</quarkus.version>
+...
+<dependency><groupId>io.quarkus.platform</groupId><artifactId>quarkus-bom</artifactId>
+  <version>${quarkus.version}</version><type>pom</type><scope>import</scope></dependency>
+...
+<plugin><groupId>${quarkus.platform.group-id}</groupId><artifactId>quarkus-maven-plugin</artifactId>
+  <version>${quarkus.version}</version></plugin>
+```
+
+Moving the BOM alone does not build: the old plugin cannot read the new
+platform's model. So the property moves the BOM and the plugin together.
+Such a change is accepted (`project/pomplatform.go`) when all of these hold:
+
+- exactly one property changes, from coordinate text to a literal release,
+  and nothing else in the POM changes, not even a literal dependency version;
+- its name is a plain version property, as above, or ends in `.version` in a
+  namespace plugins read as parameters: `surefire.`, `failsafe.`, `jacoco.`,
+  `sonar.`, `quarkus.` or `kotlin.` (so `quarkus.version` qualifies, and
+  `quarkus.package.type` does not). Maven's and the JVM's own namespaces
+  (`project.`, `maven.`, `java.` and the rest of the list above) and the
+  reserved names stay refused;
+- in both POMs the property is defined exactly once, in `project/properties`,
+  and every mention of its name is exactly `${name}`, the whole `version`
+  leaf of either at least one BOM import (a dependency of
+  `project/dependencyManagement/dependencies` with one `scope` `import` and
+  one `type` `pom`) or at least one plugin of `project/build/plugins` or
+  `project/build/pluginManagement/plugins`. A plain dependency, a profile,
+  another property, a plugin configuration or any other reader refuses it;
+- every such BOM and plugin has one `groupId` and one `artifactId`, each a
+  literal or `${p}` for a property `p` defined exactly once in the whole POM,
+  in `project/properties`, with a literal value (not built-in, reserved or
+  the moved property). All of them share the BOMs' `groupId`, so a plugin
+  without a `groupId` (`org.apache.maven.plugins`) or of another group refuses
+  it;
+- no other file of the candidate tree reads the property, as above.
+
+Relaxing the reserved namespaces is safe for this shape only. They are
+reserved because a plugin may read a project property by name, without any
+`${...}` in the POM, as a parameter or, for Quarkus, as build configuration.
+A name that ends in `.version`, holds a release and is read only as the
+version of the platform's own BOM and plugins can only select a release of
+that platform, which is what the reviewer is shown. A property only BOM
+imports read is a plain property version update and keeps refusing these
+namespaces.
+
+Each BOM is recorded as a managed `bom` change and each plugin as a change
+with `plugin` set, all with `property`. The reviewer sees
+`pom.xml io.quarkus.platform:quarkus-maven-plugin ... via property
+quarkus.version 3.32.1 -> 3.33.5`, and the overlay resolves the candidate's
+dependencies under the new BOM from coordinates, without running the
+candidate's plugin
+([candidate overlays](../operations/dependency-cache.md#candidate-overlays)).
+
+<a id="advised-dependency-overrides"></a>
+*Advised dependency overrides* (issue #1531). When the admitted issue's
+body carries exactly one marker
+`<!-- ai-sdlc-advised-override: <manifest> <groupId>:<artifactId>:<version> -->`
+(filed by the [vulnerability intake](vulnerability-intake.md#advised-dependency-overrides)),
+one more pom.xml change is accepted, for the pom.xml the marker names only
+(`project/pomoverride.go`): `project/dependencyManagement/dependencies` gains
+exactly one dependency with exactly the marker's literal `groupId`,
+`artifactId` and release `version`, `type` `pom` and `scope` `import`, no
+attributes and no other child, placed before every BOM import of the base;
+the base lists at least one BOM import and not that BOM, and nothing else in
+the POM changes. Like every POM comparison, both files must be well-formed.
+Outside the root element only literal whitespace and comments are allowed;
+a CDATA section or a character reference there is refused, even though it
+decodes to whitespace. A second marker, even a malformed one, or a marker
+anywhere but on a line of its own refuses. The change is recorded as a managed `bom`
+change with `added` set (`from` empty), so the overlay resolves the candidate
+POM's BOM imports in order, the override first, and the reviewer is told the
+import was accepted only because the issue names it. It is never an upgrade
+for the dependency maintenance rule, so the pass needs a test that fails on
+the base code. The rules do not check what that test asserts, so the reviewer
+is asked to check that it asserts the resolved version. Without
+the marker every decision is unchanged. Accepting the override is a rules
+change, `decide/v13`: as with every rules version, work signed under
+`decide/v12` is not carried forward after the upgrade, so upgrade with no
+lane in flight or re-label the affected work.
 
 The decision summary lists every change as `dependencyVersionChanges`
 (`path`, `groupId`, `artifactId`, `managed`, `bom`, `from`, `to`, which
-is empty for a removal, and `property` for a property version update; it is
-omitted otherwise, so literal changes and their digests are unchanged). `bom` marks a managed dependency with scope
+is empty for a removal, `property` for a property version update,
+`added` for an advised override's import, and
+`plugin` for the plugin of a platform version move; each is omitted otherwise,
+so literal changes and their digests are unchanged). `bom` marks a managed dependency with scope
 `import`: moving it moves every version the BOM manages, and the reviewer's
 note says so. The field is omitted otherwise, so other summaries and their
 digests are unchanged. The reviewer gets an optional note (at most about
@@ -609,7 +769,12 @@ The candidate is now named `already-satisfied`, instead of
    baseline's) and passes on the candidate, and every such new test also
    passes on the base code: it is in the cross report with status pass. A
    new test skipped or missing there proves nothing, so the refusal stays
-   `no-failing-test`.
+   `no-failing-test`. Since `decide/v12` a test file the candidate modified
+   only by adding lines, whose tests all ran and passed on the candidate and
+   on the base code, is evidence too, without a new test
+   ([added assertions](#weakened-tests-are-no-evidence-added-assertions-are-decidev12-issue-1337));
+5. no test was weakened (since `decide/v12`, issue #1337; see
+   [weakened tests are no evidence](#weakened-tests-are-no-evidence-added-assertions-are-decidev12-issue-1337)).
 
 Condition 4 is not a safeguard. For a test-only candidate,
 `BuildTrees` makes the cross tree identical to the candidate tree (the base
@@ -664,26 +829,67 @@ qualify:
 The operator's confirmation, before the issue is closed, stays the final
 safeguard. Since issue #1102 the independent reviewer is asked first.
 
-**Reviewer confirmation (issue #1102).** With verification repair enabled
-(the only installation in which the answer can change anything), the
-verifier puts an `already-satisfied` decision to the independent reviewer
-before it records the stop. The question is fixed:
+**Reviewer confirmation (issue #1102).** Only an installation with
+verification repair enabled wires the reviewer; there the verifier puts an
+`already-satisfied` decision to the independent reviewer before it records
+the stop. The question is fixed (worded since issue #1337 to cover a
+modified test file):
 
-> Do the new tests exercise the issue's acceptance criteria against the
-> existing code?
+> Does the candidate's change to the test files add tests or assertions
+> that, run against the existing code, prove the issue's acceptance
+> criteria hold?
 
 The reviewer reads the signed issue's title, acceptance criteria and body and
-the candidate's changed test files (all of the delta), in one bounded call
-to the installed reviewer model, through the same loopback gateway and
+the candidate's changed test files (all of the delta): an added file as
+every line prefixed `+` (`ADDED`), and a modified file as unified diff hunks
+(`MODIFIED`, three lines of context) against its content in the verified base
+tree. Every content line starts with `+`, `-` or a space. A file line or
+path that holds any other line break (a lone CR, which Java also ends a line
+at, U+0085, U+2028 or U+2029) or a control character other than a tab makes
+the question incomplete. So file content cannot forge a file or hunk header,
+even for a reader that breaks lines at CR. The reviewer sees every changed line or
+is not asked: if a file's rendering is over its bound (24 KiB), all of them
+are over the total (64 KiB), a file is not UTF-8 text, holds such a
+character, or a diff is too large to compute, nothing is cut or left out. The question is incomplete, the
+verifier logs `already-satisfied review not asked: question incomplete` and
+the answer is `uncertain`. The fixed text states what was established, a
+sentence chosen by evidence kind (a new test passed on the base code, or
+lines added to existing test files, whose mapped tests passed), tells the
+reviewer to judge only what the candidate added and to answer NO for an
+addition that would not run as a test or asserts nothing. One bounded call
+goes to the installed reviewer model, through the same loopback gateway and
 credential the review controller uses, with the reviewer profile's model and
 call window. No pod runs and no run output is sent. The answer must end in
-exactly one `ANSWER: YES` or `ANSWER: NO` line:
+exactly one `ANSWER: YES` or `ANSWER: NO` line.
 
-| Answer | Outcome | Stop |
+**Only a confirmation resolves (issue #1337).** The decision carries its
+evidence kind (`Summary.AlreadySatisfiedEvidence`): `new-tests` (a new test
+identity passes on the base code, the `decide/v7` evidence) or
+`modified-files` (no new identity; the [added-assertion evidence](#weakened-tests-are-no-evidence-added-assertions-are-decidev12-issue-1337)).
+The stop the verifier records:
+
+| Reviewer | `new-tests` | `modified-files` |
 | --- | --- | --- |
-| `ANSWER: YES` | `confirmed` | `already-satisfied`, as before |
-| `ANSWER: NO` | `disagreed` | the repairable `no-failing-test` refusal, exactly as `Decide` names it for a candidate with a non-test change: its failure record (the canonical empty summary) and refusal fact, so verification repair asks once for a test that fails on the base code |
-| anything else, or no answer | `uncertain` | `already-satisfied`, as before |
+| `ANSWER: YES` (`confirmed`) | `already-satisfied` (resolved) | `already-satisfied` (resolved) |
+| `ANSWER: NO` (`disagreed`) | `no-failing-test`, no failure record: not repaired | `no-failing-test` with the canonical empty summary: repaired once, exactly as `decide/v11` |
+| anything else (`uncertain`) | `no-failing-test`, no failure record: not repaired | the repairable `no-failing-test`, as `decide/v11` |
+| not asked (`not-asked`: verification repair off) | `no-failing-test`, not repaired (no installation without verification repair repairs) | `no-failing-test`, not repaired, as `decide/v11` |
+
+So the flow console and the [delivery funnel](../operations/flow-console.md#delivery-funnel)
+count `already-satisfied` as resolved only when the reviewer explicitly
+confirmed it; every unconfirmed decision is an unresolved
+`verification-refused` stop. Before issue #1337, `uncertain` and an
+installation without verification repair recorded the resolved
+`already-satisfied` stop on the rules' evidence alone.
+
+The stop record keeps the reviewer's outcome and the evidence kind
+(`verification_stops.review` and `evidence`, migration 0079, issue #1371),
+the values the stop log prints. With admission feedback enabled, an
+unconfirmed decision that ends the lane gets the fixed
+[`already-satisfied-unconfirmed`](../operations/admission-feedback.md#already-satisfied-but-unconfirmed)
+stop comment instead of the generic `verification-refused` one: the tests
+already pass on the current code, so the author either closes the issue or
+adds a criterion that fails today.
 
 `uncertain` covers a missing reviewer configuration, an unavailable gateway,
 a failed or timed-out call, an answer with no answer line or with both, and
@@ -693,23 +899,37 @@ claim is renewed while the reviewer answers, so a stop is recorded only
 under the live claim and current authority; a claim that cannot be renewed
 stops the verification as uncertain (`already-satisfied-review-renew`).
 
-The reviewer is untrusted model output used only to disagree. Its answer
+The reviewer is untrusted model output used only to confirm. Its answer
 selects between two refusals; it can never make a candidate pass, never adds
-a failure record to any other refusal, and its text is never logged, stored
-or passed on: the repair's feedback is the fixed missing-tests text. Issue
-and test text inside the question are delimited untrusted blocks. A prompt
-injection in a test file can at most make the reviewer say YES (the status
-quo before this gate) or NO (one repair, the status quo before `decide/v7`).
+a failure record to any refusal, and its text is never logged, stored or
+passed on. Issue and test text inside the question are delimited untrusted
+blocks. A prompt injection in a test file can at most make the reviewer say
+YES: a resolved `already-satisfied` stop that refuses the candidate, which
+the operator confirms before closing the issue.
+
+**No repair after an unconfirmed new-test decision (issue #1337).** Until
+issue #1337 a disagreement with a `new-tests` decision was the repairable
+`no-failing-test`. A repair asked for a test that fails on the base code
+cannot add behaviour the base already has, and when the reviewer is right
+that the new tests miss the criteria, the work needs a rewritten issue or an
+operator, not a second generation from fixed feedback. So such a stop is not
+repaired. The trade-off: when the requirement really is unmet and the
+generator wrote irrelevant new tests, the one repair that might have found
+the work is no longer spent; the flow stops unresolved for the operator.
+`modified-files` evidence is weaker (see below), so an unconfirmed one keeps
+`decide/v11`'s repair. A `no-failing-test` refusal decided by `Decide`
+itself, for example one with a non-test change, keeps its repair.
 The question is asked at most once per verification: a verification claim
 is never reclaimed.
 
-The log line names the outcome after the stage, and
-`ai_sdlc_already_satisfied_reviews_total{outcome}` counts it
-([metrics](../operations/metrics.md)):
+The log line names the outcome and the evidence kind after the stage, and
+`ai_sdlc_already_satisfied_reviews_total{outcome}` counts each answer (not
+`not-asked`) ([metrics](../operations/metrics.md)):
 
 ```text
-verification reconciliation stopped safely: already-satisfied review=confirmed
-verification reconciliation stopped safely: refused-no-failing-test review=disagreed
+verification reconciliation stopped safely: already-satisfied review=confirmed evidence=new-tests
+verification reconciliation stopped safely: refused-no-failing-test review=disagreed evidence=modified-files
+verification reconciliation stopped safely: refused-no-failing-test review=not-asked evidence=new-tests
 ```
 
 The rate of `already-satisfied` stops, and how often the reviewer disagrees
@@ -721,10 +941,10 @@ the counter against the installed model.
 `no-failing-test` refuse the candidate, so it is never delivered. A
 generator that writes only passing tests, to escape a repair or because it
 did not find the work, costs at most the one repair the issue would
-otherwise have had, and the safe stop is named in the operator log and the
-flow console. The real cost of a wrong name is that a missing behaviour is
-stopped as already satisfied instead of being repaired once. The
-operator's confirmation catches that, and the work can be requested again.
+otherwise have had, and the stop is named in the operator log and the flow
+console. Since issue #1337 it is counted as resolved only on the reviewer's
+explicit confirmation, and the operator's confirmation before closing the
+issue stays the final safeguard; the work can be requested again.
 
 **Upgrade.** The rule changes the decision rules, so `RulesVersion` is
 `decide/v7`. Commands signed under `decide/v6` no longer verify, so drain the
@@ -738,6 +958,101 @@ it still records the refusal, but not its stop record, and the flow console
 then shows no decision for it. The verifier, migrator and flow console images
 must come from the same revision. No chart value or installer option
 changes.
+
+### Weakened tests are no evidence, added assertions are (`decide/v12`, issue #1337)
+
+`already-satisfied` reads a test-only candidate whose new tests pass on the
+base code as evidence that the behaviour exists. A test-only candidate can
+also make the suite pass on the base code by weakening it: deleting a test
+method that fails there, disabling it, or rewriting an assertion in place
+(the test keeps its identity and its pass). Since `decide/v12` such a
+candidate is never `already-satisfied`; it keeps the `no-failing-test`
+refusal and its repair, exactly as before `decide/v7`. Condition 5 of the
+rule holds only when all of these hold:
+
+- every test of the baseline report is in the candidate's report: a test
+  the candidate removed is gone whatever its baseline status (removing a
+  passing one already is a `regression`);
+- no test that ran on the baseline (pass or fail) is skipped on the
+  candidate: a disabled failing test is no evidence (disabling a passing one
+  already is a `regression`). A test skipped on both stays neutral;
+- no test file the candidate modifies lost a non-blank line of its base
+  content (`Change.RemovesLines`, set by `BuildTrees` from the base file and
+  the candidate file). The check counts lines, ignoring trailing whitespace,
+  line endings, blank lines and moves, and reads no language. A rewritten
+  assertion, a renamed import or a deleted check all count, so it errs
+  towards refusing the name, never towards granting it. An added file never
+  removes a line.
+
+**Added assertions are evidence for the reviewer.** Before `decide/v12`
+condition 4 needed a new test identity. quarkus-super-heroes #94
+(2026-12-16) asked for a limit the base already enforced after #88. The
+candidate added an assertion inside an existing test method of the
+existing test file, so no identity was new; `Decide` refused it
+`no-failing-test`, the reviewer gate never ran, and the repair regenerated
+the same shape (verifier log of the repaired attempt: `2026/12/16 19:59:40
+verification reconciliation stopped safely: refused-no-failing-test`, with
+no `review=` detail; generator trace: one edit of one test file, then one
+`build_test`). Since `decide/v12` condition 4 also holds, without a new
+test, as `modified-files` evidence (`modifiedEvidence`), when every
+modified test file:
+
+- only gained lines (`Change.RemovesLines` is false, see above) and gained
+  at least one non-blank line (`Change.AddsLines`). A change only to line
+  endings, trailing whitespace or the final newline is ignored: it gains no
+  line, so it is never `modified-files` evidence;
+- has at least one test in the candidate run whose class maps to the file
+  (the same class-to-file mapping as `Summary.ExecutedTestFiles`) and to no
+  other changed test file, nor to another file of the candidate tree, such
+  as an unchanged class with the same fully qualified name in another
+  module (`Change.SharedClassKeys`, set by `BuildTrees` from the tree);
+- has every such test passing on the candidate and in the cross run (the
+  base code with the candidate's test files).
+
+This shows only that the modified files' tests ran and passed on the base
+code. It does **not** show that an added line ran or asserts anything: a
+per-test report records one status per test, so a method the framework does
+not run (no `@Test`, or a JUnit 4 annotation in a JUnit 5 project), a
+commented-out assertion, an assertion inside a catch-all, after an early
+return or in a helper nothing calls, and an added comment all qualify
+exactly like a real assertion. That is why `modified-files` evidence is
+recorded as `already-satisfied` only on the reviewer's explicit
+confirmation, with every changed line of the file shown as diff hunks, and
+otherwise keeps `decide/v11`'s repairable `no-failing-test` (see
+[only a confirmation resolves](#already-satisfied-rule-decidev7-issue-1100)).
+Without verification repair no reviewer is asked, so the #94 shape stays a
+`no-failing-test` refusal there.
+
+A modified file with no test that ran (a helper, a fixture, a report shape
+whose class does not map to a path, such as a Go package or a pytest
+class), a class another file shares, a test there that was skipped or
+missing in either run, a blank-line-only addition, or a run without classes
+leaves the evidence unproven, and the refusal stays `no-failing-test` as
+before. New tests in added files are read as in `decide/v7`; when a new
+test identity passes on the base code, the evidence is `new-tests`.
+
+The weakening checks are fail-closed: they only remove the
+`already-satisfied` name and keep the repairable `no-failing-test`. Neither
+kind of evidence makes a candidate pass. Nothing in `Decide` involves a
+model: a comparison of test identities, statuses and classes, and line
+counts over the delta. The only model involvement is the existing reviewer
+gate, whose answer can only confirm.
+
+What the rules cannot see is listed above, and also a test whose body was
+weakened by adding lines only (an early return) for `new-tests` evidence;
+the reviewer's confirmation and the operator's confirmation before closing
+the issue are the safeguards.
+
+**Upgrade.** `decide/v12` changes the recipe revision, so work signed under
+`decide/v11` is rejected or skipped after the upgrade at every later stage
+that checks it, not only verification: a passed verification still waiting
+for review, publication or merge, or a pull request already opened from
+it, is not carried forward, and nothing converts its evidence. Upgrade with
+no lane in flight (no work item between admission and merge), or re-label
+the affected work afterwards, as for `decide/v11`
+([independent review](../operations/independent-review-controller.md)).
+The signature check is not relaxed. No schema, chart value, installer
+option or image contract changes beyond the verifier's revision.
 
 ### Rules `decide/v8` (issue #1092)
 
@@ -758,6 +1073,183 @@ without it still records the stop, without its decision, and the flow
 console then shows the generic `uncertain`. The verifier, migrator and flow
 console images must come from the same revision. No chart value or installer
 option changes.
+
+### Infrastructure kill rule (`decide/v9`, issue #1303)
+
+A run the runner kills decided the candidate before `decide/v9`. The runner
+turns a command that outlives `timeoutSeconds` into exit code 124, and an
+out-of-memory kill usually reaches it as 137 (a shell) or as a failed build.
+A killed candidate run was then the repairable `candidate-failed`, a killed
+cross run the repairable `no-failing-test` (its partial report shows no
+failure) or `no-cross-report`, and a killed baseline left a partial report
+against which regressions were counted, so a candidate could pass. Since
+verification runs two Maven modules and their integration tests inside
+Kata, close to the 600-second schema maximum, a timeout became likely, and
+each one spent the issue's single repair on misleading feedback.
+
+Now the runner reports what it observed, and the rules stop on it:
+
+1. `timedOut` (result line, exit code 124 only): the runner's own deadline
+   killed the command. A command that exits 124 by itself is not marked;
+2. `outOfMemory` (result line, failed runs only): the `oom_kill` counter of
+   the tests container's cgroup v2 `memory.events` grew across the run. It
+   counts every process of the cgroup and its descendants that any
+   out-of-memory killer killed. Without a readable counter before and after
+   the run nothing is observed, so that run is decided as before. An exit
+   code alone never sets it;
+3. after the delta refusals (`invalid-delta`, `harness-changed`,
+   `test-deleted`, `no-test-change`), which do not depend on the runs, any
+   run with `outOfMemory` stops the verification as
+   `verification-out-of-memory`, otherwise any run with `timedOut` as
+   `verification-timeout`, whatever else the runs show. No later rule, the
+   [dependency maintenance rule](#dependency-maintenance) included, decides
+   on a killed run;
+4. the candidate pod stops repeating after a killed repetition, so the
+   candidate evidence may hold fewer than `repeat` runs, the last of them
+   killed and no earlier one. Any other shortfall is `incomplete-evidence`,
+   and the verifier's transport accepts fewer result lines only in that
+   case.
+
+The outcome is an infrastructure stop, exactly like
+[`candidate-dependencies-unavailable`](#missing-dependency-rule-decidev6-issue-1082):
+`uncertain`, with no failure record, refusal fact or repair; the stop record
+names the decision (migration 0074), so the flow console shows the cause;
+the operator log names the cause and the first killed run (`run=candidate
+repetition=1`), followed by the failed runs' operator-only excerpts. Nothing
+is retried automatically. The operator raises `timeoutSeconds` or
+`verification.memory`, or waits for the cluster's load to ease, and gives
+the issue a new revision
+([runbook](../operations/verification-repair.md#retry-or-close-after-an-infrastructure-stop)).
+An out-of-memory kill may also come from the candidate itself (a memory
+leak, or a test that allocates without bound): check the excerpt and the
+change before raising the limit, since a larger one only delays such a kill.
+
+*Gaming.* The candidate's code runs in the cross and candidate runs, so it
+can hang or exhaust memory. The rule cannot make anything pass: the stop
+never delivers the candidate. A retry produces a new candidate, verified
+from the start: a hang or a leak that it still contains is killed again. A
+hang, deliberate or a genuine bug, only trades the candidate's own repair
+attempt for a safe stop the operator sees, with the excerpt that
+shows where the run hung. A printed 124 or 137 does nothing: only the
+runner's observation counts, and the result line is the runner's, written
+after the command and every process it started have ended.
+
+**Upgrade.** Commands signed under `decide/v8` no longer verify, so drain the
+inner loop (no verification queued or claimed) before upgrading. The runner
+in the mailbox image writes the new result fields, and the verifier refuses
+a result line with fields it does not know, so the verifier and mailbox
+images must come from the same revision, as they already must (an older
+verifier stops such a run as `uncertain` at `results`). Migration 0074 lets
+the verification stop record carry the two decisions on an uncertain stop.
+It only relaxes a check and the stop record's writer policy, as 0069 did, so
+a configuration upgrade may apply it (`store.RelaxationMigrations`). A
+verifier running against a schema without it still records the stop,
+without its decision, and the flow console then shows the generic
+`uncertain`. The verifier, migrator and flow console images must come from
+the same revision. No chart value or installer option changes.
+
+### Executed test files (`decide/v11`, issue #1022)
+
+`decide/v11` changes no outcome. It adds `Summary.ExecutedTestFiles`: the
+changed test files of which the first candidate run's report has at least
+one passing case whose recorded class maps to the file (the same mapping the
+baseline noise rule uses). A changed file the runner skipped (an `*IT` class
+outside Surefire, a disabled class), a helper or a fixture is not listed.
+`Summary.ExecutedTestFilesUnmatched` is set when the report has passing
+classed cases but none maps to a changed test file (a Go import path, a
+pytest class). The independent review lets only listed files stand in for a
+stronger level; same-level coverage does not depend on the list
+([level substitution](../operations/independent-review-controller.md#level-substitution)).
+
+### Baseline noise rule (`decide/v10`, issue #1317)
+
+Before `decide/v10` a test that passed on the candidate and failed in the
+cross run counted as fail-to-pass whatever the baseline showed. Since
+verification runs Failsafe integration tests that start the packaged
+application, such a test can fail because the application did not report
+its start in time under load (quarkus-super-heroes#87: rest-villains
+`UIResourceIT` errored with "Unable to determine the status of the running
+process"). A test in a module the candidate never touched that failed that
+way in the cross run (or in both the baseline and the cross run) and passed
+on the candidate passed a candidate whose own tests failed nowhere.
+
+With a report, a test that passes on the candidate and fails in the cross
+run is no longer counted in `failToPass` when:
+
+1. it already fails in the baseline report (`baselineNoise`): the base code
+   fails it without the candidate's tests, so its cross failure says nothing
+   about them;
+2. it is in the baseline report and its class, as the candidate run recorded
+   it, maps to none of the test source files the candidate adds or modifies
+   (`crossNoise`). The test's own source is then the base code's in both
+   runs, so a different result is either nondeterminism or an indirect
+   effect of a changed test resource, helper or base class, and neither
+   shows that the test checks the change. A modified test still counts.
+
+A class maps to a changed test source file in two ways. A class-per-file
+source (`.java`, `.kt`, `.scala`, `.groovy`, and a `.py` module, whose
+classname is the dotted module path) maps through the same keys the
+[compile-failure rule](#verification-with-the-repositorys-own-tests-repository-testsv1)
+uses. A JavaScript or TypeScript source also maps when the classname is
+the file's own path, or a trailing part of it (Vitest and Jest reporters
+write `src/foo.test.ts`, relative to their root); the match is on whole
+path components, so `oo.test.ts` does not map to `src/foo.test.ts`. Go and
+pytest reporters never write a file path as the classname, so `.go` and
+`.py` are not path extensions. Any other changed file, such as a test
+resource, maps to nothing, so adding
+`src/test/resources/.../UIResourceIT.txt` cannot bring a flaky, untouched
+`UIResourceIT` back as evidence.
+
+The trailing-part match can still over-attribute an untouched test's
+cross-run failure to a file the candidate changed (issue #1321): a
+basename-only JS classname (`foo.test.ts`) maps to a changed
+`*/foo.test.ts`; a Python dotted suffix (`x.test_a`) maps to a changed
+`*/x/test_a.py`; and the `.` of a classname folds to `/`, so a dotted
+classname also maps to a same-named file of another language
+(`tests.test_x` to a changed `*/tests/test_x.java`). Each case needs the
+candidate to change a test source whose trailing components equal the
+classname, and the reviewer sees that change in `changedTestFiles`.
+
+New tests are read as before, and a test failing in the baseline was already
+no regression. A candidate left without evidence is refused as the
+repairable `no-failing-test`, also when the discarded test is one it
+changed: a new test that fails on the base code answers it. The summary
+carries both counts (omitted when zero, so other summaries are unchanged),
+and the independent reviewer is told how many tests were not counted. An
+empty baseline report (a base that does not build) makes every test new, so
+neither exclusion applies; this is a known limit, not a change.
+
+A baseline that fails only in an untouched test never refuses a candidate by
+itself, before or after this rule: such a test is neither a regression nor
+evidence. A flake in the candidate run stays `candidate-failed`, since one run
+cannot tell it from a regression the candidate caused. Neither is an
+infrastructure stop: unlike the [infrastructure kill rule](#infrastructure-kill-rule-decidev9-issue-1303),
+the runner observes nothing, and the only signal is untrusted test output.
+Lower the flake rate in the manifest instead (for Quarkus integration tests,
+`quarkus.test.wait-time`; see
+[project manifest installation](../operations/project-manifest-installation.md#run-the-tests-of-the-required-ci-check-integration-tests)).
+
+*Fail-closed.* The rule only removes evidence: it can turn a pass into a
+refusal, never a refusal into a pass. A candidate cannot produce baseline
+noise, since the baseline runs the base code only; in the cross run, a
+failure of an existing test it did not change is what the rule discards.
+The cost is yield. These no longer count, so such a candidate gets the
+repairable `no-failing-test` and needs a new failing test:
+
+| Language | Evidence that no longer counts |
+|---|---|
+| any | a test the base code already fails, changed or not (a fix to a broken test, or an integration test that failed in both base code runs) |
+| Go | a table case added to an existing test without `t.Run` (no new test identity; a Go classname is the package path); an existing test whose golden file under `testdata` changed while the test file did not |
+| JavaScript, TypeScript | a modified existing `it()` whose reporter writes a classname other than the file's path |
+| Python | a modified test method of a pytest class (its classname adds the class to the module path) |
+| Java and other class-per-file languages | a resource-driven test whose resource changed but not its class; a test that fails on the base code only through a changed shared helper or base class; a class in a file named otherwise (a Kotlin file) |
+
+**Upgrade.** Commands signed under `decide/v9` no longer verify, so drain the
+inner loop (no verification queued or claimed) before upgrading. No result
+line field, decision, migration, chart value or installer option changes.
+The verifier and
+reviewer images must come from the same revision, as they already must (the
+reviewer decodes the summary strictly).
 
 **Known limits, for the reviewer.** A test file can weaken assertions or define
 its own entry point (for example `TestMain`). Rules cannot detect this; the
@@ -835,7 +1327,7 @@ container exits, so the pod still completes with the tests. Decisions:
   stays at 30–600 seconds. A manifest with services is refused
   (`ErrServiceBudget`) when the candidate run's deadline does not fit the
   signed command's 30-minute lifetime (`verification.MaxCommandAge`). That
-  deadline is 480 s of pulls, import wait and margin, plus the longest
+  deadline is 600 s of pulls, import wait and margin, plus the longest
   `readySeconds`, `repeat` × `timeoutSeconds` and the analysis. Otherwise
   a run that could still finish would end as a failure. Manifests without
   services are not bounded this way, so their validity is unchanged.
@@ -870,7 +1362,7 @@ succeeded pod, from the same container instance, as exactly one line.
   dependency cache that every run mounts read-only (no network; see
   [the dependency cache](../operations/dependency-cache.md)).
 - The workspace volume holds the tree and any build output (1 GiB, on disk).
-- At most 512 test cases, a 64 MiB report (decoded as a stream, see
+- At most 8192 test cases, a 64 MiB report (decoded as a stream, see
   [report reasons](../operations/executor-failure-diagnostics.md)) and 16
   levels of suite nesting.
 - The verifier namespace's resource quota bounds what a run can request; the

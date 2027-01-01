@@ -24,6 +24,7 @@ describes what changes when the cluster offers no ReadWriteMany class.
 | Vulnerability intake `data` workspace | the intake scheduler's runs | the pods of that one run | ReadWriteOnce | `--storage-class` |
 | Per-run `source` workspaces of operator runs (`tools/tekton_ci_run.py`) | the administrator's CI runs: build-test, dependencies, npm, audit, image | the pods of that one run | ReadWriteOnce | the installed `--storage-class`, read from `ai-sdlc-config` when the run is created |
 | `deps-<key>` claims from `tools/dependency_cache_install.py prepare` | the administrator | as above | `--access-mode` | `--storage-class` of that tool |
+| `<database Service>-data` (`villains-db-data`, `heroes-db-data`) | the production role ([production delivery](production-delivery.md)) | the module's one PostgreSQL pod | ReadWriteOnce | `ai_sdlc_production_database_storage_class` defaults to the local-path class on kind. OpenShift up passes `storage.storageClass` (`--storage-class`) when set, otherwise the cluster default applies |
 
 Two things are outside this page: the kind-only `zot` delivery registry, which
 keeps its own Retain class, and the claims of the build runtime's local build

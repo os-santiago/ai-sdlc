@@ -162,12 +162,19 @@ def _remote_endpoint(url):
 
 
 def build_upstream(preset, *, url=None, model=None, cidr=None, bridge_address=BRIDGE_ADDRESS, port=BRIDGE_PORT,
-                   credential=False, seconds=None, callSeconds=None, reviewCallSeconds=None, directAnswers=None):
+                   credential=False, seconds=None, callSeconds=None, reviewCallSeconds=None, directAnswers=None,
+                   maxRequestBytes=None, omitSamplingParameters=None):
     """The validated upstream document of one preset.
 
     credential: whether the gateways send a bearer token. It names the
     installer-owned Secret, so later runs without --model-credential-file
-    keep the installed token. Required for `anthropic`."""
+    keep the installed token. Required for `anthropic`. maxRequestBytes
+    declares the upstream's largest request body (for example a proxy in
+    front of it that accepts less than the gateways' 144 KiB); omitted when
+    None, so the document stays as before. cidr is one address, or a list
+    of the private addresses an HTTPS name resolves to (#1603);
+    omitSamplingParameters (True) never sends temperature, for models that
+    refuse it, and is omitted otherwise."""
     if preset not in PRESETS:
         raise ValueError('Unknown model preset; choose one of ' + ', '.join(PRESETS))
     settings = {'seconds': seconds, 'callSeconds': callSeconds, 'reviewCallSeconds': reviewCallSeconds,
@@ -197,6 +204,10 @@ def build_upstream(preset, *, url=None, model=None, cidr=None, bridge_address=BR
     document = {'adapter': 'openai', 'url': url, 'model': model, 'cidr': cidr, 'port': endpoint_port}
     document.update(_windows(preset, settings))
     document['credentialSecret'] = CREDENTIAL_SECRET if credential else ''
+    if maxRequestBytes is not None:
+        document['maxRequestBytes'] = maxRequestBytes
+    if omitSamplingParameters:
+        document['omitSamplingParameters'] = True
     return _validator()(document)
 
 
@@ -673,13 +684,19 @@ def main(argv=None):
                         help='Directory for model-upstream.json and the credential file (default: current directory)')
     parser.add_argument('--model', help='Model sent upstream (anthropic default %s; local-bridge alias default %s)'
                         % (ANTHROPIC_MODEL, BRIDGE_ALIAS))
-    parser.add_argument('--url', help='openai-compatible: https://HOST/v1/chat/completions or '
+    parser.add_argument('--url', help='openai-compatible: https://HOST/v1/chat/completions (or under a provider '
+                        'prefix, such as https://HOST/oai/v1/chat/completions) or '
                         'http://PRIVATE-ADDRESS:PORT/v1/chat/completions; remote-bridge: the public '
                         'https://NAME/v1/chat/completions of the TLS front end')
     parser.add_argument('--token-file', type=Path,
                         help='remote-bridge: the service bearer token (one line, at least %d characters); default: '
                         'a new random token' % MIN_SERVICE_TOKEN)
-    parser.add_argument('--cidr', help='openai-compatible HTTPS: one private address/32 the name resolves to')
+    parser.add_argument('--cidr', action='append',
+                        help='openai-compatible HTTPS: a private address/32 the name resolves to (repeatable, up to '
+                        '8: list every address of a load-balanced name)')
+    parser.add_argument('--omit-sampling-parameters', action='store_true', default=None,
+                        help='Never send temperature upstream (for models that refuse it); recorded as '
+                        'omitSamplingParameters')
     parser.add_argument('--key-env', help='Environment variable holding the key (default %s for anthropic, %s for '
                         'openai-compatible)' % (ANTHROPIC_KEY_ENV, OPENAI_KEY_ENV))
     parser.add_argument('--key-file', type=Path, help='File holding the key (one token)')
@@ -700,6 +717,9 @@ def main(argv=None):
     parser.add_argument('--seconds', type=int)
     parser.add_argument('--call-seconds', type=int)
     parser.add_argument('--review-call-seconds', type=int)
+    parser.add_argument('--max-request-bytes', type=int,
+                        help='The upstream\'s largest request body in bytes (32768-16777216), when a proxy in front '
+                        'of it accepts less than the gateways\' 144 KiB; recorded as maxRequestBytes')
     parser.add_argument('--direct-answers', action=argparse.BooleanOptionalAction, default=None,
                         help='Send chat_template_kwargs.enable_thinking=false (llama.cpp, vLLM)')
     parser.add_argument('--force', action='store_true', help='Replace existing files')
@@ -710,6 +730,12 @@ def main(argv=None):
     args = parser.parse_args(argv)
     windows = {'seconds': args.seconds, 'callSeconds': args.call_seconds,
                'reviewCallSeconds': args.review_call_seconds, 'directAnswers': args.direct_answers}
+    if args.max_request_bytes is not None:
+        windows['maxRequestBytes'] = args.max_request_bytes
+    if args.omit_sampling_parameters:
+        windows['omitSamplingParameters'] = True
+    # One --cidr keeps the single-string form; several become a list.
+    cidr = args.cidr[0] if args.cidr and len(args.cidr) == 1 else args.cidr
     key = None
     extra_notes = None
     if args.regenerate_service_config and (args.preset != 'remote-bridge' or args.force):
@@ -755,7 +781,7 @@ def main(argv=None):
                            model=args.model, url=args.url, **windows)
     else:
         summary = generate(args.preset, args.output_dir, key=key, force=args.force, model=args.model, url=args.url,
-                           cidr=args.cidr, **windows)
+                           cidr=cidr, **windows)
     # Report only what is on disk under public names: the credential's value
     # never reaches standard output, and the report is rebuilt from the
     # written (public) upstream document rather than from in-memory values.

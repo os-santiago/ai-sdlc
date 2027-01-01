@@ -57,6 +57,7 @@ var (
 	imagePattern     = regexp.MustCompile(`^[a-z0-9][a-z0-9./:_-]*@sha256:[a-f0-9]{64}$`)
 	uuidPattern      = regexp.MustCompile(`^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$`)
 	verificationID   = regexp.MustCompile(`^verification-[a-f0-9]{64}$`)
+	formatID         = regexp.MustCompile(`^format-[a-f0-9]{64}$`)
 )
 
 // Runs of one verification. Each is one pod; the candidate pod runs the
@@ -66,6 +67,12 @@ const (
 	RunCross     = "cross"
 	RunCandidate = "candidate"
 )
+
+// RunFormat is the format step's single run (issue #1512): the manifest's
+// formatter on an exported candidate, before the candidate is captured. It
+// is not one of the verification's RunNames; its pod is named by a FormatID,
+// not a verification command.
+const RunFormat = "format"
 
 // RunNames lists the runs in order.
 func RunNames() []string { return []string{RunBaseline, RunCross, RunCandidate} }
@@ -80,6 +87,8 @@ func LedgerKind(run string) string {
 		return "tests"
 	case RunCandidate:
 		return "candidate"
+	case RunFormat:
+		return "format"
 	}
 	return ""
 }
@@ -99,11 +108,15 @@ type Pod struct {
 	MailboxImage   string // provides the static runner (copied by an init container) and workspace-transfer
 	RuntimeClass   string // installation sandbox RuntimeClass; required
 	VerificationID string // verification-<sha256> of the signed command
-	WorkItemID     string
-	Run            string // RunNames
-	SourceSHA      string
-	TreeSHA256     string
-	Verification   project.Verification
+	// FormatID (format-<sha256>) names the format run's pod instead of a
+	// verification command: exactly one of the two is set, FormatID
+	// exactly for RunFormat.
+	FormatID     string
+	WorkItemID   string
+	Run          string // RunNames
+	SourceSHA    string
+	TreeSHA256   string
+	Verification project.Verification
 	// DependencyCache is the sealed dependency cache claim
 	// (project.DependencyClaimName of the base tree's key) when the manifest
 	// declares verification.dependencies, and empty otherwise.
@@ -122,11 +135,27 @@ type Pod struct {
 // Names returns the settings ConfigMap (shared by the runs of one
 // verification) and the run's pod name.
 func (p Pod) Names() (config, pod string) {
-	if !verificationID.MatchString(p.VerificationID) || LedgerKind(p.Run) == "" {
+	if p.Run == RunFormat {
+		if p.VerificationID != "" || !formatID.MatchString(p.FormatID) {
+			return "", ""
+		}
+		prefix := "format-" + p.FormatID[7:39]
+		return prefix + "-inputs", prefix
+	}
+	if p.FormatID != "" || !verificationID.MatchString(p.VerificationID) || LedgerKind(p.Run) == "" {
 		return "", ""
 	}
 	prefix := "verify-" + p.VerificationID[13:45]
 	return prefix + "-inputs", prefix + "-" + LedgerKind(p.Run)
+}
+
+// command is the ID the pod's annotations name: the verification command or
+// the format run.
+func (p Pod) command() string {
+	if p.Run == RunFormat {
+		return p.FormatID
+	}
+	return p.VerificationID
 }
 
 // Workload is a pure compiler output: an immutable settings ConfigMap and the
@@ -141,7 +170,7 @@ func (p Pod) validate() error {
 		!imagePattern.MatchString(p.MailboxImage) || !executor.ValidRuntimeClass(p.RuntimeClass) ||
 		!uuidPattern.MatchString(p.WorkItemID) ||
 		!workspacebundle.ValidSourceSHA(p.SourceSHA) || !workspacebundle.ValidDigest(p.TreeSHA256) ||
-		p.Verification.Validate() != nil ||
+		p.Verification.Validate() != nil || (p.Run == RunFormat && (p.Verification.Format == nil || p.Summarize)) ||
 		(p.Verification.Dependencies == nil) != (p.DependencyCache == "") ||
 		(p.DependencyCache != "" && !project.ValidDependencyClaimName(p.DependencyCache)) ||
 		(p.DependencyOverlay != "" && (p.Run != RunCandidate || p.Verification.Dependencies == nil || p.Verification.Dependencies.OverlayPath == "" ||
@@ -198,7 +227,17 @@ func AnalysisSeconds(run string, v project.Verification) int {
 // analysis, the analysis timeouts, and, with services, the longest service
 // readiness wait.
 func DeadlineSeconds(run string, v project.Verification) int {
+	if run == RunFormat {
+		return FormatDeadlineSeconds(v)
+	}
 	return PullSeconds + ReadySeconds + v.ServiceReadySeconds() + Repetitions(run, v)*v.TimeoutSeconds + AnalysisSeconds(run, v) + MarginSeconds
+}
+
+// FormatDeadlineSeconds is the format pod's hard deadline: the pull, the
+// ready wait, the formatter's two runs and the margin (project.FormatSeconds);
+// 0 without a format section.
+func FormatDeadlineSeconds(v project.Verification) int {
+	return v.FormatSeconds()
 }
 
 // CompilePod renders one offline run. The repository's command is never in
@@ -214,8 +253,12 @@ func CompilePod(p Pod) (Workload, error) {
 	}
 	settingsSHA := authority.Digest(settings)
 	configName, name := p.Names()
-	labels := map[string]any{"app.kubernetes.io/part-of": "ai-sdlc", "ai-sdlc.io/component": "repository-tests", "ai-sdlc.io/work-item": p.WorkItemID}
-	common := map[string]any{"ai-sdlc.io/command": p.VerificationID, "ai-sdlc.io/settings-sha256": settingsSHA}
+	component := "repository-tests"
+	if p.Run == RunFormat {
+		component = "candidate-format"
+	}
+	labels := map[string]any{"app.kubernetes.io/part-of": "ai-sdlc", "ai-sdlc.io/component": component, "ai-sdlc.io/work-item": p.WorkItemID}
+	common := map[string]any{"ai-sdlc.io/command": p.command(), "ai-sdlc.io/settings-sha256": settingsSHA}
 	podAnnotations := map[string]any{"ai-sdlc.io/run": p.Run, "ai-sdlc.io/source-sha": p.SourceSHA, "ai-sdlc.io/tree-sha256": p.TreeSHA256}
 	for k, v := range common {
 		podAnnotations[k] = v
@@ -250,7 +293,11 @@ func CompilePod(p Pod) (Workload, error) {
 	disk.Add(resource.MustParse(runnerVolume))
 	quota := map[string]any{"cpu": p.Verification.CPU, "memory": p.Verification.Memory, "ephemeral-storage": disk.String()}
 	command := []string{RunnerPath, "run", SettingsDirectory + "/verification.json", ScratchDirectory, p.SourceSHA, p.TreeSHA256, fmt.Sprint(Repetitions(p.Run, p.Verification))}
-	if Analyzes(p.Run, p.Verification) {
+	if p.Run == RunFormat {
+		// The format run takes no optional argument: it never analyzes,
+		// diagnoses, summarizes or locates.
+		command = []string{RunnerPath, "format", SettingsDirectory + "/verification.json", ScratchDirectory, p.SourceSHA, p.TreeSHA256}
+	} else if Analyzes(p.Run, p.Verification) {
 		// Only manifests with analysis add the argument, so every other pod
 		// renders exactly as before.
 		command = append(command, AnalyzeArgument)
@@ -307,6 +354,10 @@ func CompilePod(p Pod) (Workload, error) {
 	// is up first; only manifests with services add containers or volumes,
 	// so every other pod renders exactly as before.
 	services, serviceVolumes := serviceSidecars(p.Verification)
+	if p.Run == RunFormat {
+		// A formatter needs no backing service.
+		services, serviceVolumes = nil, nil
+	}
 	pod := map[string]any{"apiVersion": "v1", "kind": "Pod", "metadata": map[string]any{"name": name, "namespace": p.Namespace, "labels": labels, "annotations": podAnnotations}, "spec": map[string]any{
 		"runtimeClassName": p.RuntimeClass, "automountServiceAccountToken": false, "enableServiceLinks": false, "restartPolicy": "Never",
 		"activeDeadlineSeconds": DeadlineSeconds(p.Run, p.Verification), "terminationGracePeriodSeconds": 1,

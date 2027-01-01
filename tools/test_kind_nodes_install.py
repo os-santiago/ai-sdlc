@@ -212,6 +212,36 @@ class ApplyTests(unittest.TestCase):
         self.assertTrue(kind_nodes.apply(node.run, 'podman', 'c', 'c-control-plane', self.WANT)['changed'])
         self.assertEqual(node.updates(), [['podman', 'update', '--pids-limit', '8192', 'c-control-plane']])
 
+    def test_create_env_selects_a_scoped_containers_conf_for_podman(self):
+        # The supported configuration path of the workaround: the node
+        # containers are created with pids_limit, so inspect and the cgroup
+        # agree from the start.
+        original = {'EXISTING': '1'}
+        with kind_nodes.create_env(original, 'podman', self.WANT) as env:
+            path = Path(env['CONTAINERS_CONF_OVERRIDE'])
+            self.assertEqual(path.read_text(), '[containers]\npids_limit = 8192\n')
+            self.assertEqual(env['EXISTING'], '1')
+            with kind_nodes.create_env(original, 'podman', self.WANT) as other:
+                self.assertNotEqual(other['CONTAINERS_CONF_OVERRIDE'], str(path))
+        self.assertFalse(path.exists())
+        for provider, want in [('docker', self.WANT), ('podman', None)]:
+            with kind_nodes.create_env(original, provider, want) as env:
+                self.assertEqual(env, {'EXISTING': '1'})
+
+    def test_stale_inspect_is_tolerated_only_for_podman_with_matching_live_limit(self):
+        node = FakeNode(pids=2048, live='8192', apply=False)
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            report = kind_nodes.apply(node.run, 'podman', 'c', 'c-control-plane', self.WANT)
+        self.assertEqual(report['pidsLimit'], 8192)
+        self.assertRegex(err.getvalue(), 'wanted 8192.*live inner 8192.*inspect 2048')
+        with self.assertRaisesRegex(ValueError, 'did not apply'):
+            kind_nodes.apply(node.run, 'docker', 'c', 'c-control-plane', self.WANT)
+
+    def test_podman_rejects_wrong_live_limit_even_when_inspect_matches(self):
+        node = FakeNode(pids=8192, live='2048', apply=False)
+        with self.assertRaisesRegex(ValueError, 'wanted 8192.*live inner 2048.*inspect 8192'):
+            kind_nodes.apply(node.run, 'podman', 'c', 'c-control-plane', self.WANT)
+
     def test_optional_memory_and_cpu_caps(self):
         node = FakeNode()
         want = {'pidsLimit': 8192, 'memory': 8 * 1024 ** 3, 'cpus': 6.5}
@@ -511,7 +541,8 @@ class InstallerWiringTests(unittest.TestCase):
         pass
 
     def drive(self, argv, installed_candidate=0, runtime_class=False, installed_fetch=0, node_limit=8192, existing=True,
-              calls=None, workers=0, full=None, running_candidate=0, shared=False):
+              calls=None, workers=0, full=None, running_candidate=0, shared=False, envs=None, fail_create=False,
+              override_path=None):
         import os
         import subprocess
         import offline_runtime
@@ -521,6 +552,12 @@ class InstallerWiringTests(unittest.TestCase):
             argv_ = [str(v) for v in command]
             if calls is not None:
                 calls.append(argv_)
+            if argv_[:3] == ['kind', 'create', 'cluster'] and envs is not None:
+                env = kwargs.get('env') or {}
+                override = env.get('CONTAINERS_CONF_OVERRIDE')
+                envs.append((env, Path(override).read_text() if override else None))
+                if fail_create:
+                    raise RuntimeError('create failed')
             if argv_[:3] == ['kind', 'get', 'clusters']:
                 return subprocess.CompletedProcess(argv_, 0, 'c\n' if existing else '')
             if argv_[:3] == ['kind', 'export', 'kubeconfig']:
@@ -589,7 +626,16 @@ class InstallerWiringTests(unittest.TestCase):
                  patch.object(install, 'read_resource', return_value=policy), \
                  patch.object(kind_nodes, 'apply_cluster', side_effect=apply_cluster), \
                  patch.object(offline_runtime, 'install', side_effect=AssertionError('nodes first')), extra:
-                install.main(argv + ['--cluster', 'c', '--provider', 'podman'])
+                try:
+                    if override_path is None:
+                        os.environ.pop('CONTAINERS_CONF_OVERRIDE', None)
+                    else:
+                        os.environ['CONTAINERS_CONF_OVERRIDE'] = str(override_path)
+                    install.main(argv + ['--cluster', 'c', '--provider', 'podman'])
+                finally:
+                    for env, _ in envs or []:
+                        if override_path is None:
+                            self.assertFalse(Path(env['CONTAINERS_CONF_OVERRIDE']).exists())
         return applied
 
     def test_workers_flow_through_to_tekton_probes_and_max_pods(self):
@@ -668,6 +714,41 @@ class InstallerWiringTests(unittest.TestCase):
             self.drive(['local', '--node-pids-limit', '2048', '--tekton-ci', '--tekton-ci-candidate-pods', '2'],
                        existing=False, calls=calls)
         self.assertFalse(any(c[:3] == ['kind', 'create', 'cluster'] for c in calls), 'refused before kind create')
+
+    def test_failed_create_removes_override(self):
+        with self.assertRaisesRegex(RuntimeError, 'create failed'):
+            self.drive(['local'], existing=False, envs=[], fail_create=True)
+
+    def test_podman_create_preserves_operator_override(self):
+        envs, err = [], io.StringIO()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory, 'operator.conf')
+            network = '[network]\nnetwork_backend = "netavark"\n'
+            path.write_text(network)
+            with contextlib.redirect_stderr(err):
+                with self.assertRaises(self.Reached):
+                    self.drive(['local', '--node-pids-limit', '16384'], existing=False, envs=envs, override_path=path)
+            self.assertEqual(envs[0][0]['CONTAINERS_CONF_OVERRIDE'], str(path))
+            self.assertEqual(envs[0][1], network)
+            self.assertEqual(path.read_text(), network)
+            self.assertIn('CONTAINERS_CONF_OVERRIDE', err.getvalue())
+            self.assertIn('pids_limit = 16384', err.getvalue())
+
+    def test_a_new_podman_cluster_is_created_with_the_requested_pids_limit(self):
+        # Issue #1370: podman 4.9 keeps reporting the creation value in
+        # inspect, so the cluster is created with a scoped containers.conf
+        # (CONTAINERS_CONF_OVERRIDE) carrying the requested pids_limit.
+        envs = []
+        with self.assertRaises(self.Reached):
+            self.drive(['local', '--node-pids-limit', '8192'], existing=False, envs=envs)
+        self.assertEqual(len(envs), 1)
+        _, conf = envs[0]
+        self.assertEqual(conf, '[containers]\npids_limit = 8192\n')
+        # An existing cluster is never created, so no override is passed.
+        envs.clear()
+        with self.assertRaises(self.Reached):
+            self.drive(['local'], envs=envs)
+        self.assertEqual(envs, [])
 
     def test_installed_quotas_count_when_tekton_ci_is_omitted(self):
         # 1100 + 6 x 768 = 5708 > 4096; the requested quotas alone (none) would fit.

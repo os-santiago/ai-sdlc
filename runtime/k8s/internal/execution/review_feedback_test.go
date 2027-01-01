@@ -20,6 +20,13 @@ func reviewFeedbackFixture(t *testing.T, ttl ...time.Duration) (*lifecycleFixtur
 
 func reviewFeedbackFixtureConfigured(t *testing.T, configure []func(*fixture), ttl ...time.Duration) (*lifecycleFixture, *store.DB, store.ReviewRun, store.ReviewClaim, reviewresult.Result) {
 	t.Helper()
+	return reviewFeedbackFixtureFinal(t, configure, "Add a boundary regression test.\nVERDICT: request_changes", ttl...)
+}
+
+// reviewFeedbackFixtureFinal is reviewFeedbackFixtureConfigured with the
+// reviewer's final request for changes.
+func reviewFeedbackFixtureFinal(t *testing.T, configure []func(*fixture), final string, ttl ...time.Duration) (*lifecycleFixture, *store.DB, store.ReviewRun, store.ReviewClaim, reviewresult.Result) {
+	t.Helper()
 	f, db, r := reviewJournalFixtureConfigured(t, nil, configure)
 	ctx := context.Background()
 	{
@@ -36,11 +43,18 @@ func reviewFeedbackFixtureConfigured(t *testing.T, configure []func(*fixture), t
 			t.Fatal(err)
 		}
 	}
-	c, result := reviewFeedbackEffects(t, f.Admin, db, r)
+	c, result := reviewFeedbackEffectsFinal(t, f.Admin, db, r, final)
 	return f, db, r, c, result
 }
 
 func reviewFeedbackEffects(t *testing.T, admin, db *store.DB, r store.ReviewRun) (store.ReviewClaim, reviewresult.Result) {
+	t.Helper()
+	return reviewFeedbackEffectsFinal(t, admin, db, r, "Add a boundary regression test.\nVERDICT: request_changes")
+}
+
+// reviewFeedbackEffectsFinal is reviewFeedbackEffects with the reviewer's
+// final request for changes.
+func reviewFeedbackEffectsFinal(t *testing.T, admin, db *store.DB, r store.ReviewRun, final string) (store.ReviewClaim, reviewresult.Result) {
 	t.Helper()
 	ctx := context.Background()
 	c := claimReview(t, db, r)
@@ -61,8 +75,8 @@ func reviewFeedbackEffects(t *testing.T, admin, db *store.DB, r store.ReviewRun)
 		if kind == "import" {
 			digest = tree
 		}
-		if db.AcknowledgeReviewEffect(ctx, e, uid, digest) != nil {
-			t.Fatal("effect")
+		if err := db.AcknowledgeReviewEffect(ctx, e, uid, digest); err != nil {
+			t.Fatalf("acknowledge %s effect: %v", kind, err)
 		}
 	}
 	for sequence := 1; sequence <= 2; sequence++ {
@@ -70,7 +84,7 @@ func reviewFeedbackEffects(t *testing.T, admin, db *store.DB, r store.ReviewRun)
 		if e != nil {
 			t.Fatal(e)
 		}
-		message := map[string]any{"role": "assistant", "content": "Add a boundary regression test.\nVERDICT: request_changes"}
+		message := map[string]any{"role": "assistant", "content": final}
 		finish := "stop"
 		if sequence == 1 {
 			message["content"] = nil
@@ -89,13 +103,16 @@ func reviewFeedbackEffects(t *testing.T, admin, db *store.DB, r store.ReviewRun)
 	}
 
 	effect, e := db.BeginReviewEffect(ctx, c, "export")
-	if e != nil || db.AcknowledgeReviewEffect(ctx, effect, pod, tree) != nil {
-		t.Fatal("export")
+	if e != nil {
+		t.Fatalf("begin export effect: %v", e)
+	}
+	if err := db.AcknowledgeReviewEffect(ctx, effect, pod, tree); err != nil {
+		t.Fatalf("acknowledge export effect: %v", err)
 	}
 	if db.ConfirmReviewCleanup(ctx, c) != nil {
 		t.Fatal("cleanup")
 	}
-	return c, reviewresult.Result{Verdict: "request_changes", FinalMessage: "Add a boundary regression test.\nVERDICT: request_changes", Iterations: 2, ReadCalls: 1}
+	return c, reviewresult.Result{Verdict: "request_changes", FinalMessage: final, Iterations: 2, ReadCalls: 1}
 }
 
 func TestReviewFeedbackExactPrivateHistoricalRecord(t *testing.T) {

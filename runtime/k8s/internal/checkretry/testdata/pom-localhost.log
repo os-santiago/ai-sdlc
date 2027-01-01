@@ -1,0 +1,4 @@
+2026-12-17T10:01:58.4410021Z ##[group]Run ./mvnw -B verify
+2026-12-17T10:02:11.0000000Z [INFO] Downloading from local: http://localhost:8081/repository/maven-public/com/acme/villain-api/1.0/villain-api-1.0.pom
+2026-12-17T10:02:12.0000000Z [ERROR] Failed to execute goal on project rest-villains: Could not resolve dependencies for project io.quarkus.sample.superheroes:rest-villains:jar:1.0: Could not transfer artifact com.acme:villain-api:pom:1.0 from/to local (http://localhost:8081/repository/maven-public/): Connect to localhost:8081 [localhost/127.0.0.1, localhost/0:0:0:0:0:0:0:1] failed: Connection refused
+2026-12-17T10:02:12.1000000Z ##[error]Process completed with exit code 1.

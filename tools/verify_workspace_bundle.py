@@ -230,9 +230,8 @@ walk('');console.log(JSON.stringify(out));"""))
                       observedContainerImageIDs=images, autonomousExecutionEnabled=False,
                       durationSeconds=round(time.monotonic()-started, 3))
     finally:
-        if namespace_uid:
-            network_probe.cleanup_namespace(command, namespace, namespace_uid)
-    report['temporaryResourcesRemoved'] = True
+        removed = network_probe.cleanup_namespace(command, namespace, namespace_uid) if namespace_uid else False
+    report['temporaryResourcesRemoved'] = removed
     return report
 
 

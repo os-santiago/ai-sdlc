@@ -17,10 +17,21 @@ import kind_nodes
 # Gi only, 1-999: the canonical quantity form, which the admission policy
 # compares as a string (1024Mi would arrive as 1Gi).
 SIZE = re.compile(r'[1-9][0-9]{0,2}Gi')
+# The longest size SIZE admits (999Gi).
+SIZE_LENGTH = 5
 DEFAULT_SIZE = '2Gi'
 # One resolution run (900 s at most) and its wait for the CI fetch pod.
 DEFAULT_WAIT = 1200
 MIN_WAIT, MAX_WAIT = 60, 1800
+
+
+def manifest_supported(project_manifest):
+    """Whether a project manifest declares what --dependency-overlay needs:
+    verification.dependencies.overlayPath (also what a repository rotation,
+    tools/install_rotation.py, keeps the option for)."""
+    verification = (project_manifest or {}).get('verification') if isinstance(project_manifest, dict) else None
+    dependencies = verification.get('dependencies') if isinstance(verification, dict) else None
+    return isinstance(dependencies, dict) and bool(dependencies.get('overlayPath'))
 
 
 def parse(args, project_manifest, repository_manager):
@@ -44,9 +55,7 @@ def parse(args, project_manifest, repository_manager):
     if 'credential' in repository_manager:
         raise ValueError('--dependency-overlay reads the repository manager anonymously; '
                          '--repository-manager-credential-file is not supported with it yet')
-    verification = (project_manifest or {}).get('verification')
-    dependencies = verification.get('dependencies') if isinstance(verification, dict) else None
-    if not isinstance(dependencies, dict) or not dependencies.get('overlayPath'):
+    if not manifest_supported(project_manifest):
         raise ValueError('--dependency-overlay requires --project-manifest with verification.dependencies.overlayPath')
     size = DEFAULT_SIZE if size is None else size
     if not isinstance(size, str) or not SIZE.fullmatch(size):

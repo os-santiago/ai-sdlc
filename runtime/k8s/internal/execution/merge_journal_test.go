@@ -627,3 +627,92 @@ func TestMergedRecordRefusesAnObservedReceipt(t *testing.T) {
 		})
 	}
 }
+
+// terminalMergeRequest re-signs the fixture's ready merge request over a
+// terminal gate observation of the same head (verifyGateAuthority with
+// refusal): required, a failed required check; otherwise a head held only by
+// failed checks that are not required (issue #1502). runs, when set, are
+// the infrastructure re-run's recorded runs.
+func terminalMergeRequest(t *testing.T, f *lifecycleFixture, r store.MergeRequest, c merging.Command, required bool, runs []mergegate.RunAttempt) store.MergeRequest {
+	t.Helper()
+	var g mergegate.Observation
+	if json.Unmarshal(r.Gate, &g) != nil {
+		t.Fatal("gate fixture")
+	}
+	g.Ready, g.Reasons, g.FailedAt, g.InfraRetryRuns = false, []string{mergegate.ReasonChecksNotPassed}, time.Now().Add(-time.Minute).UTC(), runs
+	g.RequiredCheckFailed, g.NonRequiredCheckFailed = required, !required
+	raw, _ := json.Marshal(g)
+	c.GateSHA256 = authority.Digest(raw)
+	return signedMergeRequest(t, f, r, c, raw)
+}
+
+// The non-required stop accepts only its own reasons (issue #1502). Each
+// other reason is refused for a request its own entry point accepts (a
+// ready request QueueMerge accepts for "", a required failure RefuseMerge
+// accepts, a non-required re-run record RecordInfraRetry accepts, a
+// non-required refusal for not-sent), so only the reason check refuses
+// it, and a refusal writes nothing. The positive controls show each request
+// was valid: its own entry point records it, and the allowed reasons stop
+// the publication.
+func TestMergeJournalRefusesOtherNonRequiredReasons(t *testing.T) {
+	ctx := context.Background()
+	runs := []mergegate.RunAttempt{{RunID: 901, Attempt: 1}}
+	for _, tc := range []struct {
+		reason string
+		build  func(*testing.T, *lifecycleFixture, store.MergeRequest, merging.Command) store.MergeRequest
+		accept func(*store.MergeJournal, store.MergeRequest) error
+	}{
+		{"", func(_ *testing.T, _ *lifecycleFixture, r store.MergeRequest, _ merging.Command) store.MergeRequest {
+			return r
+		}, func(j *store.MergeJournal, r store.MergeRequest) error { return j.QueueMerge(ctx, r) }},
+		{store.MergeRequiredCheckFailed, func(t *testing.T, f *lifecycleFixture, r store.MergeRequest, c merging.Command) store.MergeRequest {
+			return terminalMergeRequest(t, f, r, c, true, nil)
+		}, func(j *store.MergeJournal, r store.MergeRequest) error { return j.RefuseMerge(ctx, r) }},
+		{store.MergeRequiredCheckInfraRetry, func(t *testing.T, f *lifecycleFixture, r store.MergeRequest, c merging.Command) store.MergeRequest {
+			return terminalMergeRequest(t, f, r, c, false, runs)
+		}, func(j *store.MergeJournal, r store.MergeRequest) error { return j.RecordInfraRetry(ctx, r) }},
+		{store.MergeNotSent, func(t *testing.T, f *lifecycleFixture, r store.MergeRequest, c merging.Command) store.MergeRequest {
+			return terminalMergeRequest(t, f, r, c, false, nil)
+		}, func(j *store.MergeJournal, r store.MergeRequest) error {
+			return j.RefuseNonRequiredMerge(ctx, r, store.MergeNonRequiredCheckFailed)
+		}},
+	} {
+		t.Run("reason="+tc.reason, func(t *testing.T) {
+			f, db, r, c := mergeJournalFixture(t)
+			request := tc.build(t, f, r, c)
+			if e := db.RefuseNonRequiredMerge(ctx, request, tc.reason); e == nil {
+				t.Fatal("a non-required refusal admitted another reason", tc.reason)
+			}
+			if n := mergeRequestCount(t, f); n != 0 {
+				t.Fatal("a refused reason wrote to the journal", tc.reason, n)
+			}
+			if e := tc.accept(db, request); e != nil {
+				t.Fatal("control request invalid", tc.reason, e)
+			}
+			if n := mergeRequestCount(t, f); n != 1 {
+				t.Fatal("control request not recorded", tc.reason, n)
+			}
+		})
+	}
+	for _, reason := range []string{store.MergeNonRequiredCheckInfraFailure, store.MergeNonRequiredCheckFailed} {
+		t.Run("allowed="+reason, func(t *testing.T) {
+			f, db, r, c := mergeJournalFixture(t)
+			if e := db.RefuseNonRequiredMerge(ctx, terminalMergeRequest(t, f, r, c, false, nil), reason); e != nil {
+				t.Fatal("an allowed non-required reason refused", reason, e)
+			}
+			var n int
+			if e := f.Admin.Pool.QueryRow(`SELECT count(*) FROM merge_requests WHERE state='failed' AND reason=$1 AND claim_token IS NULL`, reason).Scan(&n); e != nil || n != 1 || mergeRequestCount(t, f) != 1 {
+				t.Fatal("allowed refusal not recorded", reason, n, e)
+			}
+		})
+	}
+}
+
+func mergeRequestCount(t *testing.T, f *lifecycleFixture) int {
+	t.Helper()
+	var n int
+	if e := f.Admin.Pool.QueryRow(`SELECT count(*) FROM merge_requests`).Scan(&n); e != nil {
+		t.Fatal(e)
+	}
+	return n
+}

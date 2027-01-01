@@ -1,0 +1,52 @@
+{
+  "schema": "ai-sdlc/daily-release-evidence/v1",
+  "revision": "0123456789abcdef0123456789abcdef01234567",
+  "date": "2026-12-27",
+  "cluster": {
+    "kind": "sno",
+    "platform": "openshift-4.21"
+  },
+  "install": {
+    "mode": "upgrade",
+    "result": "pass",
+    "from_revision": "89abcdef0123456789abcdef0123456789abcdef",
+    "seconds": 734
+  },
+  "flow": {
+    "lane": "fix",
+    "outcome": "pass",
+    "attempts": 1,
+    "stop_reason": null
+  },
+  "stages": [
+    {
+      "name": "admission",
+      "seconds": 41
+    },
+    {
+      "name": "generation",
+      "seconds": 512
+    },
+    {
+      "name": "verification",
+      "seconds": 438
+    },
+    {
+      "name": "review",
+      "seconds": 196
+    },
+    {
+      "name": "merge",
+      "seconds": 64
+    },
+    {
+      "name": "production-verification",
+      "seconds": 121
+    }
+  ],
+  "model": {
+    "calls": 87,
+    "input_tokens": 1843210,
+    "output_tokens": 61877
+  }
+}

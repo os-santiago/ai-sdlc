@@ -1,0 +1,8 @@
+2026-12-17T10:01:58.4410021Z ##[group]Run ./mvnw -B verify
+2026-12-17T10:02:09.9001234Z [INFO] Running io.quarkus.sample.superheroes.villain.DockerMessagesTest
+2026-12-17T10:02:10.1000000Z Error response from daemon: toomanyrequests
+2026-12-17T10:02:10.2000000Z ##[error]The runner has received a shutdown signal. This can happen when the runner service is stopped, or a manually started runner is canceled.
+2026-12-17T10:02:10.4000000Z [ERROR] Tests run: 2, Failures: 1, Errors: 0, Skipped: 0, Time elapsed: 0.4 s <<< FAILURE! -- in io.quarkus.sample.superheroes.villain.DockerMessagesTest
+2026-12-17T10:02:10.4300000Z org.opentest4j.AssertionFailedError: expected: <toomanyrequests> but was: <ok>
+2026-12-17T10:02:20.0000000Z [INFO] BUILD FAILURE
+2026-12-17T10:02:20.0100000Z ##[error]Process completed with exit code 1.

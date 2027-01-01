@@ -6,10 +6,12 @@
 //   - review repair: an authenticated independent request for changes of a
 //     verified candidate (ParentReviewID, FeedbackSHA256, BehaviorSHA256);
 //   - verification repair: a "candidate-failed" verification refusal of the
-//     candidate, with its recorded failure summary, or a missing-tests
-//     refusal ("no-test-change" or "no-failing-test") or a publication scope
-//     refusal ("out-of-publication-scope" or "delta-too-large"), with fixed
-//     feedback (FailureSHA256; docs/operations/verification-repair.md).
+//     candidate, with its recorded failure summary, a "candidate-analysis"
+//     refusal, with its recorded analysis summary (issue #1872), or a missing-tests
+//     refusal ("no-test-change" or "no-failing-test"), a publication scope
+//     refusal ("out-of-publication-scope" or "delta-too-large") or a module
+//     mismatch refusal ("module-mismatch"), with fixed feedback
+//     (FailureSHA256; docs/operations/verification-repair.md).
 package repair
 
 import (
@@ -94,11 +96,58 @@ func PublicationScopeRefusal(reason string) bool {
 	return reason == PublicationScopeRefusals[0] || reason == PublicationScopeRefusals[1]
 }
 
+// ModuleMismatchRefusal reports whether reason is the verification refusal
+// of a candidate that changes only modules other than the one its issue
+// explicitly declares (project.ModuleMismatch, issue #1353), decided before
+// any verification pod runs. With verification repair enabled it is
+// repairable once like a publication scope refusal: its repair receives
+// fixed feedback naming the declared module, which the executor reads from
+// the issue's own declaration (scopefit.DeclaredModule), never anything
+// derived from the candidate.
+func ModuleMismatchRefusal(reason string) bool { return reason == project.ModuleMismatch }
+
+// AnalysisRefusal is the verification refusal of a candidate whose analysis
+// command (verification.analysis) passed on the base and failed on the
+// candidate ("candidate-analysis", issue #1872). With verification repair
+// enabled it is repairable once with an analysis summary: the failed
+// commands' indexes and exit codes and, for a known tool, the locations and
+// rule codes it reported in files the candidate changed, never a message.
+const AnalysisRefusal = "candidate-analysis"
+
+// summaryRefusal is "candidate-failed" (store.VerificationFailureReason; the
+// store imports this package, so the literal is repeated and a test holds
+// them equal).
+const summaryRefusal = "candidate-failed"
+
+// SummaryRefusal reports whether reason is a repairable verification refusal
+// whose repair receives a failure summary read from the candidate's runs:
+// "candidate-failed" or "candidate-analysis".
+func SummaryRefusal(reason string) bool { return reason == summaryRefusal || reason == AnalysisRefusal }
+
+// SummaryShape reports whether a failure summary has the shape its refusal
+// reason admits, wherever a failure record or a repair feedback row is read:
+// a "candidate-failed" summary never lists analysis failures, a
+// "candidate-analysis" summary lists them and nothing else (failuresummary.
+// Valid keeps an analysis summary otherwise empty), and a fixed-feedback
+// refusal's is exactly empty. Any other reason has none.
+func SummaryShape(reason string, s failuresummary.Summary) bool {
+	switch {
+	case reason == summaryRefusal:
+		return !failuresummary.HasAnalysis(s)
+	case reason == AnalysisRefusal:
+		return failuresummary.HasAnalysis(s)
+	case FixedFeedbackRefusal(reason):
+		return failuresummary.IsEmpty(s)
+	}
+	return false
+}
+
 // FixedFeedbackRefusal reports whether reason is a repairable verification
 // refusal whose repair gets fixed feedback selected by the reason and an
-// empty failure summary: a missing-tests or a publication scope refusal.
+// empty failure summary: a missing-tests, a publication scope or a module
+// mismatch refusal.
 func FixedFeedbackRefusal(reason string) bool {
-	return MissingTestsRefusal(reason) || PublicationScopeRefusal(reason)
+	return MissingTestsRefusal(reason) || PublicationScopeRefusal(reason) || ModuleMismatchRefusal(reason)
 }
 
 // Assignment adds the private evidence as untrusted data and a previously

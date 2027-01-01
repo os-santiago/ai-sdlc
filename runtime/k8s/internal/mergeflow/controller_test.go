@@ -111,3 +111,28 @@ func TestWaitNamesEachBlocker(t *testing.T) {
 		t.Fatal("pre-send stop hid the thread blocker", got)
 	}
 }
+
+// A gate that refused the pull request is named by a bounded reason in the
+// stop log, never by forge text (issue #1505).
+func TestGateDenialIsBoundedAndDiagnosable(t *testing.T) {
+	e := observationUnavailable(7, mergegate.DenialError{Reason: mergegate.DenialHeadParentMismatch})
+	var observation ObservationError
+	if !errors.Is(e, ErrMerge) || !errors.As(e, &observation) || observation.PullRequest != 7 || DiagnosticGate(e) != mergegate.DenialHeadParentMismatch {
+		t.Fatal("denial not diagnosable", e)
+	}
+	for err, want := range map[error]string{
+		observationUnavailable(7, mergegate.ErrGate):                              "unavailable",
+		observationUnavailable(7, errors.New("forge body")):                       "unavailable",
+		observationUnavailable(7, mergegate.DenialError{Reason: "forge body"}):    "unknown",
+		ObservationError{PullRequest: 7, Gate: "forge body"}:                      "unknown",
+		StopError{Stage: "gate-unavailable", Gate: mergegate.DenialChecksChanged}: mergegate.DenialChecksChanged,
+		StopError{Stage: "gate-unavailable", Gate: "forge body"}:                  "unknown",
+		StopError{Stage: "transport"}:                                             "",
+		ErrMerge:                                                                  "",
+		errors.New("forge body"):                                                  "",
+	} {
+		if got := DiagnosticGate(err); got != want {
+			t.Fatal("gate diagnostic", err, got, want)
+		}
+	}
+}

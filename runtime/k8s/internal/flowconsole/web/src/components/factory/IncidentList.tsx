@@ -2,7 +2,7 @@ import { Card, CardBody, CardTitle, EmptyState, EmptyStateBody, Label } from '@p
 import { stamp } from '../../format';
 import type { Translate } from '../../i18n';
 import type { FactoryIncidents } from '../../types';
-import { awaitingSummary, blockedSummary, laneName, stationLabel } from '../../utils/factory';
+import { awaitingSummary, blockedSummary, deliveryStopNote, laneName, stationLabel } from '../../utils/factory';
 
 export function IncidentList({ incidents, t }: { incidents: FactoryIncidents; t: Translate }) {
   const held = blockedSummary(incidents.blocked, t);
@@ -39,6 +39,7 @@ export function IncidentList({ incidents, t }: { incidents: FactoryIncidents; t:
                   {incident.kind} · {incident.diagnostic}{incident.module ? ` · ${incident.module}` : ''}
                 </div>
                 {incident.blocking && <div className="aisf-incident-note">{t('fx.blocking', { m: incident.module || '' })}</div>}
+                {incident.deliveryStop && <div className="aisf-incident-note">{deliveryStopNote(incident, t)}</div>}
                 {incident.drill && <div className="aisf-incident-note">{t('fx.drill')}</div>}
                 {incident.drillRollbackFailed && <div className="aisf-incident-note">{t('fx.drill.failed')}</div>}
                 {incident.resolved && incident.resolvedAt && (

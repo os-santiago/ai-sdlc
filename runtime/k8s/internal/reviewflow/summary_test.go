@@ -2,6 +2,7 @@ package reviewflow
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -10,6 +11,22 @@ import (
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/repositorytests"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/verificationflow"
 )
+
+// A decision that counted collection failures on the base says the
+// evidence is file-level (issue #1870), and one without them reads as before.
+func TestReviewerSeesCollectionFailureEvidence(t *testing.T) {
+	d, _ := json.Marshal(repositorytests.Decision{Passed: true, Summary: repositorytests.Summary{CrossExitCode: 2, CandidateRuns: 2, TestReport: true, FailToPass: 2,
+		CollectionFailToPass: 2, CollectionErrorFiles: []string{"tests/test_autoupdate.py"}, ChangedTestFiles: []string{"tests/test_autoupdate.py"}}})
+	text := verificationSummary(verificationflow.BehaviorProof{Version: verificationflow.BehaviorProofV2, Decision: d})
+	if !strings.Contains(text, `2 of the failing-to-passing tests count only because their test modules ["tests/test_autoupdate.py"] could not be imported (collected) on the base code`) ||
+		!strings.Contains(text, "file-level evidence") || strings.Contains(text, "compile") {
+		t.Fatal(text)
+	}
+	plain, _ := json.Marshal(repositorytests.Decision{Passed: true, Summary: repositorytests.Summary{TestReport: true, FailToPass: 1, ChangedTestFiles: []string{}}})
+	if text := verificationSummary(verificationflow.BehaviorProof{Version: verificationflow.BehaviorProofV2, Decision: plain}); strings.Contains(text, "imported") || strings.Contains(text, "file-level") {
+		t.Fatal(text)
+	}
+}
 
 func TestReviewerSeesTheRepositoryTestSummary(t *testing.T) {
 	d, _ := json.Marshal(repositorytests.Decision{Passed: true, Summary: repositorytests.Summary{CrossExitCode: 1, CandidateRuns: 2, Weak: true, FailToPass: 1, ChangedTestFiles: []string{"textutil/textutil_test.go"}}})
@@ -33,6 +50,30 @@ func TestReviewerSeesCompileFailureEvidence(t *testing.T) {
 	}
 	plain, _ := json.Marshal(repositorytests.Decision{Passed: true, Summary: repositorytests.Summary{TestReport: true, FailToPass: 1, ChangedTestFiles: []string{}}})
 	if text := verificationSummary(verificationflow.BehaviorProof{Version: verificationflow.BehaviorProofV2, Decision: plain}); strings.Contains(text, "compile") {
+		t.Fatal(text)
+	}
+}
+
+// Tests the baseline noise rule did not count (decide/v10, issue #1317) are
+// named for the reviewer, and a summary without them reads as before.
+func TestReviewerSeesBaselineNoise(t *testing.T) {
+	d, _ := json.Marshal(repositorytests.Decision{Passed: true, Summary: repositorytests.Summary{CrossExitCode: 1, CandidateRuns: 1, TestReport: true, FailToPass: 1,
+		BaselineNoise: 2, CrossNoise: 1, ChangedTestFiles: []string{"rest-heroes/src/test/java/HeroPictureTests.java"}}})
+	text := verificationSummary(verificationflow.BehaviorProof{Version: verificationflow.BehaviorProofV2, Decision: d})
+	if !strings.Contains(text, "Not counted as failing-to-passing: 2 tests already failing in the baseline, and 1 tests failing on the base code in test files the candidate did not change.") {
+		t.Fatal(text)
+	}
+	// Either count alone is named.
+	for _, s := range []repositorytests.Summary{{BaselineNoise: 1}, {CrossNoise: 1}} {
+		s.TestReport, s.FailToPass, s.ChangedTestFiles = true, 1, []string{}
+		one, _ := json.Marshal(repositorytests.Decision{Passed: true, Summary: s})
+		want := fmt.Sprintf("Not counted as failing-to-passing: %d tests already failing in the baseline, and %d tests failing", s.BaselineNoise, s.CrossNoise)
+		if text := verificationSummary(verificationflow.BehaviorProof{Version: verificationflow.BehaviorProofV2, Decision: one}); !strings.Contains(text, want) {
+			t.Fatal(text)
+		}
+	}
+	plain, _ := json.Marshal(repositorytests.Decision{Passed: true, Summary: repositorytests.Summary{TestReport: true, FailToPass: 1, ChangedTestFiles: []string{}}})
+	if text := verificationSummary(verificationflow.BehaviorProof{Version: verificationflow.BehaviorProofV2, Decision: plain}); strings.Contains(text, "Not counted") {
 		t.Fatal(text)
 	}
 }
@@ -67,6 +108,10 @@ func TestReviewerSeesDependencyVersionChanges(t *testing.T) {
 	property := dependencyVersionList([]project.DependencyVersionChange{{Path: "rest-villains/pom.xml", GroupID: "io.quarkiverse.openapi.generator", ArtifactID: "quarkus-openapi-generator-server", From: "2.24.0", To: "2.25.0", Property: "openapi-generator-server.version"}})
 	if property != "rest-villains/pom.xml io.quarkiverse.openapi.generator:quarkus-openapi-generator-server via property openapi-generator-server.version 2.24.0 -> 2.25.0" {
 		t.Fatal(property)
+	}
+	plugin := dependencyVersionList([]project.DependencyVersionChange{{Path: "pom.xml", GroupID: "io.quarkus.platform", ArtifactID: "quarkus-maven-plugin", Plugin: true, From: "3.32.1", To: "3.33.5", Property: "quarkus.version"}})
+	if plugin != "pom.xml io.quarkus.platform:quarkus-maven-plugin (build plugin, moved with the platform BOM) via property quarkus.version 3.32.1 -> 3.33.5" {
+		t.Fatal(plugin)
 	}
 	many := make([]project.DependencyVersionChange, project.MaxDependencyVersionChanges)
 	for i := range many {
@@ -113,6 +158,26 @@ func TestReviewerSeesTheDirectionOfDependencyVersionChanges(t *testing.T) {
 	text := note(up, down, removed)
 	if !strings.Contains(text, "Not an upgrade to a strictly newer release") || !strings.Contains(text, "g:down 2.17.1 -> 2.14.1; pom.xml g:gone 1.0 -> removed") ||
 		strings.Contains(text[strings.Index(text, "Not an upgrade"):], "g:up") {
+		t.Fatal(text)
+	}
+}
+
+// An advised dependency override (issue #1531) is named as an added BOM
+// import requested by the issue, never as a downgrade or removal.
+func TestReviewerSeesAnAdvisedOverride(t *testing.T) {
+	added := project.DependencyVersionChange{Path: "pom.xml", GroupID: "io.opentelemetry", ArtifactID: "opentelemetry-bom", Managed: true, BOM: true, Added: true, To: "1.67.0"}
+	if list := dependencyVersionList([]project.DependencyVersionChange{added}); list != "pom.xml io.opentelemetry:opentelemetry-bom (advised override: BOM import added to dependencyManagement ahead of every other BOM import, as the issue's advised override names; moves all versions it manages) added at 1.67.0" {
+		t.Fatal(list)
+	}
+	d, _ := json.Marshal(repositorytests.Decision{Passed: true, Summary: repositorytests.Summary{TestReport: true, FailToPass: 1, ChangedTestFiles: []string{}, DependencyVersionChanges: []project.DependencyVersionChange{added}}})
+	text := dependencyVersionsNote("issue", verificationflow.BehaviorProof{Version: verificationflow.BehaviorProofV2, Decision: d})
+	// The fail-to-pass is not presented as proof of the resolved version: the
+	// rules do not check what the test asserts, so the reviewer is asked to.
+	if strings.Contains(text, "shows the resolved version moved") ||
+		!strings.Contains(text, "Check that the new test asserts the resolved version of the advised package") {
+		t.Fatal("override evidence overstated", text)
+	}
+	if !strings.Contains(text, "accepted only because the issue names exactly this advised dependency override") || strings.Contains(text, "Not an upgrade") {
 		t.Fatal(text)
 	}
 }

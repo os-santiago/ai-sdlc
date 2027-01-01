@@ -198,6 +198,58 @@ func TestReviewDispatcherRealJournal(t *testing.T) {
 	}
 }
 
+// A provider HTTP 413 is the gateway saying the request does not fit the
+// upstream's limit (#1015): the review dispatcher names that stop
+// "provider-request-too-large" (the same mapping the generator path applies),
+// returns uncertain, and stops its own run — never published, never replayed.
+func TestReviewProviderTooLargeStopsRunUncertain(t *testing.T) {
+	profile := []byte(`{"version":"ai-sdlc.reviewer-profile/v1","model":"review-model","maxSteps":4,"maxSeconds":90,"maxTokens":2048,"aDevSHA256":"` + strings.Repeat("a", 64) + `"}`)
+	f, db, run := reviewJournalFixture(t, authority.Digest(profile))
+	c := claimReview(t, db, run)
+	pod := startReviewFixture(t, db, c)
+	var calls, publications atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, io.LimitReader(r.Body, 131073))
+		calls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(413)
+		w.Write([]byte(`{"error":{"message":"upstream request too large"}}`))
+	}))
+	defer server.Close()
+	provider, e := modelbroker.NewProvider(modelbroker.ProviderConfig{Endpoint: server.URL + "/v1/chat/completions", BearerToken: strings.Repeat("x", 48), AllowLoopbackHTTP: true})
+	if e != nil {
+		t.Fatal(e)
+	}
+	d := modelbroker.ReviewDispatcher{DB: db, Provider: provider, ConfigurationDigest: run.ConfigurationDigest,
+		Authority: reviewAuthorityFunc(func(_ context.Context, _ store.ReviewRun, claim store.ReviewClaim) (time.Time, error) {
+			return claim.Until, nil
+		}),
+		Mailbox: reviewPublisherFunc(func(context.Context, modelmailbox.Envelope) error {
+			publications.Add(1)
+			return nil
+		}),
+	}
+	raw := []byte(`{"model":"review-model","max_tokens":2048,"messages":[{"role":"user","content":"Inspect source"}]}`)
+	request := modelmailbox.Envelope{Version: modelmailbox.Version, Kind: "request", Attempt: fmt.Sprintf("%s-1", run.WorkItem), PodUID: pod, Sequence: 1, RequestSHA256: modelmailbox.Digest(raw), ExpiresAt: time.Now().Add(time.Minute).UnixMilli(), Payload: raw}
+	result, err := d.DeliverReview(context.Background(), c, profile, request)
+	if err == nil || result.HandoffConfirmed || !result.DispatchAttempted || result.FailureStage != "provider-request-too-large" {
+		t.Fatal("413 not named provider-request-too-large", result, err)
+	}
+	if calls.Load() != 1 || publications.Load() != 0 {
+		t.Fatal("provider retries or a publication escaped", calls.Load(), publications.Load())
+	}
+	var state string
+	if f.Admin.Pool.QueryRow(`SELECT state FROM review_runs WHERE id=$1`, run.ID).Scan(&state) != nil || state != "failed" {
+		t.Fatal("uncertain parent not stopped", state)
+	}
+	// A retry cannot spend a second call or reach the mailbox.
+	request.Sequence = 2
+	result, err = d.DeliverReview(context.Background(), c, profile, request)
+	if err == nil || result.DispatchAttempted || calls.Load() != 1 || publications.Load() != 0 {
+		t.Fatal("413 retry escaped stop", result, err)
+	}
+}
+
 // One review publication gets PublicationBound, never beyond the mailbox
 // window, so the transport can repeat a transiently failed pod observation
 // (#1016, #1020).

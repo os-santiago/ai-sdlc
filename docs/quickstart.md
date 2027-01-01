@@ -17,7 +17,9 @@ On an existing OpenShift cluster (the disposable beta), use
 `./install.sh openshift up --config FILE` instead. It installs the operators,
 then the stack, and `down` tears it down; see
 [OpenShift: quick start, one command](operations/openshift.md#quick-start-one-command).
-It is unit-tested only so far.
+A cluster administrator logs in once to bootstrap the
+[operator credential](operations/openshift-operator-credential.md); later
+commands renew it themselves and need no login. It is unit-tested only so far.
 
 ## Prerequisites
 
@@ -30,13 +32,22 @@ It is unit-tested only so far.
 | Linux inotify limits at the committed minimum | every profile | If the check fails with `inotify-limits-low`, run `sudo ./install.sh host --configure-host` once per boot; it is the only step that needs root, and quickstart never runs it for you. |
 | A GitHub repository you administer | `delivery`, `shadow` | No repository yet? [Create a sample target](sample-target.md) with `./install.sh sample-target --owner YOU`. The first install creates a native merge rule (ruleset), which needs admin rights. |
 | [GitHub CLI](https://cli.github.com/) logged in (`gh auth login`) as that account | `delivery` | The installation acts with this account; `gh auth status` output is discarded, never printed. |
-| A model service | `delivery` | A preset generates the upstream document and credential file: `anthropic` (API key from `ANTHROPIC_API_KEY` or a no-echo prompt), `openai-compatible` (URL and optional key), `local-bridge` (an agent CLI on this host), `remote-bridge` (that agent CLI published on a public HTTPS name, `--model-url`; [remote model bridge](operations/remote-model-bridge.md)). Or pass a reviewed upstream JSON ([model gateway adapters](operations/model-gateway-adapters.md)). |
-| A project manifest | `delivery` | Generated from the repository and stopped for your review (`--generate-manifest`, or Enter at the prompt), or a reviewed file ([project manifest](operations/project-manifest-installation.md)). `sample-target` writes one for the samples. |
+| A model service | `delivery` | A preset generates the upstream document and credential file: `anthropic` (API key from `ANTHROPIC_API_KEY` or a no-echo prompt), `openai-compatible` (URL and optional key), `local-bridge` (an agent CLI on this host), `remote-bridge` (development and evaluation only: that agent CLI published on a public HTTPS name, `--model-url`; [remote model bridge](operations/remote-model-bridge.md)). Or pass a reviewed upstream JSON. For your team's own endpoint, see [Bring your own model endpoint](operations/bring-your-own-model.md). |
+| A project manifest | `delivery` | Generated from the repository and stopped for your review (`--generate-manifest`, or Enter at the prompt), or a reviewed file ([project manifest](operations/project-manifest-installation.md), [bring your own repository](bring-your-own-repository.md)). `sample-target` writes one for the samples. |
 | Signed images for the checkout's commit | `delivery`, or any profile with `--flow-console` | Nothing to pass: by default quickstart resolves and verifies the images of the commit you checked out (a release tag's commit or a `main` commit) from the signed `containers` run. `--release TAG` (from a checkout of that release) or a reviewed `--images` lock override it; see [release images](#review-stop-and-release-images). |
 
 The `maintenance` profile needs only the first five rows: it installs the
 runtime from the committed image lock with no repository access, which is a
 quick way to check the host.
+
+**Windows and other hosts.** Native Windows is not a supported installer
+host: run under Git Bash or a Windows Python, the installer reports
+`platform-unsupported` with a link back here before it imports or changes
+anything. From Windows the clean entry paths are a WSL2 distribution or a
+Linux amd64 host. WSL2 is **not yet validated**: the Linux prerequisites
+above apply inside the distribution, including a working Podman or Docker
+installation. The validated fallback is a Linux amd64 host or VM; the
+[installation guide](installation.md) has the same steps.
 
 ## One-line bootstrap
 
@@ -215,7 +226,7 @@ The prompts, in order (press Enter to keep a default shown in brackets):
 | Cluster name `[ai-sdlc-eval]` | The name of a new kind cluster on this host. It also names the installation's state directory and working directory. Rerunning with the same name reconciles that installation. |
 | Profile `[delivery]` | `delivery`: a labelled issue becomes a reviewed, merged pull request. `shadow`: the runtime admits and plans issues but never changes the repository. `maintenance`: runtime only, no repository access. |
 | GitHub repository OWNER/REPO | The repository the installation serves (one per installation). |
-| Model preset (or a path to a reviewed upstream JSON) | `anthropic`, `openai-compatible`, `local-bridge` or `remote-bridge` (then also the public endpoint URL), which generate the upstream document (and credential file) into the working directory, or the path of your own upstream JSON. A key is read from the environment or a no-echo prompt and never printed. |
+| Model preset (or a path to a reviewed upstream JSON) | `anthropic`, `openai-compatible`, `local-bridge` or `remote-bridge` (development and evaluation only; then also the public endpoint URL), which generate the upstream document (and credential file) into the working directory, or the path of your own upstream JSON. A key is read from the environment or a no-echo prompt and never printed. |
 | Model credential file | A file with your upstream's bearer token, or Enter for none (a preset writes its own). Only its path is recorded. |
 | Project manifest JSON file (Enter to generate one) | Your reviewed manifest, or Enter to propose one from the repository. A proposal **stops the run** so you review `project-manifest.proposed.json` (and its `.review.md` notes); run the same command again to continue. |
 | Install now? `[y/N]` | After the plan summary: profile, switches, image revision, model upstream, host planning peak and configuration digest. Nothing has changed yet. |
@@ -296,10 +307,18 @@ them with measured values.
      where it would be).
 
    It prints the exact command it will run, for example
-   `./install.sh local --config …/install.json --github-auth gh-cli --flow-console --model-upstream upstream.json`.
+   `./install.sh local --config …/install.json --github-auth gh-cli --flow-console --admission-feedback --model-upstream upstream.json`.
+   With `delivery`, `--admission-feedback` comments once on an issue that
+   admission did not start, naming the fix
+   ([admission feedback](operations/admission-feedback.md#openshift-beta-and-quickstart-defaults));
+   `--no-admission-feedback` leaves it off. Rerunning an existing
+   `delivery` `quickstart.json` that has no `admissionFeedback` field turns it
+   on ([upgrade impact](operations/admission-feedback.md#openshift-beta-and-quickstart-defaults)).
+   If your `gh` session uses a fine-grained token, set `admissionFeedback` to
+   `false`: the installer refuses such a token at its credential step.
 3. **Shows the plan** (`./install.sh plan`): profile, review, publication,
-   merge and console switches, image revision, model upstream, host planning
-   peak and configuration digest. It asks for confirmation unless `--yes`.
+   merge, console and admission feedback switches, image revision, model
+   upstream, host planning peak and configuration digest. It asks for confirmation unless `--yes`.
 4. **Installs** with `./install.sh local` and the same guardrails.
 5. **Handles the merge rule ID.** Installed alone, the first `local` run
    creates the native merge rule, stops and asks you to set
@@ -443,8 +462,21 @@ the label step, and file it when you are ready:
 Filing alone does nothing; the `ai-sdlc:shadow` label, added by the account
 the installation authorized, starts the delivery. Watch it in the console:
 type the issue number in the Issue filter. For your own repository, write an
-issue in the same shape ([issue format](try-it.md#issue-format)) or pass it
-with `--title` and `--body FILE`.
+issue in the same shape or pass it with `--title` and `--body FILE`: it
+**must have a `## Acceptance criteria` heading with a bullet list**, or
+one of the other accepted forms listed in the
+[issue format](try-it.md#issue-format). A heading such as `## Expected`,
+`## Requirements` or a bare `## Acceptance` leaves it `needs-clarification`.
+The `delivery` profile turns on
+[admission feedback](operations/admission-feedback.md), so such an issue gets
+one comment naming the fix (`--no-admission-feedback` turns it off). To prepare your own repository's manifest
+so that verification runs what its CI runs, follow
+[bring your own repository](bring-your-own-repository.md).
+`--generate-manifest` also proposes an
+[issue form](bring-your-own-repository.md#issue-form) for your repository
+(`project-manifest.proposed.json.issue-form.yml` in the working directory):
+commit it there as `.github/ISSUE_TEMPLATE/ai-sdlc.yml` so issues start from
+the shape admission accepts. Quickstart never writes to your repository.
 
 ## Troubleshooting
 

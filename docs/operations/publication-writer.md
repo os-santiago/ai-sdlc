@@ -19,6 +19,26 @@ SHA is the Git object identity of exactly the commit it requested. Both commit
 message and PR title retain `[skip release]`; the issue is referenced rather than
 closed before the local production-test promotion completes.
 
+## Scope rules
+
+The writer plans only a delta inside the bound manifest's `publication`
+section: every changed path allowed (deny patterns and the always-denied
+repository automation win), each a non-empty UTF-8 text file with mode 0644
+before and after, and the delta within `maxChangedFiles`, `maxFileBytes` (and
+the writer's own 512 KiB bound) and `maxChangedBytes`, counted as each changed
+file's whole new content. These rules exist once, in
+`project.Publication.Violations`, which lists every violation of a candidate's
+changes. `publication.CheckScope`, used by the writer's plan, the publication
+controller's check before the source fetch and the verifier's
+[scope refusal](verification-repair.md#publication-scope-refusals), reduces
+that list to its reason class (`out-of-publication-scope` before
+`delta-too-large`). The executor's
+[scope check before handoff](verification-repair.md#scope-check-before-handoff)
+(#1296) applies the same function to a generation's workspace changes, so the
+generator is told the exact violations publication would refuse. That check
+grants nothing: the writer, publication and verification enforce the rules
+exactly as before.
+
 ## Commit identity
 
 The identity is installation configuration, not a property of the product. It

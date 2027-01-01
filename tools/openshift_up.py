@@ -1,4 +1,4 @@
-"""One command for the OpenShift beta: ./install.sh openshift up|down|status|bridge-sync --config FILE.
+"""One command for the OpenShift beta: ./install.sh openshift up|down|status|bridge-sync|credentials --config FILE.
 
 The beta runs on a disposable OpenShift cluster on the internet (epic #1141,
 item O13). One reviewed JSON file (spec/openshift-beta.schema.json, example
@@ -10,7 +10,12 @@ examples/openshift-beta.json) describes the whole stack:
   (2) with an internal delivery registry, the integrated registry's
   read-only preflight, and the opt-in disableRedirect patch; with
   production.bootstrap, the runtime base image seeded into the integrated
-  registry and the project manifest variant that names it (#1210); (3) the
+  registry and the project manifest variant that names it (#1210); with
+  console.route, its cookie Secret and Group created when absent, or a
+  refusal named console-route-prerequisite-missing in the preflight (#1351,
+  openshift_console_route_prerequisites), then the OAuth host resolved from
+  inside the cluster and a warning when console.route.oauthCIDRs misses an
+  address (#1315, openshift_console_route_dns); (3) the
   existing installer, ./install.sh local --platform openshift, with the flags
   the file derives (storage classes, the console Route and that variant
   included, and, once the production role has exposed it, --production-url
@@ -54,7 +59,9 @@ kubeconfig instead.
 --plan prints what up or down would do, and as which identity. For up it is
 offline: it reads no cluster and runs no tool. Every cluster call goes
 through kubectl or helm with the file's kubeconfig and context, or the
-installer identity's private kubeconfig; no Secret is ever read, and
+installer identity's private kubeconfig; no Secret is ever read (the
+console route's cookie Secret is checked by name only and, when absent,
+created with a value generated in-process and sent on stdin), and
 credential files are passed to the installer by path only.
 
 Unit-tested with a mocked cluster; not yet run against a live cluster
@@ -65,6 +72,7 @@ from contextlib import contextmanager
 import copy
 import fcntl
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -77,17 +85,24 @@ import tempfile
 import threading
 import time
 
-import candidate_install
 import console_route_options
 import delivery_registry
+import dependency_cache_auto_install
 import dependency_cache_warm_install as dependency_cache_warm
+import dependency_overlay_install
 import dependency_proxy_install
 import functools
+import github_client
 import install
 import install_console
+import install_options
+import install_stranding_preflight
 import openshift_bridge_egress as bridge_egress
+import openshift_console_route_dns as route_dns
+import openshift_console_route_prerequisites as route_prerequisites
 import openshift_install
 import openshift_installer_identity as installer_identity
+import openshift_operator_credential as operator_credential
 import openshift_production_manifest
 import project_install
 import repository_manager_install
@@ -118,6 +133,20 @@ OPERATORS_NAMESPACE = 'openshift-operators'
 PIPELINES_PACKAGE = 'openshift-pipelines-operator-rh'
 OSC_NAMESPACE = tekton_ci_install.SANDBOXED_CONTAINERS_NAMESPACE
 OSC_PACKAGE = 'sandboxed-containers-operator'
+INSTALL_PLAN = 'installplans.operators.coreos.com'
+# The owned Subscriptions' installPlanApproval (#1394): Automatic by default.
+# Manual is an opt-in (operators.*.installPlanApproval): OLM then generates
+# every InstallPlan of the Subscription's namespace as Manual, also for
+# Subscriptions up does not own (manual_approval_scope), and up approves only
+# the first InstallPlan of a Subscription it created (initial_install_plan).
+INSTALL_PLAN_APPROVALS = ('Manual', 'Automatic')
+DEFAULT_INSTALL_PLAN_APPROVAL = 'Automatic'
+SUBSCRIPTION_OPTIONS = ('installPlanApproval', 'startingCSV')
+TEKTON_ADDON = 'tektonaddons.operator.tekton.dev'
+TEKTON_INSTALLER_SET = 'tektoninstallersets.operator.tekton.dev'
+# Bounds of the component details a TektonConfig readiness timeout names.
+STATUS_MESSAGE_CHARS = 300
+STATUS_DETAIL_ITEMS = 4
 KATA_RUNTIME_CLASS = 'kata'
 
 RELEASE = 'ai-sdlc'
@@ -144,6 +173,11 @@ READ_BACKOFF_SECONDS = (2, 5, 10, 20, 30)
 # more than this budget plus one request.
 READ_RETRY_SECONDS = 90
 HELM_LIST_SECONDS = 60
+# An operator's CSV reaches Succeeded before its validating webhook serves:
+# the sandboxed containers operator's controller-manager, which serves the
+# KataConfig webhook, started about 20 s after its CSV did (#1605). A create
+# refused because the webhook could not be called is retried this long.
+WEBHOOK_UNAVAILABLE_SECONDS = 300
 KATA_WARNING = ('Deleting the KataConfig removes the kata runtime from the worker nodes: the Machine Config Operator '
                 'reverts and reboots every node of the selected pools, one at a time.')
 BACKUP_WARNING = ('Deleting ai-sdlc-runtime destroys the database backup PersistentVolumeClaim that Helm keeps '
@@ -179,6 +213,9 @@ QUICK_START = 'docs/operations/openshift.md#quick-start-one-command'
 # --- configuration ----------------------------------------------------------
 
 _NAME = re.compile(r'[a-z0-9]([-a-z0-9]*[a-z0-9])?')
+# The part after "PACKAGE." of an OLM ClusterServiceVersion name
+# (operators.*.startingCSV), such as v1.24.4.
+_CSV_VERSION = r'[a-z0-9]([-a-z0-9.+]*[a-z0-9])?'
 _RUNTIME_CLASS = re.compile(r'[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*')
 _REPOSITORY = re.compile(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+')
 _LOGIN = re.compile(r'[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?(?:\[bot\])?')
@@ -186,31 +223,64 @@ _LOGIN = re.compile(r'[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?(?:\[bot\])?'
 _TIMEOUT = re.compile(r'[1-9][0-9]{0,4}[sm]')
 _CIDR = re.compile(r'(?:[0-9]{1,3}\.){3}[0-9]{1,3}/[0-9]{1,2}')
 
-PATH_FIELDS = ('codexAuthFile', 'modelUpstream', 'modelCredentialFile', 'projectManifest')
-BOOLEAN_FLAGS = (('independentReview', '--independent-review'), ('publication', '--publication'), ('merge', '--merge'),
-                 ('reviewRepair', '--review-repair'), ('reviewVerdictReask', '--review-verdict-reask'),
-                 ('verificationRepair', '--verification-repair'), ('admissionFeedback', '--admission-feedback'),
-                 ('skipModelProbe', '--skip-model-probe'), ('tektonCI', '--tekton-ci'), ('delivery', '--delivery'),
-                 ('deliveryApproval', '--delivery-approval'), ('flowConsole', '--flow-console'),
-                 ('dependencyOverlay', '--dependency-overlay'), ('dependencyCacheAuto', '--dependency-cache-auto'),
-                 ('verificationDependencyMaintenance', '--verification-dependency-maintenance'))
-INTEGER_FLAGS = (('generationSeconds', '--generation-seconds'), ('generationSteps', '--generation-steps'),
-                 ('generationAnswerTokens', '--generation-answer-tokens'),
-                 ('generationToolCalls', '--generation-tool-calls'), ('generationToolSeconds', '--generation-tool-seconds'))
-# Integer fields whose installer range is narrower than 1-100000.
-INTEGER_BOUNDS = {'generationToolCalls': (candidate_install.MIN_TOOL_CALLS, candidate_install.MAX_TOOL_CALLS),
-                  'generationToolSeconds': (candidate_install.MIN_TOOL_SECONDS, candidate_install.MAX_TOOL_SECONDS)}
+# How a team brings its own model endpoint (the required model step).
+BYO_MODEL_GUIDE = 'docs/operations/bring-your-own-model.md'
+# The install fields openshift up translates mechanically, by kind, derived
+# from the option registry (tools/install_options.py, generic entries).
+PATH_FIELDS = tuple(field for field, _ in install_options.generic(install_options.PATH))
+BOOLEAN_FLAGS = install_options.generic(install_options.FLAG)
+# Boolean fields whose default is not off, from the option registry's
+# openshift up entry defaults (install_options.ENTRY_DEFAULTS): field -> the
+# install field that turns it on when absent. install.admissionFeedback is on
+# whenever install.publication is
+# (docs/operations/admission-feedback.md#openshift-beta-and-quickstart-defaults);
+# false opts out.
+BOOLEAN_DEFAULTS = {field: default.when for field, flag in BOOLEAN_FLAGS
+                    for default in [install_options.entry_default(flag, install_options.OPENSHIFT_UP)]
+                    if default is not None and default.value is True}
+# The one default of the install fields the registry gives a value
+# (install_options.value).
+ENVIRONMENT = install_options.value('--environment')
+GITHUB_AUTH = install_options.value('--github-auth')
+# install.dependencyCacheWarm: up warms with dependencyCacheAuto (an openshift
+# up entry default), waiting WARM_SECONDS, then WARM_CI_SECONDS for the CI cache.
+_WARM = install_options.entry_default('--dependency-cache-warm-seconds', install_options.OPENSHIFT_UP)
+WARM_SECONDS, WARM_WHEN = _WARM.value, _WARM.when
+WARM_CI_SECONDS = install_options.value('--dependency-cache-warm-ci-seconds')
+INTEGER_FLAGS = install_options.generic(install_options.INT)
+STRING_FLAGS = install_options.generic(install_options.STR)
+LIST_FLAGS = install_options.generic(install_options.LIST)
+# The range up checks for each integer field; the installer's plan then
+# checks the real rules.
+INTEGER_BOUNDS = install_options.integer_bounds()
+# The grammar up checks for each generic string and list entry, the
+# installer's own, with the longest value it admits ((pattern, longest); the
+# list entries: (pattern, most entries, longest entry)).
+STRING_PATTERNS = {'dependencyOverlaySize': (dependency_overlay_install.SIZE, dependency_overlay_install.SIZE_LENGTH),
+                   'dependencyCacheAutoSize': (dependency_cache_auto_install.SIZE,
+                                               dependency_cache_auto_install.SIZE_LENGTH),
+                   'repairBudget': (install_options.REPAIR_BUDGET, install_options.REPAIR_BUDGET_LENGTH),
+                   'tektonCIPipelinesOperatorUser': (tekton_ci_install.SERVICE_ACCOUNT_USER,
+                                                     tekton_ci_install.SERVICE_ACCOUNT_USER_LENGTH)}
+MAX_TEKTON_CI_REPOSITORIES = 32
+LIST_PATTERNS = {'tektonCIRepositories': (tekton_ci_install.REPOSITORY, MAX_TEKTON_CI_REPOSITORIES,
+                                          tekton_ci_install.REPOSITORY_LENGTH)}
+# Generic fields that only refine another feature: field -> the boolean
+# install field it requires.
+REFINES = {'dependencyOverlaySize': 'dependencyOverlay', 'dependencyOverlayWait': 'dependencyOverlay',
+           'dependencyCacheAutoSize': 'dependencyCacheAuto', 'dependencyCacheAutoWait': 'dependencyCacheAuto',
+           'deliveryApprovalTimeoutHours': 'deliveryApproval', 'deliveryImages': 'delivery',
+           'consoleImages': 'flowConsole', 'tektonCIPipelinesOperatorUser': 'tektonCI',
+           'tektonCIRepositories': 'tektonCI', 'tektonCICandidatePods': 'tektonCI', 'tektonCIFetchPods': 'tektonCI',
+           'repairBudget': 'verificationRepair'}
 # install.dependencyProxy: the installer's --dependency-proxy values.
 DEPENDENCY_PROXY = tuple(','.join(e) for e in (('maven',), ('npm',), dependency_proxy_install.ECOSYSTEMS))
-REPOSITORY_MANAGER_MODES = ('nexus',)
+REPOSITORY_MANAGER_MODES = ('nexus', 'external')
 MAX_REPOSITORY_MANAGER_CIDRS = 32
 MAX_EXTERNAL_REVIEW_ACTORS = 8
-INSTALL_FIELDS = ({'repository', 'environment', 'profile', 'images', 'runtimeClass', 'githubAuth', 'tektonCINodeSelector',
-                   'configureOpenShiftPipelines', 'deliveryRegistry', 'vulnerabilityIntake', 'productionUrl', 'timeout',
-                   'repositoryManager', 'dependencyProxy', 'externalReviewRepair', 'dependencyCacheWarm'}
-                  | set(PATH_FIELDS) | {k for k, _ in BOOLEAN_FLAGS} | {k for k, _ in INTEGER_FLAGS})
-# Flags `./install.sh plan` refuses: credentials and cluster changes belong to local.
-LOCAL_ONLY = ('codexAuthFile', 'modelCredentialFile', 'configureOpenShiftPipelines', 'timeout')
+INSTALL_FIELDS = install_options.install_fields()
+# Fields `./install.sh plan` never gets: credentials and cluster changes belong to local.
+LOCAL_ONLY = install_options.local_only()
 # console.route fields -> the installer's --console-route-* flags
 # (tools/console_route_options.py); each is checked against the chart schema.
 CONSOLE_ROUTE_FIELDS = (('group', '--console-route-group', 'group'),
@@ -219,12 +289,40 @@ CONSOLE_ROUTE_FIELDS = (('group', '--console-route-group', 'group'),
                         ('host', '--console-route-host', 'host'))
 CONSOLE_ROUTE_LISTS = (('oauthCIDRs', '--console-route-oauth-cidr'), ('apiServerCIDRs', '--console-route-api-cidr'))
 CONSOLE_ROUTE_REQUIRED = ('group', 'proxyImage', 'oauthCIDRs')
-CONSOLE_ROUTE_OPTIONAL = ('cookieSecret', 'host', 'apiServerCIDRs', 'cookieExpireHours')
+CONSOLE_ROUTE_OPTIONAL = ('cookieSecret', 'host', 'apiServerCIDRs', 'cookieExpireHours', 'prepare', 'members')
 STORAGE_FLAGS = (('storageClass', '--storage-class'), ('sharedStorageClass', '--shared-storage-class'))
 PRODUCTION_EXPOSURES = ('nodeport', 'route')
 _DNS_SUBDOMAIN = re.compile(r'[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?(\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)+')
 # The production role's module name grammar (roles/production/tasks/main.yml).
 _MODULE = re.compile(r'[a-z0-9]+([._-][a-z0-9]+)*')
+# production.repository, production.catalog and production.modules: another
+# repository's modules for the production role (roles/production/defaults:
+# ai_sdlc_production_repository, ai_sdlc_production_project and
+# ai_sdlc_production_modules). Modules without a database only: the
+# installer identity reads the production role's database Secrets by name
+# (installer_identity.PRODUCTION_SECRETS), which name the default modules.
+PRODUCTION_SOURCE_FIELDS = ('repository', 'catalog', 'modules')
+PRODUCTION_MODULE_REQUIRED = ('name', 'port', 'smoke')
+PRODUCTION_MODULE_OPTIONAL = ('path', 'page', 'nodePort')
+_PRODUCTION_REPOSITORY = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,99}/[A-Za-z0-9_.-]{1,100}')
+# production.modules[].name (at most 63 characters): an RFC 1035 label, as it
+# names a Service, and a maven-image --image name (tekton_ci_run.IMAGE_NAME),
+# so no consecutive hyphens.
+_PRODUCTION_MODULE_NAME = re.compile(r'[a-z][a-z0-9]*(-[a-z0-9]+)*')
+# The production role's system label: the repository name, lowercased.
+_LABEL_VALUE = re.compile(r'[a-z0-9]([-a-z0-9_.]{0,61}[a-z0-9])?')
+_PRODUCTION_CATALOG = re.compile(r'runtime/k8s/deploy/tekton-ci/projects/[a-z0-9][a-z0-9._-]{0,99}\.json')
+_MODULE_PATH = re.compile(r'[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*')
+_REQUEST_PATH = re.compile(r'/[A-Za-z0-9/_.-]*')
+
+
+def flag_enabled(spec, key):
+    """Whether a BOOLEAN_FLAGS field is on: its value, or its default
+    (BOOLEAN_DEFAULTS, else off) when the field is absent."""
+    if key in spec:
+        return spec[key] is True
+    when = BOOLEAN_DEFAULTS.get(key)
+    return bool(when and spec.get(when) is True)
 
 
 def _unique(pairs):
@@ -306,12 +404,24 @@ def _pool_selector(selector):
                          'every worker, schedulable control-plane nodes included)')
 
 
+def _subscription_options(spec, where, package):
+    """operators.*.installPlanApproval (Manual or Automatic) and
+    operators.*.startingCSV (a CSV of the subscribed package)."""
+    if 'installPlanApproval' in spec and spec['installPlanApproval'] not in INSTALL_PLAN_APPROVALS:
+        raise ValueError(where + '.installPlanApproval must be Manual or Automatic')
+    if 'startingCSV' in spec:
+        _string(spec['startingCSV'], where + '.startingCSV', maximum=253)
+        if not re.fullmatch(re.escape(package) + r'\.' + _CSV_VERSION, spec['startingCSV']):
+            raise ValueError(where + '.startingCSV must name a ClusterServiceVersion of ' + package + ' (' + package
+                             + '.vX.Y.Z)')
+
+
 def validate(config):
     """Every structural and cross-field rule, before anything runs. The
     installer's offline plan then checks the derived flags (up only)."""
     _fields(config, 'The configuration', ('apiVersion', 'kind', 'cluster', 'kubeconfig', 'context', 'install'),
             ('operators', 'configureImageRegistry', 'timeouts', 'console', 'production', 'storage', 'admins',
-             'installerIdentity', 'modelBridge'))
+             'installerIdentity', 'modelBridge', 'operatorCredential'))
     if config['apiVersion'] != API_VERSION or config['kind'] != KIND:
         raise ValueError('Unsupported configuration: apiVersion must be ' + API_VERSION + ' and kind ' + KIND)
     _string(config['cluster'], 'cluster', install.CLUSTER_NAME)
@@ -320,20 +430,24 @@ def validate(config):
     operators = config.get('operators', {})
     _fields(operators, 'operators', (), ('pipelines', 'sandbox'))
     pipelines = operators.get('pipelines', {})
-    _fields(pipelines, 'operators.pipelines', (), ('install', 'channel', 'source'))
+    _fields(pipelines, 'operators.pipelines', (), ('install', 'channel', 'source') + SUBSCRIPTION_OPTIONS)
     _bool(pipelines.get('install', True), 'operators.pipelines.install')
     for key in ('channel', 'source'):
         if key in pipelines:
             _string(pipelines[key], 'operators.pipelines.' + key, _NAME, 63)
+    _subscription_options(pipelines, 'operators.pipelines', PIPELINES_PACKAGE)
     sandbox = operators.get('sandbox', {'mode': 'existing'})
-    _fields(sandbox, 'operators.sandbox', ('mode',), ('channel', 'source', 'acknowledgeNoKernelSandbox', 'poolSelector'))
+    _fields(sandbox, 'operators.sandbox', ('mode',), ('channel', 'source', 'acknowledgeNoKernelSandbox', 'poolSelector')
+            + SUBSCRIPTION_OPTIONS)
     if sandbox['mode'] not in ('kata', 'crun', 'existing'):
         raise ValueError('operators.sandbox.mode must be kata, crun or existing')
-    for key in ('channel', 'source'):
+    _subscription_options(sandbox, 'operators.sandbox', OSC_PACKAGE)
+    for key in ('channel', 'source') + SUBSCRIPTION_OPTIONS:
         if key in sandbox:
             if sandbox['mode'] != 'kata':
                 raise ValueError('operators.sandbox.' + key + ' applies to mode kata only')
-            _string(sandbox[key], 'operators.sandbox.' + key, _NAME, 63)
+            if key in ('channel', 'source'):
+                _string(sandbox[key], 'operators.sandbox.' + key, _NAME, 63)
     if 'poolSelector' in sandbox:
         if sandbox['mode'] != 'kata':
             raise ValueError('operators.sandbox.poolSelector applies to mode kata only')
@@ -353,14 +467,14 @@ def validate(config):
     _string(spec['repository'], 'install.repository', _REPOSITORY, 201)
     if any(part in ('.', '..') for part in spec['repository'].split('/')):
         raise ValueError('install.repository is invalid')
-    _string(spec.get('environment', 'ai-sdlc-production'), 'install.environment', re.compile(r'[a-z0-9][a-z0-9-]{0,62}'))
+    _string(spec.get('environment', ENVIRONMENT), 'install.environment', re.compile(r'[a-z0-9][a-z0-9-]{0,62}'))
     if spec['profile'] not in ('maintenance', 'shadow', 'candidate', 'verification'):
         raise ValueError('install.profile must be maintenance, shadow, candidate or verification')
     if 'images' in spec:
         _string(spec['images'], 'install.images')
     if 'runtimeClass' in spec:
         _string(spec['runtimeClass'], 'install.runtimeClass', _RUNTIME_CLASS, 253)
-    if spec.get('githubAuth', 'none') not in ('none', 'gh-cli'):
+    if spec.get('githubAuth', GITHUB_AUTH) not in ('none', 'gh-cli'):
         raise ValueError('install.githubAuth must be none or gh-cli')
     for key in PATH_FIELDS:
         if key in spec:
@@ -371,7 +485,17 @@ def validate(config):
     _bool(spec.get('configureOpenShiftPipelines', False), 'install.configureOpenShiftPipelines')
     for key, _ in INTEGER_FLAGS:
         if key in spec:
-            _integer(spec[key], 'install.' + key, *INTEGER_BOUNDS.get(key, (1, 100000)))
+            _integer(spec[key], 'install.' + key, *INTEGER_BOUNDS[key])
+    for key, _ in STRING_FLAGS:
+        if key in spec:
+            _string(spec[key], 'install.' + key, *STRING_PATTERNS[key])
+    for key, _ in LIST_FLAGS:
+        if key in spec:
+            pattern, most, longest = LIST_PATTERNS[key]
+            _string_list(spec[key], 'install.' + key, pattern, 1, most, longest)
+    for key, feature in REFINES.items():
+        if key in spec and spec.get(feature) is not True:
+            raise ValueError('install.' + key + ' requires install.' + feature)
     selector = spec.get('tektonCINodeSelector', {})
     if not isinstance(selector, dict) or not all(isinstance(k, str) and isinstance(v, str) and k and '=' not in k
                                                  for k, v in selector.items()):
@@ -400,8 +524,12 @@ def validate(config):
                              + ' applies to mode external only')
     intake = spec.get('vulnerabilityIntake')
     if 'vulnerabilityIntake' in spec:
-        _fields(intake, 'install.vulnerabilityIntake', ('login',))
+        _fields(intake, 'install.vulnerabilityIntake', ('login',), ('policy',))
         _string(intake['login'], 'install.vulnerabilityIntake.login', _LOGIN, 50)
+        if 'policy' in intake:
+            # A path to an ai-sdlc.vulnerability-intake-policy/v1 file, relative to this file; the
+            # installer validates its content offline before any change (installer_policy).
+            _string(intake['policy'], 'install.vulnerabilityIntake.policy')
 
     # Cross-field rules that would otherwise surface only after the
     # operators are installed.
@@ -422,7 +550,10 @@ def validate(config):
         raise ValueError('install.publication requires install.independentReview')
     if spec.get('merge') and not spec.get('publication'):
         raise ValueError('install.merge requires install.publication')
-    if spec.get('merge') and spec.get('githubAuth', 'none') != 'gh-cli':
+    if spec.get('admissionFeedback') and not spec.get('publication'):
+        raise ValueError('install.admissionFeedback requires install.publication (it comments with the publication '
+                         'credential); remove it or set it to false')
+    if spec.get('merge') and spec.get('githubAuth', GITHUB_AUTH) != 'gh-cli':
         raise ValueError('install.merge requires install.githubAuth gh-cli')
     if spec.get('delivery') and not (spec.get('projectManifest') and spec.get('merge') and tekton):
         raise ValueError('install.delivery requires install.projectManifest, install.merge and install.tektonCI')
@@ -430,6 +561,8 @@ def validate(config):
         raise ValueError('install.deliveryRegistry and install.deliveryApproval require install.delivery')
     if spec.get('modelCredentialFile') and not spec.get('modelUpstream'):
         raise ValueError('install.modelCredentialFile requires install.modelUpstream')
+    if spec.get('modelUpstreamCaFile') and not spec.get('modelUpstream'):
+        raise ValueError('install.modelUpstreamCaFile requires install.modelUpstream')
     if spec.get('productionUrl') and not spec.get('flowConsole'):
         raise ValueError('install.productionUrl requires install.flowConsole')
     if config.get('configureImageRegistry') and (registry or {}).get('mode') != 'internal':
@@ -437,6 +570,7 @@ def validate(config):
     validate_dependencies_and_repairs(spec, tekton)
     validate_admins(config)
     validate_installer_identity(config)
+    operator_credential.validate(config, _integer, _string, _bool, _fields)
     validate_console(config)
     validate_production(config)
     validate_storage(config)
@@ -526,21 +660,7 @@ def validate_dependencies_and_repairs(spec, tekton):
     then checks what needs the project manifest's content."""
     manager = spec.get('repositoryManager')
     if 'repositoryManager' in spec:
-        _fields(manager, 'install.repositoryManager', ('mode', 'acceptTerms'), ('egressCIDRs',))
-        if manager['mode'] not in REPOSITORY_MANAGER_MODES:
-            raise ValueError('install.repositoryManager.mode must be nexus')
-        if manager['acceptTerms'] is not True:
-            raise ValueError('install.repositoryManager mode nexus runs Sonatype Nexus Repository Community Edition, whose '
-                             'EULA and mandatory usage telemetry provisioning would accept: review them and set '
-                             'install.repositoryManager.acceptTerms to true')
-        if 'egressCIDRs' in manager:
-            _string_list(manager['egressCIDRs'], 'install.repositoryManager.egressCIDRs', _CIDR, 1,
-                         MAX_REPOSITORY_MANAGER_CIDRS, 18)
-            try:
-                repository_manager_install.egress_cidrs(manager['egressCIDRs'])
-            except ValueError:
-                raise ValueError('install.repositoryManager.egressCIDRs must be distinct public IPv4 networks '
-                                 '(the upstream\'s addresses), never private, loopback or link-local') from None
+        validate_repository_manager(manager)
     if 'dependencyProxy' in spec and spec['dependencyProxy'] not in DEPENDENCY_PROXY:
         raise ValueError('install.dependencyProxy must be one of ' + ', '.join(DEPENDENCY_PROXY))
     review = spec.get('externalReviewRepair')
@@ -552,11 +672,20 @@ def validate_dependencies_and_repairs(spec, tekton):
         if not (spec.get('publication') and spec.get('merge') and spec.get('independentReview')):
             raise ValueError('install.externalReviewRepair requires install.publication, install.merge and '
                              'install.independentReview')
+    if spec.get('ciFailureRepair') and not (spec.get('publication') and spec.get('merge') and spec.get('independentReview')):
+        raise ValueError('install.ciFailureRepair requires install.publication, install.merge and install.independentReview')
     verification = spec['profile'] == 'verification'
     for key in ('dependencyOverlay', 'dependencyCacheAuto'):
         if spec.get(key) and not (verification and tekton and spec.get('projectManifest') and manager):
             raise ValueError('install.' + key + ' requires install.profile verification, install.tektonCI, '
                              'install.projectManifest and install.repositoryManager')
+    external = manager is not None and manager['mode'] == 'external'
+    if spec.get('dependencyOverlay') and external and 'credentialFile' in manager:
+        raise ValueError('install.dependencyOverlay reads the repository manager anonymously: '
+                         'install.repositoryManager.credentialFile is not supported with it yet')
+    if spec.get('dependencyCacheAuto') and external and not manager.get('egressCIDRs'):
+        raise ValueError('install.dependencyCacheAuto fills only through a repository manager whose egress is pinned: '
+                         'with mode external it requires install.repositoryManager.egressCIDRs')
     if 'dependencyCacheWarm' in spec:
         warm = spec['dependencyCacheWarm']
         _fields(warm, 'install.dependencyCacheWarm', (), ('enabled', 'seconds', 'required', 'ciSeconds'))
@@ -586,6 +715,46 @@ def validate_dependencies_and_repairs(spec, tekton):
         raise ValueError('install.generationToolCalls requires install.tektonCI and install.projectManifest')
     if 'generationToolSeconds' in spec and 'generationToolCalls' not in spec:
         raise ValueError('install.generationToolSeconds requires install.generationToolCalls')
+    if 'generationToolCalls' in spec and 'tektonCIRepositories' in spec and \
+            spec['repository'].lower() not in [r.lower() for r in spec['tektonCIRepositories']]:
+        raise ValueError('install.generationToolCalls builds with the repository\'s Tekton CI Maven cache: include '
+                         'install.repository in install.tektonCIRepositories')
+
+
+def validate_repository_manager(manager):
+    """install.repositoryManager: the in-cluster Nexus (mode nexus, with
+    acceptTerms) or an existing Nexus or Artifactory Maven group (mode
+    external, with url and an optional credentialFile), the installer's
+    --repository-manager nexus or --repository-manager-url."""
+    where = 'install.repositoryManager'
+    if not isinstance(manager, dict) or manager.get('mode') not in REPOSITORY_MANAGER_MODES:
+        raise ValueError(where + '.mode must be nexus or external')
+    if manager['mode'] == 'nexus':
+        _fields(manager, where + ' (nexus)', ('mode', 'acceptTerms'), ('egressCIDRs',))
+        if manager['acceptTerms'] is not True:
+            raise ValueError('install.repositoryManager mode nexus runs Sonatype Nexus Repository Community Edition, whose '
+                             'EULA and mandatory usage telemetry provisioning would accept: review them and set '
+                             'install.repositoryManager.acceptTerms to true')
+    else:
+        _fields(manager, where + ' (external)', ('mode', 'url'), ('credentialFile', 'egressCIDRs'))
+        if not repository_manager_install.valid_url(manager['url']):
+            raise ValueError(where + '.url must be an https:// URL of a Maven group, without credentials, query or '
+                             'fragment, whose path ends in / (for example https://nexus.example.com/repository/maven-public/)')
+        if 'credentialFile' in manager:
+            _string(manager['credentialFile'], where + '.credentialFile')
+            if 'egressCIDRs' not in manager:
+                raise ValueError(where + '.credentialFile requires ' + where + '.egressCIDRs: the dependency stage '
+                                 'that reads the credential may reach only the manager\'s networks')
+    if 'egressCIDRs' in manager:
+        nexus = manager['mode'] == 'nexus'
+        _string_list(manager['egressCIDRs'], where + '.egressCIDRs', _CIDR, 1, MAX_REPOSITORY_MANAGER_CIDRS, 18)
+        try:
+            repository_manager_install.egress_cidrs(manager['egressCIDRs'], public=nexus)
+        except ValueError:
+            raise ValueError(where + '.egressCIDRs must be distinct public IPv4 networks (the upstream\'s addresses), '
+                             'never private, loopback or link-local' if nexus else
+                             where + '.egressCIDRs must be distinct IPv4 networks of the manager, never loopback, '
+                             'link-local or multicast') from None
 
 
 def _chart_check(rule, value, where, maximum):
@@ -618,6 +787,17 @@ def validate_console(config):
     if 'cookieExpireHours' in route:
         rule = rules['cookieExpireHours']
         _integer(route['cookieExpireHours'], 'console.route.cookieExpireHours', rule['minimum'], rule['maximum'])
+    # up's own fields (#1351), never passed to the installer: whether up
+    # creates the cookie Secret and the Group when absent, and the Group's
+    # first members.
+    _bool(route.get('prepare', True), 'console.route.prepare')
+    if 'members' in route:
+        _string_list(route['members'], 'console.route.members', _USER, 1, MAX_ADMIN_USERS, 253)
+        if route.get('prepare') is False:
+            raise ValueError('console.route.members requires up to create the Group (console.route.prepare is false)')
+        if route['group'] == admin_group(config):
+            raise ValueError('console.route.members: console.route.group is admins.group, whose members are '
+                             'admins.users (every member is a Tekton CI administrator)')
     if not config['install'].get('flowConsole'):
         raise ValueError('console.route requires install.flowConsole')
 
@@ -628,7 +808,7 @@ def validate_production(config):
     if 'production' not in config:
         return
     production = config['production']
-    _fields(production, 'production', ('exposure',), ('appsDomain', 'linkModule', 'bootstrap'))
+    _fields(production, 'production', ('exposure',), ('appsDomain', 'linkModule', 'bootstrap') + PRODUCTION_SOURCE_FIELDS)
     if production['exposure'] not in PRODUCTION_EXPOSURES:
         raise ValueError('production.exposure must be route or nodeport')
     if 'appsDomain' in production:
@@ -641,7 +821,82 @@ def validate_production(config):
             raise ValueError('production.' + extra[0] + ' applies to exposure route only')
     if production.get('linkModule') and not config['install'].get('flowConsole'):
         raise ValueError('production.linkModule requires install.flowConsole')
+    validate_production_source(production, config['install'].get('environment', ENVIRONMENT))
     validate_production_bootstrap(config)
+
+
+def validate_production_source(production, namespace=None):
+    """production.repository, catalog and modules: all three or none. The
+    catalog is a committed Tekton CI catalog of that repository; each module
+    names its image, Deployment and Service, its directory (path, a catalog
+    module key, "." for a root module; default the name), its port, its API
+    smoke path, its page (a path whose answer contains <html, default /;
+    empty: none) and, for nodeport exposure, its NodePort. No database."""
+    namespace = ENVIRONMENT if namespace is None else namespace
+    present = [k for k in PRODUCTION_SOURCE_FIELDS if k in production]
+    if not present:
+        return
+    if len(present) != len(PRODUCTION_SOURCE_FIELDS):
+        raise ValueError('production.repository, production.catalog and production.modules are set together')
+    repository = _string(production['repository'], 'production.repository', _PRODUCTION_REPOSITORY, 201)
+    if any(part in ('.', '..') for part in repository.split('/')):
+        raise ValueError('production.repository is invalid: ' + repository)
+    if not _LABEL_VALUE.fullmatch(repository.split('/')[-1].lower()):
+        raise ValueError('production.repository names the system label: its name, lowercased, must be a Kubernetes'
+                         ' label value (up to 63 characters, beginning and ending with a letter or digit)')
+    catalog = _string(production['catalog'], 'production.catalog', _PRODUCTION_CATALOG, 200)
+    import tekton_ci_run
+    try:
+        project = tekton_ci_run.load_project(install.ROOT / catalog)
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        raise ValueError('production.catalog is not a valid Tekton CI catalog: ' + catalog + ' (' + str(error) + ')') from None
+    if project['repository'] != repository:
+        raise ValueError('production.catalog lists ' + project['repository'] + ', not production.repository')
+    modules = production['modules']
+    if not isinstance(modules, list) or not 1 <= len(modules) <= 8:
+        raise ValueError('production.modules must list 1 to 8 modules')
+    names, paths, ports = set(), set(), set()
+    for index, module in enumerate(modules):
+        where = 'production.modules[%d]' % index
+        _fields(module, where, PRODUCTION_MODULE_REQUIRED, PRODUCTION_MODULE_OPTIONAL)
+        name = _string(module['name'], where + '.name', _PRODUCTION_MODULE_NAME, 63)
+        if production['exposure'] == 'route' and (
+                len(name + '-' + namespace) > 63
+                or len(name + '-' + namespace + '.' + production.get('appsDomain', '')) > 253):
+            raise ValueError(where + '.name and the production namespace make a Route host label over 63'
+                             ' characters (<name>-<namespace>) or a host over 253')
+        path = module.get('path', name)
+        _string(path, where + '.path', None, 200)
+        if path != '.' and (not _MODULE_PATH.fullmatch(path) or any(part in ('.', '..') for part in path.split('/'))):
+            raise ValueError(where + '.path must be "." or a relative directory without dot segments')
+        entry = project['modules'].get(path)
+        if entry is None or entry['status'] != 'supported':
+            raise ValueError(where + ' builds ' + path + ', which is not a supported module of ' + catalog)
+        _integer(module['port'], where + '.port', 1, 65535)
+        _string(module['smoke'], where + '.smoke', _REQUEST_PATH, 256)
+        if 'page' in module and module['page'] != '':
+            _string(module['page'], where + '.page', _REQUEST_PATH, 256)
+        if production['exposure'] == 'nodeport':
+            if 'nodePort' not in module:
+                raise ValueError(where + '.nodePort is required with production.exposure nodeport')
+            ports.add(_integer(module['nodePort'], where + '.nodePort', 30000, 32767))
+        elif 'nodePort' in module:
+            raise ValueError(where + '.nodePort applies to production.exposure nodeport only')
+        if name in names or path in paths:
+            raise ValueError(where + ' repeats a module name or directory')
+        names.add(name)
+        paths.add(path)
+    if production['exposure'] == 'nodeport' and len(ports) != len(modules):
+        raise ValueError('production.modules must use distinct nodePort values')
+
+
+def production_modules(config):
+    """The module names the production role deploys: production.modules', or
+    the role's defaults (installer_identity.PRODUCTION_MODULES)."""
+    modules = config.get('production', {}).get('modules')
+    if modules is None:
+        return installer_identity.PRODUCTION_MODULES
+    return tuple(m['name'] for m in modules)
 
 
 def validate_storage(config):
@@ -664,16 +919,25 @@ def production_exposure(config):
 
 def production_role_vars(config):
     """The production role's variables this configuration selects
-    (deploy/ansible/local-evaluation/roles/production): its exposure and
-    apps domain, in the production namespace. The installer does not run
-    that role; the operator runs production.yml with these values."""
+    (deploy/ansible/local-evaluation/roles/production): exposure, apps domain,
+    namespace and database storage for bootstrap or manual production.yml runs."""
     if 'production' not in config:
         return None
     production = config['production']
     values = {'ai_sdlc_production_exposure': production['exposure'],
-              'ai_sdlc_production_namespace': config['install'].get('environment', 'ai-sdlc-production')}
+              'ai_sdlc_production_namespace': config['install'].get('environment', ENVIRONMENT)}
+    if 'storageClass' in config.get('storage', {}):
+        values['ai_sdlc_production_database_storage_class'] = config['storage']['storageClass']
     if production['exposure'] == 'route':
         values['ai_sdlc_production_apps_domain'] = production.get('appsDomain', '')
+    if 'modules' in production:
+        values['ai_sdlc_production_repository'] = production['repository']
+        values['ai_sdlc_production_project'] = production['catalog']
+        values['ai_sdlc_production_modules'] = [
+            dict({'name': m['name'], 'port': m['port'], 'smoke': m['smoke']},
+                 **{key: m[field] for field, key in (('path', 'path'), ('page', 'page'), ('nodePort', 'node_port'))
+                    if field in m})
+            for m in production['modules']]
     return values
 
 
@@ -785,6 +1049,7 @@ def check_bootstrap_paths(config, path):
     named = {'the configuration file': str(path.resolve()), 'kubeconfig': config['kubeconfig'],
              'production.bootstrap.routeCAFile': bootstrap.get('routeCAFile')}
     named.update({'install.' + key: config['install'].get(key) for key in PATH_FIELDS if key != 'projectManifest'})
+    named['install.repositoryManager.credentialFile'] = config['install'].get('repositoryManager', {}).get('credentialFile')
     if config['install'].get('images', 'auto') != 'auto':
         named['install.images'] = config['install']['images']
     for name, value in named.items():
@@ -1152,16 +1417,42 @@ def check_route_ca(config):
         raise ValueError('production.bootstrap.routeCAFile does not exist: ' + bootstrap['routeCAFile'])
 
 
-def load(path, action='up'):
-    """The validated configuration with every path resolved against the
-    file's directory (and ~ expanded). Credential files are never opened.
-    The variant path checks run for up only (down and status never write it)."""
-    path = Path(path).expanduser()
+def require_model(config):
+    """up only (down and status need no model): a candidate or verification
+    installation generates code with a model, so the configuration must name
+    the team's model endpoint (install.modelUpstream) before any cluster
+    change. Without it the installer would refuse only after the operators
+    and the sandbox are in place. install.codexAuthFile (a personal Codex CLI
+    login) is still accepted for development. A configuration that names
+    neither, relying only on a model Secret an earlier up left in the
+    cluster, is refused too."""
+    spec = config['install']
+    if spec['profile'] in ('candidate', 'verification') and not spec.get('modelUpstream') and not spec.get('codexAuthFile'):
+        raise ValueError('install.profile ' + spec['profile'] + ' generates code with a model: set install.modelUpstream '
+                         'to your team\'s model endpoint document (and install.modelCredentialFile to its token file); '
+                         'see ' + BYO_MODEL_GUIDE + '. An existing development installation that uses a Codex CLI '
+                         'login can keep install.codexAuthFile; a model Secret already in the cluster is not enough '
+                         'on its own')
+
+
+def read_configuration(path):
+    """The configuration file's bytes (bounded), read once."""
     try:
-        with path.open('rb') as source:
-            raw = source.read(MAX_BYTES + 1)
+        with Path(path).expanduser().open('rb') as source:
+            return source.read(MAX_BYTES + 1)
     except OSError:
         raise ValueError('Cannot read the OpenShift beta configuration: ' + str(path)) from None
+
+
+def load(path, action='up', raw=None):
+    """The validated configuration with every path resolved against the
+    file's directory (and ~ expanded). Credential files are never opened.
+    The variant path checks run for up only (down and status never write it).
+    raw: the file's bytes when the caller already read them (read once:
+    what it digests is what is validated)."""
+    path = Path(path).expanduser()
+    if raw is None:
+        raw = read_configuration(path)
     if len(raw) > MAX_BYTES:
         raise ValueError('The OpenShift beta configuration exceeds 16 KiB')
     try:
@@ -1169,13 +1460,22 @@ def load(path, action='up'):
     except (UnicodeError, json.JSONDecodeError):
         raise ValueError('The OpenShift beta configuration is not valid JSON') from None
     validate(config)
+    if action == 'up':
+        require_model(config)
     base = path.resolve().parent
     resolved = copy.deepcopy(config)
     resolve = lambda value: (base / Path(value).expanduser()).resolve()
     resolved['kubeconfig'] = str(resolve(config['kubeconfig']))
+    if 'kubeconfig' in config.get('operatorCredential', {}):
+        resolved['operatorCredential']['kubeconfig'] = str(resolve(config['operatorCredential']['kubeconfig']))
     for key in PATH_FIELDS:
         if key in config['install']:
             resolved['install'][key] = str(resolve(config['install'][key]))
+    if 'policy' in config['install'].get('vulnerabilityIntake', {}):
+        resolved['install']['vulnerabilityIntake']['policy'] = str(resolve(config['install']['vulnerabilityIntake']['policy']))
+    if 'credentialFile' in config['install'].get('repositoryManager', {}):
+        resolved['install']['repositoryManager']['credentialFile'] = str(
+            resolve(config['install']['repositoryManager']['credentialFile']))
     if config['install'].get('images', 'auto') != 'auto':
         resolved['install']['images'] = str(resolve(config['install']['images']))
     if 'routeCAFile' in config.get('production', {}).get('bootstrap', {}):
@@ -1189,6 +1489,11 @@ def load(path, action='up'):
         default_manifest_output(resolved, path)
         if action == 'up':
             check_bootstrap_paths(resolved, path)
+    if action == 'up' and 'modelUpstreamCaFile' in resolved['install']:
+        # Validated before the operator credential bootstrap or any other
+        # effect (#1594); status and down never read it.
+        import install_model_upstream_ca
+        install_model_upstream_ca.read_bundle(resolved['install']['modelUpstreamCaFile'])
     return resolved
 
 
@@ -1198,6 +1503,8 @@ def local_files(config):
     names.update({key: config['install'][key] for key in PATH_FIELDS if key in config['install']})
     if config['install'].get('images', 'auto') != 'auto':
         names['images'] = config['install']['images']
+    if 'credentialFile' in config['install'].get('repositoryManager', {}):
+        names['repositoryManager.credentialFile'] = config['install']['repositoryManager']['credentialFile']
     return {key: {'path': value, 'exists': Path(value).is_file()} for key, value in names.items()}
 
 
@@ -1276,22 +1583,29 @@ def storage_args(config):
 def warm_options(spec):
     """install.dependencyCacheWarm with its defaults: with
     install.dependencyCacheAuto, up warms the cache unless enabled is false
-    (#1184), waiting dependency_cache_warm.DEFAULT_SECONDS. None when off."""
+    (#1184), waiting WARM_SECONDS (the registry's openshift up entry default).
+    None when off."""
     warm = spec.get('dependencyCacheWarm', {})
-    if not spec.get('dependencyCacheAuto') or warm.get('enabled', True) is False:
+    if not spec.get(WARM_WHEN) or warm.get('enabled', True) is False:
         return None
-    return {'seconds': warm.get('seconds', dependency_cache_warm.DEFAULT_SECONDS), 'required': warm.get('required', False),
-            'ciSeconds': warm.get('ciSeconds', dependency_cache_warm.DEFAULT_CI_SECONDS)}
+    return {'seconds': warm.get('seconds', WARM_SECONDS), 'required': warm.get('required', False),
+            'ciSeconds': warm.get('ciSeconds', WARM_CI_SECONDS)}
 
 
-def dependency_and_repair_args(spec):
-    """--repository-manager, --dependency-proxy, --external-review-repair and
-    --dependency-cache-warm-* with their options; the boolean and integer
-    fields are in BOOLEAN_FLAGS and INTEGER_FLAGS."""
+def dependency_and_repair_args(spec, skip=()):
+    """--repository-manager (or --repository-manager-url), --dependency-proxy,
+    --external-review-repair and --dependency-cache-warm-* with their
+    options; the generic fields are in BOOLEAN_FLAGS, INTEGER_FLAGS,
+    STRING_FLAGS and LIST_FLAGS."""
     argv = []
     manager = spec.get('repositoryManager')
     if manager is not None:
-        argv += ['--repository-manager', manager['mode'], '--repository-manager-accept-terms']
+        if manager['mode'] == 'nexus':
+            argv += ['--repository-manager', manager['mode'], '--repository-manager-accept-terms']
+        else:
+            argv += ['--repository-manager-url', manager['url']]
+            if 'credentialFile' in manager and 'repositoryManager.credentialFile' not in skip:
+                argv += ['--repository-manager-credential-file', manager['credentialFile']]
         for cidr in manager.get('egressCIDRs', []):
             argv += ['--repository-manager-egress-cidr', cidr]
     if 'dependencyProxy' in spec:
@@ -1312,6 +1626,198 @@ def dependency_and_repair_args(spec):
     return argv
 
 
+def install_section_options(config):
+    """The registry options the configuration's install section sets, as
+    {flag: value} (the rotation's view of the installation)."""
+    spec, missing, options = config['install'], object(), {}
+    for option in install_options.OPTIONS:
+        path = option.openshift or ''
+        if not path.startswith('install.'):
+            continue
+        value = spec
+        for key in path.split('.')[1:]:
+            value = value.get(key, missing) if isinstance(value, dict) else missing
+        if value is not missing:
+            options[option.flag] = value
+    return options
+
+
+def rotation_variant(config, target, manifest, home=None, delivery_grant=None):
+    """The openshift-beta configuration of this installation re-pointed at the
+    target repository (the OpenShift overlay of
+    install_rotation.rotation_variant, issue #1640). Only the install section
+    changes: install.repository and install.projectManifest (absolute) bound
+    to the target, install.tektonCIRepositories to the target alone when set,
+    and every top-level install field the rotation drops removed whole. The
+    environment, production.*, console, storage and the rest are kept as
+    given. The result is installer_args' input; up's own cross-check of the
+    production role (production.bootstrap requires install.delivery) is not
+    re-run, because a rotation never runs that role. Offline; it applies
+    nothing (`repository rotate`, #1643). home: the recorded home repository
+    (delivery is kept for it, and for another target only under its
+    allowlist delivery_grant, #1757 S3)."""
+    import install_rotation
+    options = install_section_options(config)
+    variant = install_rotation.rotation_variant(options, target, manifest, home, delivery_grant)
+    result = copy.deepcopy(config)
+    section = result['install']
+    for flag in variant.dropped:
+        field = install_options.install_field(install_options.BY_FLAG[flag])
+        if field is not None:
+            section.pop(field, None)
+    for option in install_options.OPTIONS:
+        if option.scope == install_options.REPOSITORY and option.flag in variant.options \
+                and variant.options[option.flag] != options.get(option.flag):
+            # Every rebound option is a top-level install field (install_rotation.RULES).
+            value = variant.options[option.flag]
+            section[install_options.install_field(option)] = str(value) if isinstance(value, Path) else value
+    return result
+
+
+def repository_rotate(argv, binaries=None, runner=install.run, installer=None):
+    """./install.sh openshift repository rotate --config FILE (--to OWNER/NAME
+    --project-manifest F | --restore) [--plan | --confirm TOKEN [--resume]],
+    ./install.sh openshift repository rotate --config FILE --abandon --confirm
+    TOKEN, and ./install.sh openshift repository status --config FILE: the OpenShift
+    overlay of the audited repository rotation (#1643, #1644). The shared
+    base (install_repository_rotate) does every phase; this only reads the
+    configuration (once), derives and checks the variant (rotation_variant,
+    the configuration contract), runs the installer with installer_args
+    under --rotation-intent (never up's production phase), and binds kubectl
+    and helm to the installation, through the installer identity's session
+    when the configuration uses one."""
+    import install_repository_allowlist as allowlist
+    import install_repository_rotate as rotation
+    import install_repository_disconnect as disconnection
+    import install_repository_connect as connection
+    import install_repository_home as home_chain
+    import install_repository_set_home as set_home
+    selected = list(argv)
+    if not selected or selected[0] not in ('rotate', 'status', 'allowlist', 'disconnect', 'connect', 'home', 'set-home'):
+        raise ValueError('Usage: ./install.sh openshift repository rotate --config FILE (--to OWNER/NAME '
+                         '--project-manifest FILE | --restore) [--plan | --confirm TOKEN [--resume]], '
+                         './install.sh openshift repository rotate --config FILE --abandon --confirm TOKEN, '
+                         './install.sh openshift repository disconnect --config FILE [--end-home-work] [--plan | '
+                         '--confirm TOKEN [--resume] | --abandon --confirm TOKEN | --rollback --confirm TOKEN], '
+                         './install.sh openshift repository connect --config FILE (--to OWNER/NAME --project-manifest FILE '
+                         '| --restore) [--plan | --confirm TOKEN [--resume]], (--abandon | --rollback | --recover | '
+                         '--clear-marker) --confirm TOKEN, or --rollback-candidates, '
+                         './install.sh openshift repository home --config FILE --init --reason TEXT (--plan | --confirm '
+                         'TOKEN), ./install.sh openshift repository set-home --config FILE [--end-home-work] [--plan | '
+                         '--confirm TOKEN [--resume]], (--abandon | --rollback | --recover | --clear-marker) --confirm '
+                         'TOKEN, or --rollback-candidates, '
+                         './install.sh openshift repository status --config FILE, or ./install.sh openshift repository '
+                         'allowlist --config FILE (--add OWNER/NAME --project-manifest FILE [--grant-delivery] | '
+                         '--remove OWNER/NAME) --reason TEXT (--plan | --confirm TOKEN) | --show')
+    command = selected[0]
+    parser = argparse.ArgumentParser(prog='install.sh openshift repository ' + command,
+                                     description=(allowlist if command == 'allowlist' else disconnection if command == 'disconnect'
+                                                  else connection if command == 'connect' else home_chain if command == 'home'
+                                                  else set_home if command == 'set-home' else rotation).__doc__.split('\n\n')[0])
+    parser.add_argument('--config', type=Path, required=True, help='OpenShift beta configuration of the installation')
+    if command == 'rotate':
+        rotation.add_arguments(parser)
+    elif command == 'disconnect':
+        # repository disconnect (#1757 S6): the same base and session.
+        disconnection.add_arguments(parser)
+    elif command == 'connect':
+        # repository connect (#1757 S7c): the same base and session.
+        connection.add_arguments(parser)
+    elif command == 'home':
+        # The home chain's genesis (#1757 S8b): one migrator write.
+        home_chain.add_arguments(parser)
+    elif command == 'set-home':
+        # repository set-home (#1757 S8b): the same base and session.
+        set_home.add_arguments(parser)
+    if command == 'allowlist':
+        # The operator allowlist (#1757): the shared base does everything;
+        # its one write is a migrator call through the database forward.
+        allowlist.add_arguments(parser)
+    args = parser.parse_args(selected[1:])
+    # A disconnect's --abandon is the rotation's (#1757 S6): read-only too.
+    abandon = command in ('rotate', 'disconnect') and args.abandon
+    # --abandon only reads the cluster (and writes local state): no renewal,
+    # no installer session. An allowlist --plan or --show only reads.
+    read_only = command == 'status' or (command != 'status' and args.plan) or abandon or (
+        command == 'allowlist' and args.show) or (command in ('connect', 'set-home') and args.rollback_candidates)
+    raw = read_configuration(args.config)
+    # status needs only what a read needs (no model or bootstrap write checks).
+    # --abandon only reads the cluster, so it needs only what a read needs
+    # (a model CA file gone since the interruption does not block it).
+    config = load(args.config, 'status' if command == 'status' or abandon else 'up', raw=raw)
+    installer = installer or run_installer
+    binaries = binaries or cluster_tools(False)
+    config = activate_operator_credential(config, argparse.Namespace(action='rotate', config=args.config, plan=read_only),
+                                         binaries, runner)
+    options = install_section_options(config)
+
+    def adapter(bound):
+        cluster = Cluster(bound, binaries, runner)
+
+        def variant(target, manifest, home, delivery_grant=None):
+            import install_rotation
+            document = rotation_variant(bound, target, manifest, home, delivery_grant)
+            # The configuration contract, checked at plan time: up's own
+            # validation (without the production role, which a rotation
+            # never runs), the model requirement and the installer argv.
+            checked = copy.deepcopy(document)
+            checked.get('production', {}).pop('bootstrap', None)
+            if not checked.get('production', True):
+                checked.pop('production')
+            # Prerequisites are up's, never a rotation's: configuring the
+            # image registry is checked against a delivery registry the
+            # variant may drop.
+            checked.pop('configureImageRegistry', None)
+            try:
+                validate(checked)
+                require_model(document)
+                installer_args(document, 'local')
+            except ValueError as error:
+                raise rotation.Refused('The rotation variant is not a valid installation: ' + str(error)) from None
+            return document, install_rotation.rotation_variant(options, target, manifest, home, delivery_grant)
+
+        def run_variant(document_path, token):
+            # The variant was written by the session that validated it; on
+            # --resume that session's temporary kubeconfig is gone, so the
+            # run binds to this session's (the reviewed inputs are unchanged).
+            document = dict(json.loads(Path(document_path).read_text()), kubeconfig=bound['kubeconfig'])
+            result = installer(installer_args(document, 'local') + ['--rotation-intent', token])
+            if result.returncode != 0:
+                raise ValueError('./install.sh local failed under the rotation (exit %d); resume once the cause is '
+                                 'fixed' % result.returncode)
+
+        return rotation.Adapter('openshift', config['cluster'], install.state_dir(config['cluster']), openshift_install.MARKER,
+                                options, rotation.digest(raw), cluster.kubectl, cluster.helm,
+                                rotation.container_provider(config['install'].get('provider')), install.run,
+                                rotation.database(cluster.kubectl), variant, run_variant, ())
+
+    def rotate(bound):
+        if command == 'status':
+            return rotation.report(rotation.repository_status(adapter(bound)))
+        if command == 'disconnect':
+            return rotation.report(disconnection.run_from_args(adapter(bound), args))
+        if command == 'connect':
+            return rotation.report(connection.run_from_args(adapter(bound), args))
+        if command == 'home':
+            return rotation.report(home_chain.run_from_args(adapter(bound), args))
+        if command == 'set-home':
+            return rotation.report(set_home.run_from_args(adapter(bound), args))
+        if command == 'allowlist':
+            return rotation.report(allowlist.run_from_args(adapter(bound), args))
+        return rotation.report(rotation.run_from_args(adapter(bound), args))
+
+    if command == 'status':
+        return rotate(config)
+    with session_lock(config):
+        if not service_account_mode(config) or read_only:
+            return rotate(config)
+        with installer_session(Cluster(config, binaries, runner), config) as session:
+            try:
+                return rotate(dict(config, kubeconfig=str(session.kubeconfig)))
+            finally:
+                restore_state_kubeconfig(config)
+
+
 def installer_args(config, command='local'):
     """The ./install.sh argv the configuration derives (command local, plan
     or status). plan leaves out what only local accepts."""
@@ -1321,16 +1827,16 @@ def installer_args(config, command='local'):
     if command == 'status':
         return argv + (['--tekton-ci'] if spec.get('tektonCI') else [])
     skip = LOCAL_ONLY if command == 'plan' else ()
-    argv += ['--repository', spec['repository'], '--environment', spec.get('environment', 'ai-sdlc-production'),
+    argv += ['--repository', spec['repository'], '--environment', spec.get('environment', ENVIRONMENT),
              '--profile', spec['profile']]
     if 'images' in spec:
         argv += ['--images', spec['images']]
     if 'runtimeClass' in spec:
         argv += ['--runtime-class', spec['runtimeClass']]
     for key, flag in BOOLEAN_FLAGS:
-        if spec.get(key):
+        if flag_enabled(spec, key):
             argv.append(flag)
-    if spec.get('githubAuth', 'none') != 'none':
+    if spec.get('githubAuth', GITHUB_AUTH) != 'none':
         argv += ['--github-auth', spec['githubAuth']]
     for key in PATH_FIELDS:
         if key in spec and key not in skip:
@@ -1338,6 +1844,12 @@ def installer_args(config, command='local'):
     for key, flag in INTEGER_FLAGS:
         if key in spec:
             argv += [flag, str(spec[key])]
+    for key, flag in STRING_FLAGS:
+        if key in spec:
+            argv += [flag, spec[key]]
+    for key, flag in LIST_FLAGS:
+        for value in spec.get(key, []):
+            argv += [flag, value]
     for label, value in sorted(spec.get('tektonCINodeSelector', {}).items()):
         argv += ['--tekton-ci-node-selector', label + '=' + value]
     if admin_group(config):
@@ -1364,11 +1876,16 @@ def installer_args(config, command='local'):
                 argv.append('--delivery-registry-insecure')
     if 'vulnerabilityIntake' in spec:
         argv += ['--vulnerability-intake', '--vulnerability-intake-login', spec['vulnerabilityIntake']['login']]
-    argv += dependency_and_repair_args(spec)
+        if 'policy' in spec['vulnerabilityIntake']:
+            argv += ['--vulnerability-intake-policy', spec['vulnerabilityIntake']['policy']]
+    argv += dependency_and_repair_args(spec, skip)
     if 'productionUrl' in spec:
         argv += ['--production-url', spec['productionUrl']]
     if 'timeout' in spec and 'timeout' not in skip:
         argv += ['--timeout', spec['timeout']]
+    if command == 'local' and config.get('refreshModelCredential'):
+        # up --refresh-model-credential (a rotation, never recorded in the file).
+        argv.append('--refresh-model-credential')
     return argv + storage_args(config) + console_route_args(config)
 
 
@@ -1405,14 +1922,14 @@ def prerequisite_objects(config, cluster_uid='CLUSTER_UID'):
             subscription = copy.deepcopy(reference['pipelinesOperator']['subscription'])
             subscription['spec'].update(channel=pipelines.get('channel', subscription['spec']['channel']),
                                         source=pipelines.get('source', subscription['spec']['source']),
-                                        installPlanApproval='Automatic')
+                                        **subscription_options(pipelines))
             objects['pipelinesSubscription'] = _owned(subscription, cluster_uid, name)
     if sandbox['mode'] == 'kata':
         namespace, group, subscription, kata = copy.deepcopy(reference['sandbox']['kata']['objects'])
         kata['spec']['kataConfigPoolSelector'] = kata_pool_selector(config)
         subscription['spec'].update(channel=sandbox.get('channel', subscription['spec']['channel']),
                                     source=sandbox.get('source', subscription['spec']['source']),
-                                    installPlanApproval='Automatic')
+                                    **subscription_options(sandbox))
         objects.update(sandboxNamespace=_owned(namespace, cluster_uid, name), sandboxOperatorGroup=_owned(group, cluster_uid, name),
                        sandboxSubscription=_owned(subscription, cluster_uid, name), kataConfig=_owned(kata, cluster_uid, name))
     elif sandbox['mode'] == 'crun':
@@ -1422,11 +1939,51 @@ def prerequisite_objects(config, cluster_uid='CLUSTER_UID'):
     return objects
 
 
+def subscription_options(spec):
+    """The installPlanApproval (Automatic by default) and optional startingCSV
+    of an owned Subscription."""
+    options = {'installPlanApproval': spec.get('installPlanApproval', DEFAULT_INSTALL_PLAN_APPROVAL)}
+    if 'startingCSV' in spec:
+        options['startingCSV'] = spec['startingCSV']
+    return options
+
+
 def kata_pool_selector(config):
     """The KataConfig's spec.kataConfigPoolSelector: the configured one, or
     every worker that is not a control-plane node."""
     sandbox = config.get('operators', {}).get('sandbox', {})
     return copy.deepcopy(sandbox.get('poolSelector', tekton_ci_install.KATA_POOL_SELECTOR))
+
+
+INSTALL_PLAN_APPROVAL_NOTE = (
+    'Automatic unless operators.*.installPlanApproval is Manual. With Manual, up approves only the first InstallPlan '
+    'of a Subscription it created, and only when it installs exactly the expected CSV (operators.*.startingCSV, or '
+    'the channel head OLM resolved at install time, status.currentCSV) and nothing else; later upgrades wait for an '
+    'operator to approve them (reported as upgradePending). An owned Subscription follows an explicitly configured '
+    'installPlanApproval (a patch, reported); without one it keeps its approval. A Subscription up did not create is '
+    'never changed or approved')
+MANUAL_SCOPE_NOTE = (
+    'Manual approval is namespace-wide in OLM: while any Subscription of a namespace is Manual, every InstallPlan '
+    'generated there is Manual, so the other Subscriptions of %s (and any added later) wait for an administrator to '
+    'approve their installs and upgrades too%s')
+EARLY_TEKTON_CONFIG_PATCH_NOTE = (
+    'install.configureOpenShiftPipelines: with installerIdentity.mode serviceaccount, only when TektonConfig config '
+    'is not Ready because the pipelines templates installer set is refused (#1394), up checks the Tekton minimum '
+    'version and applies the reviewed patch (configure_openshift_pipelines, refused while the operator is not ready) '
+    'before the readiness wait instead of in the bootstrap tier. With installerIdentity.mode kubeconfig up never '
+    'patches early (the installer applies the patch after its own preflights); a readiness timeout then prints the '
+    'administrator command')
+
+
+def manual_scope_notes(config):
+    """plan: the namespace-wide effect of each opted-in Manual approval."""
+    operators = config.get('operators', {})
+    notes = {}
+    if operators.get('pipelines', {}).get('installPlanApproval') == 'Manual':
+        notes['pipelines'] = MANUAL_SCOPE_NOTE % (OPERATORS_NAMESPACE, ', which holds every globally installed operator')
+    if operators.get('sandbox', {}).get('installPlanApproval') == 'Manual':
+        notes['sandbox'] = MANUAL_SCOPE_NOTE % (OSC_NAMESPACE, ' when other Subscriptions share it (up warns then)')
+    return notes
 
 
 def plan_up(config):
@@ -1436,19 +1993,25 @@ def plan_up(config):
     registry = config['install'].get('deliveryRegistry') or {}
     steps = []
     objects = prerequisite_objects(config)
+    scope = manual_scope_notes(config)
     if 'pipelinesSubscription' in objects:
         steps.append({'step': 'openshift-pipelines', 'createIfAbsent': [objects['pipelinesSubscription']],
                       'skippedWhen': 'any Subscription of the package exists (any name or namespace), or TektonConfig config, '
                                      'an operator CSV or a ready Tekton is already there',
                       'waitFor': ['ClusterServiceVersion phase Succeeded', 'TektonConfig config Ready',
                                   'Tekton CRDs and deployments (openshift_pipelines_gaps)'],
+                      'installPlanApproval': INSTALL_PLAN_APPROVAL_NOTE,
+                      **({'namespaceWideEffect': scope['pipelines']} if 'pipelines' in scope else {}),
+                      **({'tektonConfigPatch': EARLY_TEKTON_CONFIG_PATCH_NOTE} if configures_pipelines(config) else {}),
                       'timeoutSeconds': limits['operatorSeconds']})
     elif config['install'].get('tektonCI'):
         steps.append({'step': 'openshift-pipelines', 'check': 'pre-installed operator (operators.pipelines.install false)'})
     if sandbox['mode'] == 'kata':
         steps.append({'step': 'sandboxed-containers',
                       'createIfAbsent': [objects[k] for k in ('sandboxNamespace', 'sandboxOperatorGroup', 'sandboxSubscription')],
-                      'waitFor': ['ClusterServiceVersion phase Succeeded'], 'timeoutSeconds': limits['operatorSeconds']})
+                      'waitFor': ['ClusterServiceVersion phase Succeeded'], 'installPlanApproval': INSTALL_PLAN_APPROVAL_NOTE,
+                      **({'namespaceWideEffect': scope['sandbox']} if 'sandbox' in scope else {}),
+                      'timeoutSeconds': limits['operatorSeconds']})
         steps.append({'step': 'kataconfig', 'createIfAbsent': [objects['kataConfig']],
                       'poolSelectorCheck': 'read-only, before any change: the selector must match a worker; on a cluster '
                                            'whose nodes are all control-plane nodes the KataConfig gets no selector '
@@ -1461,7 +2024,10 @@ def plan_up(config):
                                   'KataConfig status.kataNodes.installed'],
                       'timeoutSeconds': limits['kataSeconds'],
                       'note': 'the KataConfig rolls a MachineConfig out to the nodes of its kataConfigPoolSelector, '
-                              'which reboot'})
+                              'which reboot; on single-node OpenShift that reboots the only control-plane node, and '
+                              'up waits through the API server outage within timeoutSeconds',
+                      'webhook': 'a create refused because the operator\'s admission webhook does not serve yet is '
+                                 'retried for up to %d s' % WEBHOOK_UNAVAILABLE_SECONDS})
     elif sandbox['mode'] == 'crun':
         steps.append({'step': 'crun-runtime-class', 'createIfAbsent': [objects['crunRuntimeClass']],
                       'warning': 'evaluation only: crun gives no kernel sandbox; candidate code shares the node kernel'})
@@ -1493,6 +2059,12 @@ def plan_up(config):
     if seeds_base(config):
         steps.append(production_seed_plan_step(config))
         install_base = with_project_manifest(config, production_manifest_variant(config))
+    if 'route' in config.get('console', {}):
+        steps.append(route_prerequisites.plan_step(
+            config, RELEASE_NAMESPACE, 'installer-identity (the bootstrap tier prepares it)' if service_account_mode(config)
+            else 'this step, as installer-identity would prepare it (installerIdentity.mode kubeconfig)',
+            admin_group(config)))
+        steps.append(console_route_dns_plan_step(config))
     for step in steps:
         step['identity'] = 'admin'
     install_config = dict(install_base, kubeconfig='INSTALLER_KUBECONFIG') if service_account_mode(config) else install_base
@@ -1511,7 +2083,7 @@ def plan_up(config):
             str(production_manifest_variant(config)) + ': the variant of install.projectManifest with the seeded base, '
             'written by production-seed before this step; the offline validation reads a temporary variant with the '
             'digest the existing variant names, or a placeholder digest before the first seed')
-    if 'repositoryManager' in config['install']:
+    if config['install'].get('repositoryManager', {}).get('mode') == 'nexus':
         installer_step['notice'] = REPOSITORY_MANAGER_NOTICE
     warm = warm_options(config['install'])
     if warm is not None:
@@ -1534,6 +2106,14 @@ def plan_up(config):
 def identities(config):
     """Who each step runs as (--plan, status)."""
     admin = 'the configured kubeconfig and context ' + config['context'] + ' (a cluster administrator)'
+    if operator_credential.enabled(config):
+        options = operator_credential.settings(config)
+        admin = (operator_credential.USERNAME + ' through the operator credential ' + str(options['kubeconfig'])
+                 + (' (a long-lived Secret token)' if options['mode'] == 'long-lived' else
+                    ' (a %d s TokenRequest token, renewed by itself before every command once half its lifetime has '
+                    'passed)' % options['tokenSeconds'])
+                 + '; bootstrapped once with the configured kubeconfig and context ' + config['context']
+                 + ' (a cluster administrator) when absent (docs/operations/openshift-operator-credential.md)')
     seed = {'baseImagePush': seeder_identity(config)} if seeds_base(config) else {}
     if not service_account_mode(config):
         return dict({'mode': 'kubeconfig', 'admin': admin, 'installer': admin}, **seed)
@@ -1547,7 +2127,7 @@ def identities(config):
             'adminSteps': ['operators, KataConfig, RuntimeClass, image registry patch, administrator Group, the '
                            'installation\'s namespaces, the installer identity itself and its guard policies, the '
                            'TektonConfig patch (install.configureOpenShiftPipelines) and the verifier namespace\'s MCS '
-                           'level', 'the production base image seed before the installer (production-seed.yml, with '
+                           'level', 'with console.route, its cookie Secret and Group when absent (#1351)', 'the production base image seed before the installer (production-seed.yml, with '
                            'production.bootstrap), which pushes as baseImagePush', 'down: operators (--remove-operators), administrator Group, the installer '
                            'identity and its guard policies (last)']}
 
@@ -1584,6 +2164,15 @@ def installer_identity_plan_step(config):
                 'account token)'} if config['install'].get('tektonCI') else {})}
 
 
+def console_route_dns_plan_step(config):
+    namespace = (installer_identity.NETWORK_PROBE_NAMESPACE if service_account_mode(config)
+                 else bridge_egress.NAMESPACE + '-<run id> (temporary)')
+    return {'step': 'console-oauth-reach',
+            'check': 'resolve the OAuth token endpoint host (' + route_dns.DISCOVERY + ') from a pod in ' + namespace
+                     + ' (getent ahostsv4) and warn when an address is outside console.route.oauthCIDRs; never changes '
+                       'the configured networks (' + route_dns.DOCS + ')'}
+
+
 def console_plan(config):
     if not config['install'].get('flowConsole'):
         return {'enabled': False}
@@ -1608,14 +2197,15 @@ def production_plan(config):
                                     'production role' if predicted is not None
                                else 'derived as --production-url from the admitted production Route '
                                     + (config['production'].get('linkModule') or '(the only module Route; set production.linkModule when there are several)')
-                                    + ' in ' + config['install'].get('environment', 'ai-sdlc-production')
+                                    + ' in ' + config['install'].get('environment', ENVIRONMENT)
                                     + ' when it exists at up time; otherwise rerun up after the production role')
         if (predicted is None and 'productionUrl' not in config['install'] and 'bootstrap' in config['production']
                 and config['production'].get('appsDomain')):
             module, origin = link_module_candidate(config)
-            if module is not None and module not in installer_identity.PRODUCTION_MODULES:
+            if module is not None and module not in production_modules(config):
                 plan['warning'] = (origin + ' names ' + module + ', which the production role does not deploy '
-                                   '(ai_sdlc_production_modules of roles/production/defaults/main.yml), so no '
+                                   '(production.modules, or ai_sdlc_production_modules of '
+                                   'roles/production/defaults/main.yml), so no '
                                    'link is predicted: the console waits for an admitted production Route and '
                                    'a rerun of up links it')
     return plan
@@ -1630,6 +2220,13 @@ IMAGE_REGISTRY_WARNING = ('The image registry patch is cluster-wide: every image
 
 
 # --- cluster access ---------------------------------------------------------
+
+class ApiUnavailable(ValueError):
+    """A read failed with a transient connectivity error (TRANSIENT_READ_ERRORS)
+    after its retries: the API server is unreachable, not refusing. A wait
+    that expects an outage (the reboot of a single-node control plane) treats
+    it as not yet; everywhere else it is a ValueError like any failed read."""
+
 
 class Cluster:
     """kubectl and helm bound to the configuration's kubeconfig and context."""
@@ -1658,9 +2255,13 @@ class Cluster:
         return install.run(command, sleep=self.sleep, clock=self.clock, retry_reads=False, retry_limit=limit, **options)
 
     def bound(self, config):
-        """The same tools bound to another kubeconfig (the installer's)."""
+        """The same tools bound to another kubeconfig (the installer's). The
+        copy shares this cluster's deadlines, so a read it makes inside a
+        wait stays within the wait's deadline."""
         runner = install.run if self.run == self.bounded_run else self.run
-        return Cluster(config, self.binaries, runner, self.sleep, self.clock)
+        bound = Cluster(config, self.binaries, runner, self.sleep, self.clock)
+        bound.deadlines = self.deadlines
+        return bound
 
     def get(self, resource, name=None, namespace=None, selector=None, all_namespaces=False):
         """One object (None when absent) or, without a name, the items of a
@@ -1676,8 +2277,10 @@ class Cluster:
             error = (result.stderr or '').strip()
             if "doesn't have a resource type" in error or 'no matches for kind' in error:
                 return None if name else []
-            raise ValueError('Cannot read ' + resource + (' ' + name if name else '') + ' (kubectl exit %d): %s'
-                             % (result.returncode, error.splitlines()[-1] if error else 'no detail'))
+            failure = (ApiUnavailable if any(marker in error.lower() for marker in TRANSIENT_READ_ERRORS)
+                       else ValueError)
+            raise failure('Cannot read ' + resource + (' ' + name if name else '') + ' (kubectl exit %d): %s'
+                          % (result.returncode, error.splitlines()[-1] if error else 'no detail'))
         if not (result.stdout or '').strip():
             return None if name else []
         document = json.loads(result.stdout)
@@ -1704,11 +2307,40 @@ class Cluster:
 
     def read_runner(self, command, **options):
         options.pop('capture_output', None)
-        options.pop('check', None)
+        if options.pop('check', False):
+            raise ValueError('read_runner runs every read unchecked; check=True is not supported')
         return self.read(command, **options)
 
     def create(self, item):
-        self.run(self.kubectl + ['create', '-f', '-'], input=json.dumps(item, sort_keys=True), capture_output=True)
+        """kubectl create of one object. A refusal raises with kubectl's
+        stderr (#1605): up creates no Secret through here (every object is a
+        reviewed, Secret-free manifest), so its stderr cannot echo secret
+        values; a Secret would keep the structural-only detail. A create
+        refused because an admission webhook could not be called (an
+        operator whose CSV just reached Succeeded while its webhook Service
+        has no ready endpoint yet) is retried within WEBHOOK_UNAVAILABLE_SECONDS
+        and never past the innermost wait's deadline: the API server rejected
+        the request, so nothing was created and a retry cannot duplicate it."""
+        meta = item.get('metadata') or {}
+        what = ' '.join(filter(None, (item.get('kind', 'object'),
+                                      '/'.join(filter(None, (meta.get('namespace'), meta.get('name')))))))
+        safe = item.get('kind') != 'Secret'
+        limit = min([self.clock() + WEBHOOK_UNAVAILABLE_SECONDS] + self.deadlines)
+        while True:
+            result = self.run(self.kubectl + ['create', '-f', '-'], input=json.dumps(item, sort_keys=True),
+                              capture_output=True, check=False)
+            if result.returncode == 0:
+                return result
+            stderr = result.stderr if isinstance(result.stderr, str) else ''
+            if not webhook_unavailable(stderr) or self.clock() + POLL_SECONDS > limit:
+                break
+            print('admission webhook not serving yet, retrying the create of ' + what + ': '
+                  + _last_line(stderr if safe else install._structural_stderr(stderr)), file=sys.stderr, flush=True)
+            self.sleep(POLL_SECONDS)
+        detail = (stderr if safe else install._structural_stderr(stderr)) or ''
+        lines = [line.strip() for line in detail.strip().splitlines() if line.strip()][-install.FAILURE_DETAIL_LINES:]
+        raise ValueError('Cannot create ' + what + ' (kubectl exit %d): %s' % (
+            result.returncode, '\n'.join(lines)[-install.FAILURE_DETAIL_BYTES:] if lines else 'no detail'))
 
     def delete(self, resource, name, namespace=None):
         self.run(self.kubectl + ['delete', resource, name] + (['-n', namespace] if namespace else [])
@@ -1748,6 +2380,19 @@ class Cluster:
         return uid
 
 
+def webhook_unavailable(stderr):
+    """kubectl's stderr names an admission webhook the API server could not
+    call ('failed calling webhook': no endpoints, connection refused, a
+    timeout), never a webhook that answered and denied the request
+    ('admission webhook ... denied the request')."""
+    return 'failed calling webhook' in (stderr or '').lower()
+
+
+def _last_line(text):
+    lines = (text or '').strip().splitlines()
+    return lines[-1] if lines else '(detail withheld)'
+
+
 def record(item, action):
     meta = item['metadata']
     return dict({'kind': item['kind'], 'name': meta['name'], 'action': action},
@@ -1774,6 +2419,11 @@ def plan_admin_group(cluster, config, cluster_uid):
     group = admin_group(config)
     admins = config.get('admins', {})
     username, groups = tekton_ci_install.whoami(cluster.read_runner, cluster.kubectl)
+    if username == operator_credential.USERNAME:
+        # The operator credential bootstraps; the installer service account
+        # installs (exempt by --admin-user), so no Tekton CI exemption is
+        # needed for the operator, which is never made a CI administrator.
+        return plan_operator_admin_group(cluster, config, cluster_uid, username)
     built_in = sorted(set(groups) & set(tekton_ci_install.OPENSHIFT_ADMIN_GROUPS))
     member = _USER.fullmatch(username) is not None
     # Already covered (a built-in group, or the configured Group as whoami
@@ -1813,6 +2463,30 @@ def plan_admin_group(cluster, config, cluster_uid):
     return report, change
 
 
+def plan_operator_admin_group(cluster, config, cluster_uid, username):
+    """plan_admin_group when the operator credential runs up: the Group
+    lists admins.users (people), never the operator service account."""
+    group = admin_group(config)
+    admins = config.get('admins', {})
+    desired = list(dict.fromkeys(admins.get('users', [])))
+    current = cluster.get(GROUP, group)
+    report = {'group': group, 'username': username, 'operatorCredential': True}
+    if current is None:
+        change = ('create', admin_group_object(config, desired, cluster_uid))
+    elif is_up_owned(current, cluster_uid, config['cluster']):
+        missing = [u for u in desired if u not in (current.get('users') or [])]
+        change = ('add', missing) if missing else None
+    elif admins.get('adoptExisting') is not True:
+        raise ValueError('Group ' + group + ' exists but up did not create it (members: '
+                         + (', '.join(current.get('users') or []) or 'none') + '). Every member would become a Tekton CI '
+                         'administrator. Nothing was changed. Choose another admins.group, or set admins.adoptExisting '
+                         'to true to select it as it is')
+    else:
+        report.update(action='adopted', adoptedMembers=list(current.get('users') or []))
+        change = None
+    return report, change
+
+
 def ensure_admin_group(cluster, config, cluster_uid, planned):
     """Apply the planned Group change, then wait (bounded) until the API
     server reports the identity in an administrator group. Members are added
@@ -1844,6 +2518,9 @@ def ensure_admin_group(cluster, config, cluster_uid, planned):
     if report['action'] in ('created', 'present', 'members-added') and not report.get('users', True):
         report['note'] = ('the Group up owns has no member: whoever can add one becomes a Tekton CI administrator, so '
                           'treat write access to it like cluster-admin')
+    if report.get('operatorCredential'):
+        # The operator is not a CI administrator: nothing to wait for.
+        return report
     administrators = set(tekton_ci_install.openshift_admin_groups([group]))
 
     # Runs for every action (created, members-added, present, adopted): the
@@ -1953,6 +2630,13 @@ def prepared_namespace_objects(config, cluster_uid='CLUSTER_UID'):
                 OWNER_ANNOTATION: cluster_uid, installer_identity.PREPARED_ANNOTATION: installer_identity.PREPARED_BY,
                 UP_CLUSTER_ANNOTATION: config['cluster']})
     return objects
+
+
+def runtime_namespace_object(config, cluster_uid='CLUSTER_UID'):
+    """ai-sdlc-runtime as the bootstrap tier prepares it, for the console
+    route's cookie Secret with installerIdentity.mode kubeconfig (#1351)."""
+    return next(item for item in prepared_namespace_objects(config, cluster_uid)
+                if item['metadata']['name'] == RELEASE_NAMESPACE)
 
 
 def installation_namespace(item, cluster_uid, production):
@@ -2308,8 +2992,198 @@ def installer_identity_status(cluster, config, cluster_uid, recorded):
     return report
 
 
-def wait_csv(cluster, subscription, seconds):
+def approve_command(namespace, name):
+    """The command an administrator runs to approve a reviewed InstallPlan."""
+    return ('oc patch ' + INSTALL_PLAN + ' ' + shlex.quote(sanitized(name, 253)) + ' -n '
+            + shlex.quote(sanitized(namespace, 253)) + ' --type merge -p \'{"spec":{"approved":true}}\'')
+
+
+def _names(items):
+    """CSV or plan names for a message, sanitized."""
+    return ', '.join(sanitized(item, 253) for item in items) or 'nothing'
+
+
+def install_plan_ref(current):
+    """The namespace and name of the InstallPlan a Subscription's status refers to, or None."""
+    status = (current or {}).get('status') or {}
+    ref = status.get('installPlanRef') or {}
+    name = ref.get('name') or (status.get('installplan') or {}).get('name')
+    namespace = ref.get('namespace') or _meta(current).get('namespace')
+    return (namespace, name) if name else None
+
+
+def pending_install_plan(cluster, current):
+    """The unapproved InstallPlan the Subscription waits on: {'name',
+    'namespace', 'csvs'}, or None."""
+    ref = install_plan_ref(current)
+    if ref is None or ref[0] != _meta(current).get('namespace'):
+        return None
+    plan = cluster.get(INSTALL_PLAN, ref[1], ref[0])
+    spec = (plan or {}).get('spec') or {}
+    if plan is None or spec.get('approved') is not False:
+        return None
+    return {'namespace': ref[0], 'name': ref[1], 'csvs': list(spec.get('clusterServiceVersionNames') or [])}
+
+
+def expected_csv(current):
+    """The one CSV up approves for a Subscription it created (#1394): its
+    spec.startingCSV when set, otherwise the CSV OLM resolved from the
+    channel head at install time (status.currentCSV)."""
+    return ((current.get('spec') or {}).get('startingCSV')
+            or ((current.get('status') or {}).get('currentCSV')))
+
+
+def initial_install_plan(cluster, current, cluster_uid, cluster_name, package, switched=False):
+    """Only for a Subscription of package that up created (is_up_owned),
+    with Manual approval (an explicit opt-in) and no installed CSV yet:
+    approve exactly its first InstallPlan, only when the plan installs
+    exactly the expected CSV (expected_csv) and nothing else (in a shared
+    namespace such as openshift-operators one InstallPlan can carry other
+    Subscriptions' upgrades). The approval is a JSON patch that tests the
+    plan's CSV list and approved false first. An InstallPlan of an upgrade
+    (an installed CSV exists) is never approved: it waits for an operator.
+    Before OLM resolves currentCSV, or when the plan changed under the
+    approval, nothing is approved and the caller's wait reads again
+    (bounded by timeouts.operatorSeconds). The kube-apiserver reports a
+    failed test operation only as a generic 422 ("the server rejected our
+    request due to an error in our request"), so a refused patch is judged
+    by re-reading the plan, never by its message. A re-read that finds the
+    plan approved with the expected CSV — the patch landed and only its
+    answer was lost — records the approval as this run's, not as external.
+    switched: this run changed the owned Subscription from Manual to
+    Automatic (converge_approval); OLM does not approve the Manual first
+    plan generated before, so up approves it with the same guards.
+    Returns the approval record, or None."""
+    spec, status = current.get('spec') or {}, current.get('status') or {}
+    if not is_up_owned(current, cluster_uid, cluster_name) or spec.get('name') != package:
+        return None
+    if (spec.get('installPlanApproval') != 'Manual' and not switched) or status.get('installedCSV'):
+        return None
+    plan = pending_install_plan(cluster, current)
+    expected = expected_csv(current)
+    if plan is None or not expected:
+        return None
+    subscription = sanitized(_meta(current)['namespace'], 253) + '/' + sanitized(_meta(current)['name'], 253)
+    where = sanitized(plan['namespace'], 253) + '/' + sanitized(plan['name'], 253)
+    if plan['csvs'] != [expected]:
+        raise ValueError('InstallPlan ' + where + ' of Subscription ' + subscription + ' installs ' + _names(plan['csvs'])
+                         + ', not exactly ' + _names([expected]) + '; up approves only that one CSV and approved no '
+                         'InstallPlan (what this run created or changed stays for a rerun). Review the plan (oc get '
+                         + INSTALL_PLAN + ' ' + shlex.quote(sanitized(plan['name'], 253)) + ' -n '
+                         + shlex.quote(sanitized(plan['namespace'], 253)) + ' -o yaml) and approve it yourself ('
+                         + approve_command(plan['namespace'], plan['name']) + '), or set operators.*.startingCSV, then '
+                         'rerun up')
+    operations = [{'op': 'test', 'path': '/spec/clusterServiceVersionNames', 'value': [expected]},
+                  {'op': 'test', 'path': '/spec/approved', 'value': False},
+                  {'op': 'replace', 'path': '/spec/approved', 'value': True}]
+    result = cluster.run(cluster.kubectl + ['patch', INSTALL_PLAN, plan['name'], '-n', plan['namespace'], '--type', 'json',
+                                            '-p', json.dumps(operations, sort_keys=True)], capture_output=True, check=False)
+    if result.returncode != 0:
+        error = (result.stderr or '').strip().splitlines()
+        fresh = cluster.get(INSTALL_PLAN, plan['name'], plan['namespace'])
+        spec = (fresh or {}).get('spec') or {}
+        csvs = list(spec.get('clusterServiceVersionNames') or [])
+        landed = fresh is not None and csvs == [expected] and spec.get('approved') is True
+        if not landed:
+            if fresh is None or csvs != [expected] or spec.get('approved') is not False:
+                # The plan changed under the patch (gone, approved, or
+                # carrying other CSVs): the refusal is judged a race, never
+                # by kubectl's message.
+                logging.getLogger(__name__).debug(
+                    'The approval patch of InstallPlan %s was refused (kubectl exit %d: %s) and the re-read '
+                    'plan changed; judged a race, nothing is raised',
+                    where, result.returncode, sanitized(error[-1]) if error else 'no detail')
+                return None
+            raise ValueError('Cannot approve InstallPlan ' + where + ' (kubectl exit %d): %s'
+                             % (result.returncode, sanitized(error[-1]) if error else 'no detail'))
+        # The patch landed although kubectl exited non-zero — its answer was
+        # lost (or another actor approved the same plan first). The approval
+        # is recorded below as this run's, not as an external one.
+    print('Approved InstallPlan ' + where + ' of Subscription ' + subscription + ' (' + _names([expected]) + '); later '
+          'upgrades wait for an operator to approve them', file=sys.stderr, flush=True)
+    return {'name': plan['name'], 'namespace': plan['namespace'], 'csv': expected, 'action': 'approved'}
+
+
+def approved_upgrade(cluster, current):
+    """The CSV of an approved upgrade still being installed (status.currentCSV
+    differs from installedCSV and the referenced InstallPlan is approved), or
+    None. A Failed plan is refused."""
+    status = current.get('status') or {}
+    target, installed = status.get('currentCSV'), status.get('installedCSV')
+    ref = install_plan_ref(current)
+    if not target or not installed or target == installed or ref is None or ref[0] != _meta(current).get('namespace'):
+        return None
+    plan = cluster.get(INSTALL_PLAN, ref[1], ref[0])
+    if plan is None or ((plan.get('spec') or {}).get('approved') is not True):
+        return None
+    if ((plan.get('status') or {}).get('phase')) == 'Failed':
+        raise ValueError('InstallPlan ' + sanitized(ref[0], 253) + '/' + sanitized(ref[1], 253) + ' of the upgrade to '
+                         + sanitized(target, 253) + ' failed; inspect it (oc get ' + INSTALL_PLAN + ' -n '
+                         + shlex.quote(sanitized(ref[0], 253)) + ' ' + shlex.quote(sanitized(ref[1], 253)) + ' -o yaml)')
+    return target
+
+
+def upgrade_pending(cluster, current):
+    """An installed operator's InstallPlan that waits for approval (a later
+    upgrade under Manual approval), or None."""
+    if not ((current.get('status') or {}).get('installedCSV')):
+        return None
+    plan = pending_install_plan(cluster, current)
+    if plan is None:
+        return None
+    return dict(plan, approve=approve_command(plan['namespace'], plan['name']))
+
+
+def converge_approval(cluster, current, configured):
+    """An owned Subscription follows an explicitly configured
+    operators.*.installPlanApproval (configured None: not set, nothing
+    changes; an earlier Subscription keeps its approval). A merge patch of
+    spec.installPlanApproval only; nothing is installed or removed. Never
+    called for a Subscription up did not create. Returns the change, or None."""
+    have = (current.get('spec') or {}).get('installPlanApproval') or 'Automatic'
+    if configured is None or have == configured:
+        return None
+    meta = _meta(current)
+    cluster.run(cluster.kubectl + ['patch', SUBSCRIPTION, meta['name'], '-n', meta['namespace'], '--type', 'merge', '-p',
+                                   json.dumps({'spec': {'installPlanApproval': configured}}, sort_keys=True)],
+                capture_output=True)
+    current.setdefault('spec', {})['installPlanApproval'] = configured
+    print('Changed installPlanApproval of Subscription ' + sanitized(meta['namespace'], 253) + '/'
+          + sanitized(meta['name'], 253) + ' (created by up) from ' + sanitized(have, 16) + ' to ' + configured
+          + ' (operators.*.installPlanApproval)', file=sys.stderr, flush=True)
+    return {'from': have, 'to': configured}
+
+
+def manual_approval_scope(cluster, subscription, cluster_uid, cluster_name):
+    """For a Manual owned Subscription: OLM generates every InstallPlan of
+    its namespace as Manual while any Subscription there is Manual, so in a
+    namespace shared with other Subscriptions (openshift-operators always
+    is) their upgrades wait for approval too. Returns the warning (printed),
+    or None."""
+    if (subscription.get('spec') or {}).get('installPlanApproval') != 'Manual':
+        return None
+    namespace = _meta(subscription)['namespace']
+    others = [item for item in cluster.get(SUBSCRIPTION, namespace=namespace)
+              if not is_up_owned(item, cluster_uid, cluster_name)]
+    if namespace != OPERATORS_NAMESPACE and not others:
+        return None
+    warning = ('installPlanApproval Manual on Subscription ' + namespace + '/' + _meta(subscription)['name'] + ': OLM '
+               'generates every InstallPlan in namespace ' + namespace + ' as Manual while it is there, so the %d other '
+               'Subscription(s) of that namespace, and any added later, wait for an administrator to approve their '
+               'installs and upgrades too (docs/operations/openshift.md#operator-upgrades-installplan-approval)'
+               % len(others))
+    print('WARNING: ' + warning, file=sys.stderr, flush=True)
+    return warning
+
+
+def wait_csv(cluster, subscription, seconds, owner=None, report=None):
+    """Wait for the Subscription's CSV to succeed. owner (cluster UID,
+    cluster name, package) for a Subscription up created: its first
+    InstallPlan is approved when it installs exactly the expected CSV
+    (initial_install_plan). The approval and any pending upgrade are
+    recorded in report."""
     namespace, name = subscription['metadata']['namespace'], subscription['metadata']['name']
+    report = {} if report is None else report
 
     def check():
         current = cluster.get(SUBSCRIPTION, name, namespace) or {}
@@ -2318,25 +3192,230 @@ def wait_csv(cluster, subscription, seconds):
                   if c.get('type') == 'ResolutionFailed' and c.get('status') == 'True']
         if failed:
             raise ValueError('OLM cannot resolve Subscription ' + namespace + '/' + name + ': '
-                             + (failed[0].get('message') or failed[0].get('reason') or 'ResolutionFailed')
+                             + sanitized(failed[0].get('message') or failed[0].get('reason') or 'ResolutionFailed')
                              + '. Check the channel and source with oc get packagemanifest ' + name)
         csv = status.get('installedCSV')
         if not csv:
-            return False, 'subscription state ' + (status.get('state') or 'unknown')
+            if current and owner is not None:
+                switched = (report.get('installPlanApproval') or {}).get('from') == 'Manual'
+                approval = initial_install_plan(cluster, current, *owner, switched=switched)
+                if approval is not None:
+                    report['installPlan'] = approval
+            if current and 'installPlan' not in report:
+                plan = pending_install_plan(cluster, current)
+                if plan is not None:
+                    manual = (current.get('spec') or {}).get('installPlanApproval') == 'Manual'
+                    if owner is None:
+                        hint = ('; up did not create this Subscription, so an administrator approves it ('
+                                + approve_command(plan['namespace'], plan['name']) + ')')
+                    elif manual:
+                        hint = ''
+                    else:
+                        # Automatic, but the plan was generated as Manual. When
+                        # this run switched the Subscription from Manual
+                        # (switched), the plan simply predates the switch;
+                        # otherwise another Manual Subscription of the
+                        # namespace, or an interrupted earlier switch (L-C).
+                        cause = ('this run switched this Subscription from Manual after the plan was generated'
+                                 if switched else
+                                 'another Subscription of namespace ' + sanitized(plan['namespace'], 253)
+                                 + ' is Manual, or an earlier switch from Manual was interrupted')
+                        hint = ('; the Subscription is Automatic but this plan was generated as Manual (' + cause
+                                + '). up approves it only in the run that switches this Subscription from Manual; '
+                                'review it and approve it ('
+                                + approve_command(plan['namespace'], plan['name']) + '), or rerun up with '
+                                'installPlanApproval Manual so up approves exactly the expected CSV')
+                    return False, ('subscription state ' + sanitized(status.get('state') or 'unknown', 64) + ': InstallPlan '
+                                   + sanitized(plan['namespace'], 253) + '/' + sanitized(plan['name'], 253) + ' ('
+                                   + _names(plan['csvs']) + ') awaits approval' + hint)
+            return False, 'subscription state ' + sanitized(status.get('state') or 'unknown', 64)
         phase = ((cluster.get(CSV, csv, namespace) or {}).get('status') or {}).get('phase') or 'unknown'
         if phase == 'Failed':
-            raise ValueError('ClusterServiceVersion ' + namespace + '/' + csv + ' failed to install')
-        return phase == 'Succeeded', 'ClusterServiceVersion ' + csv + ' phase ' + phase
+            raise ValueError('ClusterServiceVersion ' + namespace + '/' + sanitized(csv, 253) + ' failed to install')
+        if phase == 'Succeeded':
+            upgrading = approved_upgrade(cluster, current)
+            if upgrading is not None:
+                # An approved upgrade (an administrator approved its plan):
+                # wait until installedCSV is the new CSV and it succeeds.
+                return False, ('ClusterServiceVersion ' + sanitized(csv, 253) + ' phase Succeeded; upgrade to '
+                               + sanitized(upgrading, 253) + ' approved, waiting for it to be installed')
+            pending = upgrade_pending(cluster, current)
+            if pending is not None:
+                report['upgradePending'] = pending
+                print('NOTICE: Subscription ' + namespace + '/' + name + ' has an operator upgrade waiting for approval: '
+                      'InstallPlan ' + sanitized(pending['namespace'], 253) + '/' + sanitized(pending['name'], 253) + ' ('
+                      + _names(pending['csvs']) + '). up never approves upgrades; review it and approve with: '
+                      + pending['approve'], file=sys.stderr, flush=True)
+        return phase == 'Succeeded', 'ClusterServiceVersion ' + sanitized(csv, 253) + ' phase ' + sanitized(phase, 32)
 
     return cluster.wait('the ' + name + ' operator', seconds, check)
 
 
-def tekton_config_ready(cluster):
-    current = cluster.get(tekton_ci_install.TEKTON_CONFIG, tekton_ci_install.TEKTON_CONFIG_NAME)
+def refuse_failed_preinstalled_csv(cluster, config, cluster_uid):
+    """Read-only, before any change: with no Subscription of the sandboxed
+    containers package, a CSV of it in phase Failed while none of the
+    package's CSVs has succeeded is refused (the same rule
+    wait_preinstalled_csv applies while up waits, and ensure_sandbox would
+    apply after the Pipelines step)."""
+    if package_subscriptions(cluster, OSC_PACKAGE):
+        return
+    phases = sorted(((c.get('status') or {}).get('phase') or 'unknown', _meta(c).get('name', ''))
+                    for c in package_csvs(cluster, OSC_PACKAGE, OSC_NAMESPACE))
+    failed = sorted(name for phase, name in phases if phase == 'Failed')
+    if failed and not any(phase == 'Succeeded' for phase, _ in phases):
+        raise ValueError('The preinstalled ClusterServiceVersion ' + OSC_NAMESPACE + '/' + sanitized(failed[0], 253)
+                         + ' failed to install; fix the operator, then rerun up. Nothing was changed')
+
+
+def wait_preinstalled_csv(cluster, package, namespace, seconds):
+    """A preinstalled operator (a CSV without Subscription): wait for a CSV
+    of the package in phase Succeeded; one in phase Failed is refused."""
+    def check():
+        csvs = package_csvs(cluster, package, namespace)
+        phases = {_meta(c).get('name'): ((c.get('status') or {}).get('phase') or 'unknown') for c in csvs}
+        done = sorted(name for name, phase in phases.items() if phase == 'Succeeded')
+        if done:
+            return True, 'ClusterServiceVersion ' + sanitized(done[0], 253) + ' phase Succeeded'
+        failed = sorted(name for name, phase in phases.items() if phase == 'Failed')
+        if failed:
+            # A Failed CSV while none succeeded (as
+            # refuse_failed_preinstalled_csv): refused, also while another
+            # CSV of the package still installs.
+            raise ValueError('The preinstalled ClusterServiceVersion ' + namespace + '/' + sanitized(failed[0], 253)
+                             + ' failed to install; fix the operator, then rerun up')
+        return False, '; '.join('ClusterServiceVersion %s phase %s' % (sanitized(n, 253), sanitized(p, 32))
+                                for n, p in sorted(phases.items())) or 'no ClusterServiceVersion'
+
+    return cluster.wait('the preinstalled ' + package + ' operator', seconds, check)
+
+
+def tekton_config_ready(cluster, current=None):
+    if current is None:
+        current = cluster.get(tekton_ci_install.TEKTON_CONFIG, tekton_ci_install.TEKTON_CONFIG_NAME)
     if current is None:
         return False, 'TektonConfig config absent'
     ready = [c for c in (current.get('status') or {}).get('conditions') or [] if c.get('type') == 'Ready']
-    return bool(ready and ready[0].get('status') == 'True'), 'TektonConfig Ready ' + (ready[0].get('status') if ready else 'unknown')
+    return (bool(ready and ready[0].get('status') == 'True'),
+            'TektonConfig Ready ' + (sanitized(ready[0].get('status'), 16) if ready else 'unknown'))
+
+
+def sanitized(text, limit=STATUS_MESSAGE_CHARS):
+    """A status message for an error: printable characters only, whitespace
+    collapsed, at most limit characters."""
+    text = ' '.join(''.join(ch if ch.isprintable() else ' ' for ch in str(text or '')).split())
+    return text if len(text) <= limit else text[:limit - 3] + '...'
+
+
+def _failing_conditions(item):
+    return [c for c in ((item or {}).get('status') or {}).get('conditions') or []
+            if isinstance(c, dict) and c.get('status') != 'True']
+
+
+def _condition_text(c):
+    return (sanitized(c.get('type'), 64) + ' ' + sanitized(c.get('status'), 16) + ': '
+            + sanitized(c.get('message') or c.get('reason') or 'no message'))
+
+
+def tekton_components_detail(cluster):
+    """Read-only, best effort, for a TektonConfig that is not Ready: the
+    failing conditions of TektonConfig config and TektonAddon addon, and
+    the TektonInstallerSets that are not ready, each message sanitized and
+    bounded (STATUS_MESSAGE_CHARS, STATUS_DETAIL_ITEMS per kind). A failed
+    read is left out, never raised."""
+    parts = []
+
+    def read(*args, **kwargs):
+        try:
+            return cluster.get(*args, **kwargs)
+        except ValueError:
+            return None
+
+    config = read(tekton_ci_install.TEKTON_CONFIG, tekton_ci_install.TEKTON_CONFIG_NAME)
+    parts += ['TektonConfig ' + tekton_ci_install.TEKTON_CONFIG_NAME + ' ' + _condition_text(c)
+              for c in _failing_conditions(config)[:STATUS_DETAIL_ITEMS]]
+    addon = read(TEKTON_ADDON, 'addon')
+    parts += ['TektonAddon addon ' + _condition_text(c) for c in _failing_conditions(addon)[:STATUS_DETAIL_ITEMS]]
+    sets = read(TEKTON_INSTALLER_SET) or []
+    failing = [(sanitized(_meta(item).get('name'), 128), c) for item in sorted(sets, key=lambda i: _meta(i).get('name', ''))
+               for c in _failing_conditions(item) if c.get('type') == 'Ready']
+    parts += ['TektonInstallerSet ' + name + ' ' + _condition_text(c) for name, c in failing[:STATUS_DETAIL_ITEMS]]
+    if len(failing) > STATUS_DETAIL_ITEMS:
+        parts.append('%d more TektonInstallerSets not ready' % (len(failing) - STATUS_DETAIL_ITEMS))
+    return parts
+
+
+def configures_pipelines(config):
+    """install.configureOpenShiftPipelines with Tekton CI: the administrator
+    opted into the reviewed, cluster-wide TektonConfig patch."""
+    return bool(config['install'].get('tektonCI') and config['install'].get('configureOpenShiftPipelines'))
+
+
+def templates_blocking(cluster, current):
+    """The #1394 deadlock: TektonConfig not Ready, the templates addon on,
+    and a refused pipelines template installer set."""
+    return (current is not None and tekton_ci_install.addon_params(current).get('pipelineTemplates') != 'false'
+            and tekton_ci_install.templates_addon_failing(cluster.run, cluster.kubectl, current))
+
+
+def early_tekton_config_patch(cluster, config, report):
+    """installerIdentity.mode serviceaccount with
+    install.configureOpenShiftPipelines, only in the #1394 deadlock
+    (templates_blocking): the Tekton minimum version is refused first, then
+    the reviewed patch is applied as the bootstrap tier would
+    (configure_openshift_pipelines: refused while the operator is not ready,
+    then waits for the reconcile), before the readiness wait. In kubeconfig
+    mode the installer applies the patch after its own preflights, so up
+    never patches early there."""
+    version = tekton_ci_install.pipelines_version_gap(cluster.run, cluster.kubectl)
+    if version:
+        raise ValueError('The installed OpenShift Pipelines is too old: ' + version
+                         + '; choose a newer operators.pipelines.channel')
+    print('TektonConfig config is not Ready because the pipelines templates addon is refused: applying the reviewed '
+          'TektonConfig patch now (install.configureOpenShiftPipelines). ' + tekton_ci_install.TEKTON_CONFIG_WARNING,
+          file=sys.stderr, flush=True)
+    try:
+        result = tekton_ci_install.configure_openshift_pipelines(cluster.run, cluster.kubectl, sleep=cluster.sleep)
+    except ValueError as error:
+        # up may already have created or changed objects in this run (L3).
+        raise ValueError(str(error).replace('nothing was changed', 'the TektonConfig was not changed')) from None
+    report['tektonConfigPatch'] = dict(result, when='before the readiness wait: the pipelines templates addon blocked '
+                                                    'TektonConfig (#1394)')
+
+
+def wait_tekton_config(cluster, config, seconds, report):
+    """Wait for TektonConfig config to be Ready (early_tekton_config_patch
+    first in the #1394 deadlock, when allowed). On timeout the error names
+    the failing components and, in that deadlock, the administrator command."""
+    early = configures_pipelines(config) and service_account_mode(config)
+
+    def check():
+        current = cluster.get(tekton_ci_install.TEKTON_CONFIG, tekton_ci_install.TEKTON_CONFIG_NAME)
+        ready, detail = tekton_config_ready(cluster, current)
+        if not ready and early and 'tektonConfigPatch' not in report and templates_blocking(cluster, current):
+            early_tekton_config_patch(cluster, config, report)
+        return ready, detail
+
+    try:
+        return cluster.wait('TektonConfig config to be Ready', seconds, check)
+    except ValueError as error:
+        if not str(error).startswith('Timed out'):
+            raise
+        details = tekton_components_detail(cluster)
+        hint, current = '', None
+        try:
+            current = cluster.get(tekton_ci_install.TEKTON_CONFIG, tekton_ci_install.TEKTON_CONFIG_NAME)
+        except ValueError:
+            pass
+        if templates_blocking(cluster, current):
+            hint = ('. The pipelines templates addon is refused (OpenShift Pipelines 1.25 templates need resolver params, '
+                    'which the reviewed enable-api-fields stable refuses). Apply the reviewed patch as a cluster '
+                    'administrator: ' + tekton_ci_install.tekton_config_command(
+                        None, config.get('kubeconfig'), config.get('context'),
+                        tekton_ci_install.current_addon_params(current))
+                    + ('' if early else ' (with installerIdentity.mode serviceaccount and '
+                       'install.configureOpenShiftPipelines, up applies it itself)')
+                    + '. ' + tekton_ci_install.TEKTON_CONFIG_WARNING)
+        raise ValueError(str(error) + ('; failing components: ' + '; '.join(details) if details else '') + hint) from None
 
 
 def operator_gaps(cluster):
@@ -2370,10 +3449,19 @@ def ensure_pipelines(cluster, config, cluster_uid, objects):
     limits = timeouts(config)
     subscription = objects.get('pipelinesSubscription')
     ours, others = split_owned(package_subscriptions(cluster, PIPELINES_PACKAGE), cluster_uid, config['cluster'])
-    target = None
+    configured = config.get('operators', {}).get('pipelines', {}).get('installPlanApproval')
+    owner = (cluster_uid, config['cluster'], PIPELINES_PACKAGE)
+    target, owned = None, False
     if ours or others:
         target = (ours or others)[0]
         report = record(as_subscription(target), 'present' if ours else 'present-not-owned')
+        owned = bool(ours)
+        if ours:
+            # Owned: an explicitly configured approval applies also with
+            # operators.pipelines.install false (no creation manifest).
+            change = converge_approval(cluster, target, configured)
+            if change is not None:
+                report['installPlanApproval'] = change
     elif (cluster.get(tekton_ci_install.TEKTON_CONFIG, tekton_ci_install.TEKTON_CONFIG_NAME) is not None
           or package_csvs(cluster, PIPELINES_PACKAGE, OPERATORS_NAMESPACE)
           or cluster.get('customresourcedefinitions.apiextensions.k8s.io', 'pipelines.tekton.dev') is not None):
@@ -2387,12 +3475,18 @@ def ensure_pipelines(cluster, config, cluster_uid, objects):
         # TektonConfig is absent here (checked above): down may remove the
         # one the operator creates, but only because this records it.
         subscription['metadata']['annotations'][TEKTON_CONFIG_PREEXISTED] = 'false'
+        warning = manual_approval_scope(cluster, subscription, cluster_uid, config['cluster'])
         cluster.create(subscription)
-        target, report = subscription, record(subscription, 'created')
+        target, report, owned = subscription, record(subscription, 'created'), True
+        if warning:
+            report['warning'] = warning
+    if owned and 'warning' not in report:
+        warning = manual_approval_scope(cluster, target, cluster_uid, config['cluster'])
+        if warning:
+            report['warning'] = warning
     if target is not None:
-        report['csv'] = wait_csv(cluster, target, limits['operatorSeconds'])
-        report['tektonConfig'] = cluster.wait('TektonConfig config to be Ready', limits['operatorSeconds'],
-                                              lambda: tekton_config_ready(cluster))
+        report['csv'] = wait_csv(cluster, target, limits['operatorSeconds'], owner if owned else None, report)
+        report['tektonConfig'] = wait_tekton_config(cluster, config, limits['operatorSeconds'], report)
 
     def ready():
         gaps = operator_gaps(cluster)
@@ -2412,7 +3506,8 @@ def plan_kata(cluster, config, cluster_uid):
     KataConfig up creates or corrects, or a refusal. The selector is checked
     against the nodes (desired_pool_selector); a present KataConfig with
     stuck nodes whose selector up does not change is refused."""
-    selector, note = desired_pool_selector(cluster, config)
+    nodes = cluster.get('nodes')
+    selector, note = desired_pool_selector(cluster, config, nodes)
     configs = cluster.get(KATA_CONFIG)
     current = configs[0] if configs else None
     owned = current is not None and is_up_owned(current, cluster_uid, config['cluster'])
@@ -2423,7 +3518,20 @@ def plan_kata(cluster, config, cluster_uid):
         if action == 'present':
             refuse_stuck_kata_config(cluster, config, current, owned)
     return {'selector': selector, 'note': note, 'current': current, 'owned': owned, 'currentSelector': current_selector,
-            'action': action}
+            'action': action, 'rebootsApiServer': reboots_api_server(nodes, selector)}
+
+
+def reboots_api_server(nodes, selector):
+    """True when the KataConfig rollout reboots the cluster's only
+    control-plane node (single-node OpenShift, controlPlaneTopology
+    SingleReplica): the kata MachineConfig goes to the master pool (no
+    selector) or the selector picks that node, and while it reboots the API
+    server is down for minutes (#1605). Several control-plane nodes reboot one
+    at a time and keep the API served."""
+    control_plane = [n for n in nodes if _control_plane(_meta(n).get('labels') or {})]
+    if len(control_plane) != 1:
+        return False
+    return selector is None or _selects(selector, _meta(control_plane[0]).get('labels') or {})
 
 
 def patch_pool_selector(cluster, current, current_selector, selector):
@@ -2464,11 +3572,19 @@ def ensure_sandbox(cluster, config, cluster_uid, objects, kata_plan=None):
               'node kernel. Evaluation on a disposable cluster only.', file=sys.stderr)
         return {'mode': mode, 'runtimeClass': ensure(cluster, 'runtimeclass', objects['crunRuntimeClass'], cluster_uid)}
     ours, others = split_owned(package_subscriptions(cluster, OSC_PACKAGE), cluster_uid, config['cluster'])
+    configured = config.get('operators', {}).get('sandbox', {}).get('installPlanApproval')
+    target, owned = None, False
     if others and not ours:
         # Installed by someone else: use it, create none of its objects.
         target = others[0]
         report = {'mode': mode, 'subscription': record(as_subscription(target), 'present-not-owned')}
+    elif not ours and package_csvs(cluster, OSC_PACKAGE, OSC_NAMESPACE):
+        # An operator CSV without any Subscription (as ensure_pipelines):
+        # preinstalled, none of its objects is created. Strict read.
+        report = {'mode': mode, 'subscription': {'action': 'preinstalled'}}
+        report['csv'] = wait_preinstalled_csv(cluster, OSC_PACKAGE, OSC_NAMESPACE, limits['operatorSeconds'])
     else:
+        owned = True
         report = {'mode': mode, 'namespace': ensure(cluster, 'namespace', objects['sandboxNamespace'], cluster_uid)}
         groups = cluster.get(OPERATOR_GROUP, namespace=OSC_NAMESPACE)
         report['operatorGroup'] = ensure(cluster, OPERATOR_GROUP, objects['sandboxOperatorGroup'], cluster_uid,
@@ -2476,7 +3592,16 @@ def ensure_sandbox(cluster, config, cluster_uid, objects, kata_plan=None):
         target = ours[0] if ours else objects['sandboxSubscription']
         report['subscription'] = (record(as_subscription(target), 'present') if ours
                                   else ensure(cluster, SUBSCRIPTION, objects['sandboxSubscription'], cluster_uid))
-    report['csv'] = wait_csv(cluster, target, limits['operatorSeconds'])
+        if ours:
+            change = converge_approval(cluster, target, configured)
+            if change is not None:
+                report['subscription']['installPlanApproval'] = change
+        warning = manual_approval_scope(cluster, target, cluster_uid, config['cluster'])
+        if warning:
+            report['subscription']['warning'] = warning
+    if target is not None:
+        report['csv'] = wait_csv(cluster, target, limits['operatorSeconds'],
+                                 (cluster_uid, config['cluster'], OSC_PACKAGE) if owned else None, report['subscription'])
     if kata_plan is None:
         kata_plan = plan_kata(cluster, config, cluster_uid)
     selector, note, current = kata_plan['selector'], kata_plan['note'], kata_plan['current']
@@ -2506,10 +3631,30 @@ def ensure_sandbox(cluster, config, cluster_uid, objects, kata_plan=None):
             print('WARNING: the present KataConfig ' + _meta(configs[0]).get('name', '') + ' (not created by up) has '
                   'kataConfigPoolSelector ' + json.dumps(current_selector, sort_keys=True) + ', not '
                   + json.dumps(selector, sort_keys=True) + '; up leaves it alone.', file=sys.stderr)
-    stuck_since = []
+    stuck_since, outage = [], []
+    reboots_api = kata_plan.get('rebootsApiServer', False)
+    if reboots_api:
+        print('NOTE: the KataConfig rollout reboots the only control-plane node: the API server is unavailable for '
+              'several minutes, and up keeps waiting through it (timeouts.kataSeconds: %d s)' % limits['kataSeconds'],
+              file=sys.stderr, flush=True)
 
     def kata():
-        state = kata_nodes(cluster)
+        try:
+            state = kata_nodes(cluster)
+        except ApiUnavailable as error:
+            # Single-node: the API outage is the reboot the rollout causes,
+            # so it counts as not yet within the kata wait's deadline.
+            if not reboots_api:
+                raise
+            if not outage:
+                outage.append(cluster.clock())
+                print('the API server is unavailable while the control-plane node reboots for the kata runtime; '
+                      'waiting', file=sys.stderr, flush=True)
+            return False, ('API server unavailable for %d s (the single control-plane node reboots for the kata '
+                           'runtime): %s' % (cluster.clock() - outage[0], _last_line(str(error))))
+        if outage:
+            print('the API server is back after %d s' % (cluster.clock() - outage[0]), file=sys.stderr, flush=True)
+            outage.clear()
         if not state['runtimeClass']:
             return False, 'RuntimeClass kata absent'
         if state['stuck'] and not state['inProgress']:
@@ -2553,7 +3698,7 @@ def _control_plane(labels):
     return 'node-role.kubernetes.io/master' in labels or 'node-role.kubernetes.io/control-plane' in labels
 
 
-def desired_pool_selector(cluster, config):
+def desired_pool_selector(cluster, config, nodes=None):
     """(selector or None, note): the kataConfigPoolSelector up wants, checked
     against the nodes before anything changes. The operator labels the
     workers the selector matches. On a compact or single-node cluster every
@@ -2563,7 +3708,7 @@ def desired_pool_selector(cluster, config):
     that matches no worker is refused."""
     selector = kata_pool_selector(config)
     configured = 'poolSelector' in config.get('operators', {}).get('sandbox', {})
-    nodes = cluster.get('nodes')
+    nodes = cluster.get('nodes') if nodes is None else nodes
     workers = [n for n in nodes if 'node-role.kubernetes.io/worker' in (_meta(n).get('labels') or {})]
     if any(_selects(selector, _meta(n).get('labels') or {}) for n in workers):
         return selector, None
@@ -2838,7 +3983,7 @@ def production_route_shape(config):
     same name, and, with an apps domain, on <module>-<namespace>.<domain>.
     Anything else labelled part-of ai-sdlc in that namespace is skipped, so
     an editor of that namespace cannot steer the console link elsewhere."""
-    namespace = config['install'].get('environment', 'ai-sdlc-production')
+    namespace = config['install'].get('environment', ENVIRONMENT)
     domain = config.get('production', {}).get('appsDomain')
 
     def shape(route):
@@ -2858,7 +4003,7 @@ def production_route_shape(config):
 def production_routes(cluster, config):
     """The production role's module Routes (part-of ai-sdlc, the role's
     shape) in the production namespace: (urls, pending, skipped)."""
-    namespace = config['install'].get('environment', 'ai-sdlc-production')
+    namespace = config['install'].get('environment', ENVIRONMENT)
     return admitted_routes(cluster, namespace,
                            lambda r: (_meta(r).get('labels') or {}).get('app.kubernetes.io/part-of') == 'ai-sdlc',
                            production_route_shape(config))
@@ -2891,7 +4036,7 @@ def predicted_production_link(config):
     host is deterministic (#1217): production.bootstrap with route exposure
     and production.appsDomain, and the module production.linkModule names or
     the project manifest's only delivery module — provided the production
-    role deploys that module (installer_identity.PRODUCTION_MODULES, the
+    role deploys that module (production_modules: production.modules, or the
     role's ai_sdlc_production_modules; a module it does not deploy never gets
     a Route, #1225). {'module', 'host', 'url', 'from'} in the shape
     production_route_shape enforces and the role's module.yaml.j2 renders
@@ -2900,9 +4045,9 @@ def predicted_production_link(config):
     if not ('bootstrap' in production and production_exposure(config) == 'route' and production.get('appsDomain')):
         return None
     module, origin = link_module_candidate(config)
-    if module is None or module not in installer_identity.PRODUCTION_MODULES:
+    if module is None or module not in production_modules(config):
         return None
-    namespace = config['install'].get('environment', 'ai-sdlc-production')
+    namespace = config['install'].get('environment', ENVIRONMENT)
     host = module + '-' + namespace + '.' + production['appsDomain']
     url = 'https://' + host + '/'
     if (not _MODULE.fullmatch(module) or len(module + '-' + namespace) > 63 or len(host) > 253
@@ -3025,6 +4170,137 @@ def foreign_installation(cluster, cluster_uid):
         and annotations.get(OWNER_ANNOTATION) == cluster_uid)
 
 
+def stale_bridge_owners(cluster, owners, live_uid):
+    """Check only locally recorded contexts. Never take a server or command
+    from the bridge comment. Bound the total time spent on old clusters."""
+    stale = []
+    deadline = cluster.clock() + 15
+    for uid, owner in owners.items():
+        if uid == live_uid:
+            continue
+        name = owner['cluster']
+        reason = 'unreachable'
+        if name == cluster.config['cluster']:
+            reason = 'UID mismatch'
+        elif install.CLUSTER_NAME.fullmatch(name):
+            state = install.state_dir(name)
+            saved = state / 'kubeconfig'
+            try:
+                if state.is_symlink() or (state / openshift_install.MARKER).is_symlink():
+                    raise ValueError('Unsafe saved state')
+                record = ownership_record({'cluster': name})
+                remaining = deadline - cluster.clock()
+                if isinstance(record, dict) and record.get('clusterUID') != uid:
+                    reason = 'UID mismatch'
+                elif (isinstance(record, dict) and isinstance(record.get('context'), str) and record['context']
+                      and not saved.is_symlink() and saved.is_file() and remaining > 0):
+                    result = cluster.run([cluster.binaries['kubectl'], '--kubeconfig', str(saved),
+                                          '--context', record['context'], '--request-timeout=4s', 'get', 'namespace',
+                                          'kube-system', '-o', 'jsonpath={.metadata.uid}'],
+                                         capture_output=True, check=False, timeout=min(5, remaining), retry_unsent=False)
+                    if not result.returncode and result.stdout.strip():
+                        if result.stdout.strip() == uid:
+                            continue
+                        reason = 'UID mismatch'
+                elif remaining <= 0:
+                    reason = 'unverified (probe budget exhausted)'
+            except (OSError, ValueError, subprocess.TimeoutExpired):
+                pass
+        stale.append({'cluster': name, 'clusterUID': uid, 'reason': reason,
+                      'command': './install.sh openshift down --config FILE --forget-state'})
+    return stale
+
+
+STRANDING_GUIDE = 'docs/operations/merge-controller.md#stranded-publications'
+
+
+STRANDING_CLEANUP = 'docs/operations/merge-controller.md#orphaned-publication-pull-requests'
+
+
+def _listed(pulls):
+    return ', '.join('#%d (issue #%d)' % (p['pullRequest'], p['issue']) for p in pulls)
+
+
+def stranding_check(config, installed, lookup=None, inspect=None):
+    """The published ai-sdlc pull requests an upgrade strands, read before
+    up changes anything (#1508, #1674). The merge controller strands, and
+    after the settle period supersedes, only the publications of running
+    work items (the issue's current generation, a passed review, no merge
+    and no terminal merge stop); an upgrade that changes the worker or model
+    mailbox image, the review or execution profile, the verification recipe,
+    the authority or the intake configuration strands each of them. up
+    refuses while any is open unless --accept-stranding acknowledges that.
+
+    The open pull requests on publication branches come from GitHub
+    (lookup, the operator's gh credential); which of them the controller
+    would strand comes from the release manager itself (inspect, the store's
+    own selection; install_stranding_preflight). Open publication pull
+    requests out of the controller's reach are orphaned: reported, never blocking. When
+    inspect is None or cannot answer, every open publication pull request
+    is treated as a candidate, and the report says why (fallback).
+
+    None when the check does not apply (merge off, or no installation of
+    this cluster yet: a fresh install has nothing to strand). Read-only: no
+    Secret is read and no cluster object is created or changed."""
+    if not installed or not config['install'].get('merge') or not config['install'].get('repository'):
+        return None
+    lookup = lookup or (lambda repository: github_client.open_publication_pulls(github_client.from_gh(), repository))
+    repository = config['install']['repository']
+    try:
+        pulls = lookup(repository)
+    except ValueError as error:
+        # The installer needs the same gh credential for merge, so it stops
+        # on its own if gh is unusable; an unreadable list only warns.
+        return {'checked': False, 'warning': 'cannot list the open ai-sdlc pull requests of ' + repository + ' (' + str(error)
+                + '); an upgrade that changes images or configuration strands those of running work items still '
+                'waiting for their merge (' + STRANDING_GUIDE + ')'}
+    if not pulls:
+        return {'checked': True, 'open': []}
+    report = {'checked': True, 'open': pulls}
+    try:
+        if inspect is None:
+            raise install_stranding_preflight.Unavailable('no cluster access to ask the release manager')
+        split = install_stranding_preflight.classify(pulls, inspect(repository))
+        report['source'] = 'release-manager'
+    except install_stranding_preflight.Unavailable as error:
+        # Fallback: without the controller's own answer, up cannot tell an
+        # orphan from a publication it would strand, so it keeps the
+        # conservative #1508 behavior for every open one.
+        split = {'candidates': list(pulls), 'superseding': [], 'orphaned': []}
+        report.update(source='fallback', fallback=str(error))
+    report.update(split)
+    warnings = []
+    if split['orphaned']:
+        warnings.append('orphaned publications, not affected by this upgrade, are open in ' + repository + ': '
+                        + _listed(split['orphaned']) + '. The merge controller no longer merges or closes them (closed '
+                        'or withdrawn work, an older generation of the issue or a terminal merge stop); close them by '
+                        'hand if they are not wanted (' + STRANDING_CLEANUP + ')')
+    if split['superseding']:
+        warnings.append('the merge controller is superseding these retried publications in ' + repository
+                        + ' whatever the upgrade: ' + _listed(split['superseding']) + ' (' + STRANDING_GUIDE + ')')
+    candidates = split['candidates']
+    if candidates:
+        fallback = ('' if report['source'] == 'release-manager' else
+                    ' (up could not ask the release manager which of them it would strand: ' + report['fallback']
+                    + '; every open publication pull request is listed)')
+        consequence = ('An upgrade that changes the worker or model mailbox image, the review or execution profile, '
+                       'the verification recipe, the authority or the intake configuration strands them: the merge '
+                       'controller can no longer merge them, records each stranded and, after a 30-minute settle '
+                       'period, closes it with a comment; the intake then delivers its issue again as a new '
+                       'generation (a new model run). A rerun that changes none of these strands nothing.')
+        if not config.get('acceptStranding'):
+            raise ValueError('Published ai-sdlc pull requests of running work items are still waiting for their merge in '
+                             + repository + ': ' + _listed(candidates) + fallback + '. ' + consequence + ' Merge or '
+                             'close them first, or rerun with --accept-stranding to proceed (' + STRANDING_GUIDE + ').'
+                             + (' Also: ' + '; '.join(warnings) + '.' if warnings else '') + ' Nothing was changed')
+        report['accepted'] = True
+        warnings.insert(0, 'accepted stranding of the published pull requests of running work items waiting for their '
+                        'merge in ' + repository + ': ' + _listed(candidates) + fallback + ' (' + STRANDING_GUIDE + ')')
+    if warnings:
+        report['warning'] = '; '.join(warnings)
+    return report
+
+
 def up(config, cluster, installer=run_installer, bootstrapper=None):
     """Every layer in order; each step refuses with a named error and leaves
     what it created for an idempotent rerun."""
@@ -3038,17 +4314,48 @@ def up(config, cluster, installer=run_installer, bootstrapper=None):
         raise ValueError('The installer refused the derived options before any change: ' + detail[0])
     bridge = bridge_egress.prepare(config)  # modelBridge: checked before any change (#1191)
     cluster_uid = cluster.identity()
-    if check_recorded_identity(config, cluster_uid) is None and foreign_installation(cluster, cluster_uid):
+    stale = stale_bridge_owners(cluster, bridge.owners, cluster_uid) if bridge else []
+    if stale:
+        print('model-bridge-stale-owners: ' + json.dumps(stale), file=sys.stderr)
+    if bridge and bridge_egress.settings(config)['allowlist'] == 'exact' and bridge.owners.keys() - {cluster_uid}:
+        raise ValueError('Exact allowlist would remove other owners; use merge or prune explicitly')
+    recorded = check_recorded_identity(config, cluster_uid)
+    if recorded is None and foreign_installation(cluster, cluster_uid):
         raise ValueError('The cluster already has the ai-sdlc release or the ' + RELEASE_NAMESPACE + ' namespace, but '
                          'this workstation has no installer record for cluster ' + config['cluster'] + '; refusing to '
                          'install over an installation it cannot prove it owns. Nothing was changed')
+    # Refused before any change (#1508): an upgrade strands the published
+    # pull requests of running work items still waiting for their merge.
+    # The release manager says which those are (#1674): asked only once the
+    # cluster is proven to be the recorded installation's, read-only. The
+    # steps above change nothing in the cluster (the installer's plan
+    # validation, the bridge check, local session recovery).
+    stranding = stranding_check(config, recorded is not None,
+                                inspect=functools.partial(install_stranding_preflight.inspect, cluster.run,
+                                                          cluster.kubectl, RELEASE_NAMESPACE))
     planned = plan_admin_group(cluster, config, cluster_uid) if admin_group(config) else None
     # Planned (and refused) before any Subscription, so a refusal changes nothing.
     kata_plan = (plan_kata(cluster, config, cluster_uid)
                  if config.get('operators', {}).get('sandbox', {}).get('mode') == 'kata' else None)
+    if kata_plan is not None:
+        # A failed preinstalled sandboxed containers CSV is refused here,
+        # before the Pipelines Subscription or any other change.
+        refuse_failed_preinstalled_csv(cluster, config, cluster_uid)
     identity_plan = plan_installer_identity(cluster, config, cluster_uid) if service_account_mode(config) else None
+    # The console route's cookie Secret and Group (#1351): refused here,
+    # within seconds, rather than after the installer's Helm wait.
+    console_prerequisites = route_prerequisites.plan(cluster, config, cluster_uid, RELEASE_NAMESPACE,
+                                                     runtime_namespace_object(config, cluster_uid), admin_group(config),
+                                                     creates_namespace=not service_account_mode(config))
     objects = prerequisite_objects(config, cluster_uid)
     report = {'cluster': config['cluster'], 'clusterUID': cluster_uid}
+    if stale:
+        report['model-bridge-stale-owners'] = stale
+    if stranding is not None:
+        report['strandedPublications'] = stranding
+        if stranding.get('warning'):
+            report.setdefault('warnings', []).append(stranding['warning'])
+            print('WARNING: ' + stranding['warning'], file=sys.stderr, flush=True)
     if config['install'].get('tektonCI') or 'pipelinesSubscription' in objects:
         report['openshiftPipelines'] = ensure_pipelines(cluster, config, cluster_uid, objects)
     report['sandbox'] = ensure_sandbox(cluster, config, cluster_uid, objects, kata_plan)
@@ -3077,6 +4384,18 @@ def up(config, cluster, installer=run_installer, bootstrapper=None):
             if key in report['productionSeed']:
                 report.setdefault('warnings', []).append(report['productionSeed'][key])
         install_base = with_project_manifest(config, report['productionSeed']['projectManifest'])
+    if console_prerequisites is not None:
+        # As the administrator, after the bootstrap tier prepared
+        # ai-sdlc-runtime: only what the preflight found absent.
+        report['consoleRoutePrerequisites'] = route_prerequisites.ensure(
+            cluster, config, console_prerequisites, lambda item: _owned(item, cluster_uid, config['cluster']))
+    if 'route' in config.get('console', {}):
+        # As the administrator, after the bootstrap tier prepared the probe
+        # namespace (#1315): a warning, never a refusal or a changed network.
+        reach = report['consoleOAuth'] = route_dns.check(cluster, config, cluster_uid, service_account_mode(config))
+        if reach.get('warning'):
+            report.setdefault('warnings', []).append(route_dns.warning_line(reach))
+            print('WARNING: ' + route_dns.warning_line(reach), file=sys.stderr, flush=True)
     print(json.dumps({'prerequisites': report}, indent=2), file=sys.stderr, flush=True)
     production_url, link = derived_production_url(cluster, config)
 
@@ -3183,7 +4502,7 @@ def owned_namespaces(cluster, config, cluster_uid):
     for item in cluster.get('namespaces'):
         meta = _meta(item)
         name = meta.get('name', '')
-        if name == config['install'].get('environment', 'ai-sdlc-production'):
+        if name == config['install'].get('environment', ENVIRONMENT):
             continue  # Production is never deleted by the installer (ensure_production_namespace).
         if installer_owned(item, cluster_uid) or (
                 name == RELEASE_NAMESPACE and (meta.get('labels') or {}).get('app.kubernetes.io/part-of') == 'ai-sdlc'):
@@ -3310,6 +4629,8 @@ def plan_down(config, cluster, remove_operators=False):
     recorded = check_recorded_identity(config, cluster_uid)
     plan = {'cluster': config['cluster'], 'clusterUID': cluster_uid, 'installerRecord': recorded is not None}
     if recorded is not None:
+        if bridge_egress.settings(config):
+            plan['modelBridge'] = bridge_egress.prune_owner(config, cluster_uid, plan=True)
         plan.update(helmRelease=helm_release(cluster), namespaces=owned_namespaces(cluster, config, cluster_uid),
                     clusterScoped=owned_cluster_objects(cluster, cluster_uid),
                     localState=str(install.state_dir(config['cluster'])))
@@ -3347,7 +4668,7 @@ def plan_down(config, cluster, remove_operators=False):
     plan['destroyed'] = (['everything inside the listed namespaces, including the installation\'s Secrets, database '
                           'volume and the Helm-kept database backup PersistentVolumeClaim in ' + RELEASE_NAMESPACE]
                          if plan['namespaces'] else [])
-    plan['kept'] = ['namespace ' + config['install'].get('environment', 'ai-sdlc-production') + ' (production)',
+    plan['kept'] = ['namespace ' + config['install'].get('environment', ENVIRONMENT) + ' (production)',
                     'the TektonConfig feature-flag patch (install.configureOpenShiftPipelines)',
                     'the image registry disableRedirect patch (configureImageRegistry)',
                     'operators and objects up did not create, and CRDs that OLM leaves after an operator is removed',
@@ -3450,6 +4771,8 @@ def down_bootstrap(config, cluster, plan, namespaces, removed_as=None):
     seeder_removed = delete_installer_identity(cluster, plan.get('baseSeeder', []), cluster_uid, config['cluster'])
     kept = [i['resource'] + ' ' + i['name'] + ' (' + i['kept'] + ')' for i in plan.get('operators', []) if i.get('kept')]
     if plan['installerRecord']:
+        if 'modelBridge' in plan:
+            bridge_egress.prune_owner(config, cluster_uid, plan=False)
         forget_state(config)
     removed = dict({k: plan.get(k) for k in ('helmRelease', 'clusterScoped', 'adminGroups', 'probeNamespaces')
                     if plan.get(k)},
@@ -3484,6 +4807,67 @@ def recreated_tekton_config(cluster, limits):
         if cluster.clock() >= deadline:
             return []
         cluster.sleep(POLL_SECONDS)
+
+
+def forget_plan(config):
+    state = install.state_dir(config['cluster'])
+    plan = {'localState': str(state) if state.exists() else None}
+    if not state.exists():
+        return plan
+    marker = state / openshift_install.MARKER
+    if state.is_symlink() or marker.is_symlink() or not state.is_dir():
+        raise ValueError('The installer state is not a plain directory or record; refusing')
+    if not marker.exists():
+        entries = list(state.iterdir())
+        if len(entries) != 1 or entries[0].name != PENDING or not entries[0].is_file() or entries[0].is_symlink():
+            raise ValueError('The state of cluster ' + config['cluster'] + ' is not an OpenShift installation; refusing')
+    else:
+        import install_repository_rotate
+        try:
+            parked = install_repository_rotate.unbound_record(state)
+        except install_repository_rotate.Refused:
+            parked = {'repository': 'an unreadable served record'}
+        warnings = []
+        if parked is not None:
+            # #1757 S6: the cluster stays unbound, and only this state names
+            # what it is parked on (a later connect --restore needs it).
+            warnings.append('The installation is unbound (parked on ' + str(parked.get('repository')) + '): '
+                            'forgetting its state drops the parked binding and its restore records while the '
+                            'cluster stays unbound; connect or restore it first, or run down to remove it')
+        try:
+            intent = install_repository_rotate.read_intent(state)
+        except install_repository_rotate.Refused:
+            intent = {'planDigest': 'unreadable', 'phase': 'unreadable', 'plan': {'operation': 'disconnect'}}
+        if intent is not None and install_repository_rotate.disconnecting(intent):
+            # Only this state can resume or roll back the disconnect; the
+            # cluster may already be annotated unbound and scaled down.
+            warnings.append('A repository disconnect is interrupted (plan ' + str(intent['planDigest']) + ', phase '
+                            + str(intent['phase']) + '): forgetting its state would drop the intent that resumes or '
+                            'rolls it back while the cluster may stay annotated unbound, so --forget-state is refused '
+                            'until it is resumed, rolled back or abandoned')
+        if intent is not None and install_repository_rotate.connecting(intent):
+            # #1757 S7c: only this state resumes, rolls back or abandons the
+            # connect; the cluster carries its marker and database token.
+            warnings.append('A repository connect is interrupted (plan ' + str(intent['planDigest']) + ', phase '
+                            + str(intent['phase']) + '): forgetting its state would drop the intent that resumes or '
+                            'rolls it back while its marker and token stay, so --forget-state is refused until it is '
+                            'resumed, rolled back or abandoned')
+        if intent is not None and install_repository_rotate.setting_home(intent):
+            # #1757 S8b: only this state resumes, rolls back or abandons the
+            # set-home; the cluster carries its marker and database token.
+            warnings.append('A repository set-home is interrupted (plan ' + str(intent['planDigest']) + ', phase '
+                            + str(intent['phase']) + '): forgetting its state would drop the intent that resumes, '
+                            'rolls back or abandons it while its marker and token stay, so --forget-state is refused '
+                            'until it is resumed, rolled back or abandoned')
+        if warnings:
+            plan['warnings'] = warnings
+    if marker.exists() and bridge_egress.settings(config):
+        record = ownership_record(config)
+        uid = record.get('clusterUID') if isinstance(record, dict) else None
+        if not isinstance(uid, str) or not uid.strip() or record.get('cluster', config['cluster']) != config['cluster']:
+            raise ValueError('Invalid installer ownership record; refusing')
+        plan['modelBridge'] = bridge_egress.prune_owner(config, uid, plan=True)
+    return plan
 
 
 def forget_state(config):
@@ -3530,9 +4914,18 @@ def subscription_status(cluster, package, cluster_uid, cluster_name):
     status = current.get('status') or {}
     csv = status.get('installedCSV')
     phase = ((cluster.get(CSV, csv, namespace) or {}).get('status') or {}).get('phase') if csv else None
-    return {'subscription': status.get('state') or 'unknown', 'name': _meta(current).get('name'), 'namespace': namespace,
-            'channel': (current.get('spec') or {}).get('channel'), 'installedCSV': csv, 'phase': phase,
-            'createdByUp': bool(ours), 'otherSubscriptions': len(others) - (0 if ours else 1)}
+    spec = current.get('spec') or {}
+    report = {'subscription': status.get('state') or 'unknown', 'name': _meta(current).get('name'), 'namespace': namespace,
+              'channel': spec.get('channel'), 'installPlanApproval': spec.get('installPlanApproval') or 'Automatic',
+              'installedCSV': csv, 'phase': phase, 'createdByUp': bool(ours),
+              'otherSubscriptions': len(others) - (0 if ours else 1)}
+    if spec.get('startingCSV'):
+        report['startingCSV'] = spec['startingCSV']
+    pending = pending_install_plan(cluster, current)
+    if pending is not None:
+        report['upgradePending' if csv else 'installPending'] = dict(pending, approve=approve_command(pending['namespace'],
+                                                                                                     pending['name']))
+    return report
 
 
 def status(config, cluster, installer=None):
@@ -3581,26 +4974,85 @@ def status(config, cluster, installer=None):
         report['installer'] = {'installed': False, 'note': 'the local record belongs to another cluster (recreated?)'}
     else:
         report['installer'] = dict(workloads(cluster, config), recorded=True)
+        # The local repository rotation record (#1644); the database's
+        # connection history is ./install.sh openshift repository status.
+        import install_repository_rotate as rotation
+        state = install.state_dir(config['cluster'])
+        # The served repository is the live policy's (an interrupted
+        # rotation may already serve its target); the local record gives
+        # the home, the history and an interrupted rotation.
+        authority = cluster.get('configmap', rotation.AUTHORITY, rotation.NAMESPACE) or {}
+        try:
+            served = json.loads(authority.get('data', {}).get('policy.json', '{}')).get('repository')
+        except ValueError:
+            served = None
+        report['repository'] = rotation.binding_summary(state, served, authority)
     report['installerIdentity'] = installer_identity_status(cluster, config, cluster_uid, recorded)
     if config['install'].get('tektonCI'):
         observation = tekton_ci_install.observe_openshift(cluster.run, cluster.kubectl)
         report['tektonCI'] = {'pipelines': len(observation['pipelines']), 'tasks': len(observation['tasks']),
                               'ready': observation['ready']}
+        # #1394: tektonConfig itself does not change ready; but in the
+        # templates deadlock the addon gap (openshift_pipelines_gaps, read as
+        # the administrator) makes tektonCI.ready, and so ready, false.
+        current = cluster.get(tekton_ci_install.TEKTON_CONFIG, tekton_ci_install.TEKTON_CONFIG_NAME)
+        ready, detail = tekton_config_ready(cluster, current)
+        templates = tekton_ci_install.addon_params(current).get('pipelineTemplates')
+        report['tektonConfig'] = {'ready': ready, 'state': detail,
+                                  'pipelineTemplates': sanitized(templates, 16) if templates else 'operator default (on)'}
+        if not ready:
+            report['tektonConfig']['failingComponents'] = tekton_components_detail(cluster)
+            report['tektonConfig']['templatesBlocking'] = templates_blocking(cluster, current)
     report['consoleRoutes'] = console_routes(cluster)[0]
     report['console'] = console_report(cluster, config)
+    prerequisites = route_prerequisites.status(cluster, config, RELEASE_NAMESPACE)
+    if prerequisites is not None:
+        report['consoleRoutePrerequisites'] = prerequisites
     if production_exposure(config) == 'route':
         report['production'] = dict({'exposure': 'route'}, **production_report(*production_routes(cluster, config)))
     report['ready'] = bool(report['installer'].get('installed') and report['runtimeClass']['present']
                            and (report.get('tektonCI', {}).get('ready', True))
-                           and not report.get('kata', {}).get('problems'))
+                           and not report.get('kata', {}).get('problems')
+                           and not report.get('consoleRoutePrerequisites', {}).get('problems'))
     bridge = bridge_egress.status(cluster, config, cluster_uid)
     if bridge is not None:
         report['modelBridge'] = bridge
         report['ready'] = report['ready'] and not bridge['problems']
+    if operator_credential.enabled(config):
+        credential = operator_credential.Credential(config, cluster.binaries['kubectl'], cluster.run)
+        try:
+            report['operatorCredential'] = operator_credential.status(credential)
+        except operator_credential.CredentialError as error:
+            report['operatorCredential'] = {'configured': True, 'problem': str(error)}
     return report
 
 
 SESSION_LOCK_SUFFIX = '.openshift-session.lock'
+
+
+def refuse_interrupted_rotation(config):
+    """Refused while a repository rotation of this installation is
+    interrupted (install_repository_rotate.refuse_interrupted)."""
+    import install_repository_rotate
+    install_repository_rotate.refuse_interrupted(install.state_dir(config['cluster']))
+
+
+def refuse_other_repository(config):
+    """up for another repository than the one a finished rotation left this
+    cluster serving is refused before prerequisites or the production role
+    run (the child installer would refuse it only then)."""
+    import install_repository_rotate
+    install_repository_rotate.refuse_other_repository(install.state_dir(config['cluster']),
+                                                      config['install']['repository'])
+
+
+def refuse_unbound(config, action):
+    """An openshift action of an unbound installation (#1757 S5): up would
+    serve a repository again and is refused before prerequisites, the
+    operator credential bootstrap or the production role run; down and
+    bridge-sync (install.UNBOUND_SAFE) still run."""
+    import install_repository_rotate
+    install_repository_rotate.refuse_unbound(install.state_dir(config['cluster']), 'openshift ' + action)
 
 
 def session_lock_path(config):
@@ -3742,38 +5194,115 @@ def main(argv=None, binaries=None, runner=install.run, installer=run_installer, 
 
 
 def _main(argv, binaries, runner, installer, prompt, interactive, sleep, clock):
+    if argv and argv[0] == 'repository':
+        # The audited repository rotation (#1643), the OpenShift overlay.
+        return repository_rotate(argv[1:], binaries, runner, installer)
     parser = argparse.ArgumentParser(prog='install.sh openshift', description=__doc__.split('\n\n')[0])
-    parser.add_argument('action', choices=['up', 'down', 'status', 'bridge-sync'],
-                        help='bridge-sync: only re-measure the node egress and correct the modelBridge allowlist (#1264)')
+    parser.add_argument('action', choices=['up', 'down', 'status', 'bridge-sync', 'credentials'],
+                        help='bridge-sync: only re-measure the node egress and correct the modelBridge allowlist (#1264); '
+                             'credentials: the operator credential (docs/operations/openshift-operator-credential.md)')
+    parser.add_argument('operation', nargs='?', choices=CREDENTIAL_OPERATIONS,
+                        help='credentials only: bootstrap (once, as a cluster administrator), refresh, status or revoke')
     parser.add_argument('--config', type=Path, required=True, help='OpenShift beta configuration (examples/openshift-beta.json)')
     parser.add_argument('--plan', action='store_true', help='up: print every step offline; down: list what would be deleted (read-only)')
-    parser.add_argument('--yes', action='store_true', help='down: delete without the confirmation prompt')
+    parser.add_argument('--yes', action='store_true', help='down, credentials revoke: delete without the confirmation prompt')
     parser.add_argument('--remove-operators', action='store_true',
                         help='down: also remove the operators, KataConfig and RuntimeClass that up created (never others)')
+    parser.add_argument('--accept-stranding', action='store_true',
+                        help='up: proceed although published pull requests of running work items still wait for '
+                        'their merge; an upgrade that changes images or configuration strands them, and after the '
+                        'settle period each is closed and its issue delivered again. Orphaned publications never '
+                        'need it (docs/operations/merge-controller.md#stranded-publications)')
+    parser.add_argument('--refresh-model-credential', action='store_true',
+                        help='up: replace the installed model endpoint token with install.modelCredentialFile '
+                        '(rotation; docs/operations/bring-your-own-model.md#rotate-the-token)')
     parser.add_argument('--forget-state', action='store_true',
-                        help='down: only remove the local installer state of this cluster name (for a cluster already destroyed)')
+                        help='down: remove the bridge owner and local installer state of this cluster name (for a cluster already destroyed)')
+    parser.add_argument('--admin-user', help='credentials bootstrap or revoke: log in once as this cluster administrator '
+                        '(OpenShift OAuth); the password comes from --password-stdin or --password-fd, never an argument')
+    parser.add_argument('--password-stdin', action='store_true', help='with --admin-user: read the password from stdin '
+                        '(a terminal prompts without echo)')
+    parser.add_argument('--password-fd', type=int, metavar='N', help='with --admin-user: read the password from file '
+                        'descriptor N')
+    parser.add_argument('--oauth-ca-file', type=Path, help='with --admin-user: the CA of the OAuth server\'s certificate, '
+                        'when neither the system roots nor the kubeconfig\'s CA sign it')
+    parser.add_argument('--if-due', action='store_true', help='credentials refresh: renew only once half the token '
+                        'lifetime has passed (the timer)')
+    parser.add_argument('--local-only', action='store_true', help='credentials revoke: only remove the local files '
+                        '(for a cluster that no longer exists)')
     args = parser.parse_args(argv)
+    credential_flags = (args.admin_user is not None or args.password_stdin or args.password_fd is not None
+                        or args.oauth_ca_file is not None or args.if_due or args.local_only)
+    if (args.action == 'credentials') != (args.operation is not None):
+        raise ValueError('credentials takes one operation (' + ', '.join(CREDENTIAL_OPERATIONS) + '); other actions take none')
+    if args.action != 'credentials' and credential_flags:
+        raise ValueError('--admin-user, --password-stdin, --password-fd, --oauth-ca-file, --if-due and --local-only apply '
+                         'to credentials only')
+    # Before the credentials dispatch, so credentials never ignores it.
+    if args.refresh_model_credential and args.action != 'up':
+        raise ValueError('--refresh-model-credential applies to up only')
+    if args.accept_stranding and (args.action != 'up' or args.plan):
+        raise ValueError('--accept-stranding applies to up only')
+    if args.action == 'credentials':
+        return credentials(args, load(args.config, 'credentials'), binaries, runner, prompt, interactive, sleep, clock)
     if args.action != 'down' and (args.yes or args.remove_operators or args.forget_state):
         raise ValueError('--yes, --remove-operators and --forget-state apply to down only')
     if args.action == 'status' and args.plan:
         raise ValueError('status is read-only; --plan applies to up and down')
     if args.action == 'bridge-sync' and args.plan:
         raise ValueError('--plan applies to up and down; ./install.sh openshift status shows the drift bridge-sync corrects')
-    if args.forget_state and (args.plan or args.remove_operators):
-        raise ValueError('--forget-state touches no cluster; it takes no --plan or --remove-operators')
+    if args.forget_state and args.remove_operators:
+        raise ValueError('--forget-state touches no cluster; it takes no --remove-operators')
     config = load(args.config, args.action)
+    if args.action in ('up', 'down', 'bridge-sync') and not args.plan:
+        # An interrupted repository rotation (#1643) is resumed before
+        # anything else changes this installation; the installer run up
+        # starts as a child takes the rotation lock itself. Checked again
+        # once the session lock is held (a rotation holds it too).
+        refuse_interrupted_rotation(config)
+        refuse_unbound(config, args.action)
+        if args.action == 'up':
+            # Before the operator credential bootstrap (an effect) too.
+            refuse_other_repository(config)
+    if args.refresh_model_credential:
+        if not config['install'].get('modelCredentialFile'):
+            raise ValueError('--refresh-model-credential needs install.modelCredentialFile: the file with the new token')
+        config['refreshModelCredential'] = True
+    if args.accept_stranding:
+        config['acceptStranding'] = True
     if args.action == 'up' and args.plan:
         print(json.dumps(plan_up(config), indent=2))
         return 0
     if args.forget_state:
+        plan = forget_plan(config)
+        if args.plan:
+            print(json.dumps(plan, indent=2))
+            return 0
         if not args.yes:
-            confirm(config, None, prompt, interactive)
-        with session_lock(config):  # never under a running up or bridge-sync
-            print(json.dumps({'forgotten': forget_state(config)}, indent=2))
+            print(json.dumps(plan, indent=2), file=sys.stderr)
+            confirm(config, plan, prompt, interactive)
+        with session_lock(config):
+            refuse_interrupted_rotation(config)
+            if forget_plan(config) != plan:
+                raise ValueError('Installer or bridge state changed; review the plan again')
+            if 'modelBridge' in plan:
+                plan['modelBridge'] = bridge_egress.prune_owner(config, plan['modelBridge']['clusterUID'], plan=False)
+            plan['forgotten'] = forget_state(config)
+            print(json.dumps(plan, indent=2))
         return 0
+    binaries = binaries or cluster_tools(args.action == 'up')
+    # Refused before any change (#1508), so before an operator credential
+    # bootstrap too: a recorded installation whose credential is not
+    # bootstrapped yet cannot ask its release manager which publications
+    # an upgrade strands (#1674), so every open one counts (the fallback).
+    # Otherwise up checks first thing, with the release manager's answer.
+    if (args.action == 'up' and operator_credential.enabled(config)
+            and not operator_credential.Credential(config, binaries['kubectl'], runner).exists()):
+        stranding_check(config, ownership_record(config) is not None, inspect=_credential_pending)
+    config = activate_operator_credential(config, args, binaries, runner, sleep, clock)
     if not Path(config['kubeconfig']).is_file():
         raise ValueError('The kubeconfig does not exist: ' + config['kubeconfig'])
-    cluster = Cluster(config, binaries or cluster_tools(args.action == 'up'), runner, sleep, clock)
+    cluster = Cluster(config, binaries, runner, sleep, clock)
     if args.action == 'status':
         report = status(config, cluster, installer)
         print(json.dumps(report, indent=2))
@@ -3785,6 +5314,7 @@ def _main(argv, binaries, runner, installer, prompt, interactive, sleep, clock):
                 print(json.dumps({'cluster': config['cluster'], 'skipped': 'another up, down or bridge-sync of this '
                                   'cluster is running'}, indent=2))
                 return 0
+            refuse_interrupted_rotation(config)
             print(json.dumps(bridge_sync(config, cluster), indent=2))
             return 0
     if args.plan:
@@ -3792,7 +5322,10 @@ def _main(argv, binaries, runner, installer, prompt, interactive, sleep, clock):
         print(json.dumps(plan_down(config, cluster, args.remove_operators), indent=2))
         return 0
     with session_lock(config):
+        refuse_interrupted_rotation(config)
+        refuse_unbound(config, args.action)
         if args.action == 'up':
+            refuse_other_repository(config)
             print(json.dumps(up(config, cluster, installer), indent=2))
             return 0
         plan = plan_down(config, cluster, args.remove_operators)
@@ -3812,8 +5345,157 @@ def _main(argv, binaries, runner, installer, prompt, interactive, sleep, clock):
             result = down_bootstrap(config, cluster, plan, namespaces, installer_identity.USERNAME)
         else:
             result = down(config, cluster, plan)
+        if operator_credential.enabled(config):
+            result['operatorCredential'] = ('kept: the operator identity (' + operator_credential.USERNAME + ') and its '
+                                            'kubeconfig survive down, so the next up needs no administrator login; '
+                                            './install.sh openshift credentials revoke --config FILE removes them')
         print(json.dumps(result, indent=2))
         return 0
+
+
+CREDENTIAL_OPERATIONS = ('bootstrap', 'refresh', 'status', 'revoke')
+
+
+def recorded_cluster_uid(config):
+    recorded = ownership_record(config)
+    return recorded.get('clusterUID') if isinstance(recorded, dict) else None
+
+
+def _credential_pending(repository):
+    raise install_stranding_preflight.Unavailable('the operator credential is not bootstrapped yet, so the release manager '
+                                          'cannot be asked before this change')
+
+
+def activate_operator_credential(config, args, binaries, runner, sleep=time.sleep, clock=time.monotonic):
+    """The configuration every command then uses: with operatorCredential,
+    its kubeconfig (renewed first when due), bootstrapped by the first up
+    with the configured administrator kubeconfig. Without the block, or
+    before the bootstrap for other commands, the configuration as it is."""
+    if not operator_credential.enabled(config):
+        return config
+    credential = operator_credential.Credential(config, binaries['kubectl'], runner)
+    if not credential.exists():
+        if args.action != 'up':
+            print('NOTE: operatorCredential is configured but not bootstrapped yet; using the configured kubeconfig. '
+                  'The next up, or ' + operator_credential.bootstrap_command(args.config) + ', bootstraps it',
+                  file=sys.stderr, flush=True)
+            return config
+        if not Path(config['kubeconfig']).is_file():
+            raise ValueError('The kubeconfig does not exist: ' + config['kubeconfig'] + ' (the first up bootstraps the '
+                             'operator credential with it)')
+        with session_lock(config):
+            report = operator_credential.bootstrap(credential, config['kubeconfig'], args.config,
+                                                   recorded_cluster_uid(config), sleep=sleep, clock=clock)
+    else:
+        # status, down --plan and repository rotate --plan are read-only: no
+        # TokenRequest, no write.
+        read_only = args.action == 'status' or (args.action in ('down', 'rotate') and getattr(args, 'plan', False))
+        report = operator_credential.ensure(credential, args.config, read_only=read_only)
+    print(json.dumps({'operatorCredential': report}, indent=2), file=sys.stderr, flush=True)
+    return dict(config, kubeconfig=str(credential.kubeconfig))
+
+
+@contextmanager
+def bootstrap_administrator(args, config, binaries, runner):
+    """The administrator kubeconfig of a bootstrap or revoke: a one-time
+    login (--admin-user, the password from stdin or a descriptor, the OAuth
+    token revoked on exit) or the configured kubeconfig."""
+    if args.admin_user is None:
+        if args.password_stdin or args.password_fd is not None or args.oauth_ca_file is not None:
+            raise ValueError('--password-stdin, --password-fd and --oauth-ca-file need --admin-user')
+        yield config['kubeconfig']
+        return
+    if not _USER.fullmatch(args.admin_user):
+        raise ValueError('--admin-user is not a valid OpenShift user name')
+    if args.password_stdin and args.password_fd is not None:
+        raise ValueError('Choose one of --password-stdin and --password-fd')
+    if not Path(config['kubeconfig']).is_file():
+        raise ValueError('The kubeconfig does not exist: ' + config['kubeconfig'] + ' (the login reads the cluster\'s '
+                         'server and CA from it; an expired token in it is fine)')
+    with operator_credential.administrator_login(
+            runner, binaries['kubectl'], config['kubeconfig'], config['context'], args.admin_user,
+            lambda: operator_credential.read_password(args.password_stdin, args.password_fd),
+            ca_file=args.oauth_ca_file) as kubeconfig:
+        yield str(kubeconfig)
+
+
+def credentials(args, config, binaries, runner, prompt=input, interactive=None, sleep=time.sleep, clock=time.monotonic):
+    """./install.sh openshift credentials bootstrap|refresh|status|revoke."""
+    if args.plan or args.remove_operators or args.forget_state:
+        raise ValueError('credentials takes no --plan, --remove-operators or --forget-state')
+    if args.operation != 'revoke' and (args.yes or args.local_only):
+        raise ValueError('--yes and --local-only apply to credentials revoke only')
+    if args.operation != 'refresh' and args.if_due:
+        raise ValueError('--if-due applies to credentials refresh only')
+    if args.operation not in ('bootstrap', 'revoke') and args.admin_user is not None:
+        raise ValueError('--admin-user applies to credentials bootstrap and revoke only')
+    if args.operation == 'bootstrap' and not operator_credential.enabled(config):
+        # The block the bootstrap records must be valid for this file.
+        operator_credential.validate(dict(config, operatorCredential={}), _integer, _string, _bool, _fields)
+    elif not operator_credential.enabled(config):
+        raise ValueError('The configuration has no operatorCredential block; run ' + operator_credential.bootstrap_command(
+            args.config))
+    binaries = binaries or cluster_tools(False)
+    credential = operator_credential.Credential(config, binaries['kubectl'], runner)
+    if args.operation == 'status':
+        report = operator_credential.status(credential)
+        print(json.dumps(report, indent=2))
+        return 0 if report.get('valid') else 1
+    if args.operation == 'refresh':
+        if not credential.exists():
+            raise ValueError('The operator credential is not bootstrapped (' + str(credential.kubeconfig) + '); run '
+                             + operator_credential.bootstrap_command(args.config))
+        report = operator_credential.ensure(credential, args.config, force=not args.if_due, if_due=args.if_due)
+        print(json.dumps(report, indent=2))
+        # A failed renewal fails the command (and the timer's unit), even
+        # while the current token stays usable.
+        return 1 if 'renewalFailed' in report else 0
+    if args.operation == 'bootstrap':
+        with session_lock(config), bootstrap_administrator(args, config, binaries, runner) as admin:
+            report = operator_credential.bootstrap(credential, admin, args.config, recorded_cluster_uid(config),
+                                                   sleep=sleep, clock=clock)
+        print(json.dumps(report, indent=2))
+        return 0
+    if not args.yes:
+        interactive = sys.stdin.isatty() if interactive is None else interactive
+        if not interactive or args.password_stdin:
+            raise ValueError('Refusing to revoke without confirmation: rerun with --yes')
+        answer = prompt('Type the cluster name (' + config['cluster'] + ') to revoke its operator credential: ')
+        if answer.strip() != config['cluster']:
+            raise ValueError('Confirmation did not match; nothing was revoked')
+    with session_lock(config):
+        if args.local_only:
+            report = operator_credential.revoke(credential, local_only=True)
+        else:
+            with bootstrap_administrator(args, config, binaries, runner) as admin:
+                report = operator_credential.revoke(credential, admin)
+        report['configBlockRemoved'] = operator_credential.remove_from_config(args.config)
+        state_copy = restore_state_after_revoke(config, credential)
+        if state_copy:
+            report['stateKubeconfig'] = state_copy
+    print(json.dumps(report, indent=2))
+    return 0
+
+
+def restore_state_after_revoke(config, credential):
+    """The installer's state copy of the kubeconfig names the operator
+    token file after up ran with the credential: once revoked, it becomes
+    the configured kubeconfig again (as restore_state_kubeconfig does), or
+    is reported when that file is gone."""
+    target = install.state_dir(config['cluster']) / 'kubeconfig'
+    try:
+        document = json.loads(target.read_text()) if target.is_file() and not target.is_symlink() else None
+    except (OSError, ValueError):
+        document = None
+    users = document.get('users') if isinstance(document, dict) else None
+    named = [((u or {}).get('user') or {}).get('tokenFile') for u in users or [] if isinstance(u, dict)]
+    if str(credential.token_file) not in named:
+        return None
+    if Path(config['kubeconfig']).is_file():
+        restore_state_kubeconfig(config)
+        return 'restored to the configured kubeconfig (it named the revoked operator token)'
+    return ('names the revoked operator token and the configured kubeconfig is missing: ./install.sh console and the '
+            'production role fail until the next up')
 
 
 if __name__ == '__main__':

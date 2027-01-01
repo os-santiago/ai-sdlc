@@ -45,3 +45,52 @@ var admissionFeedbackSenderPrivileges = []string{
 	`GRANT SELECT ON admission_feedback TO aisdlc_release_manager`,
 	`GRANT UPDATE(state,comment_id,started_at,finished_at) ON admission_feedback TO aisdlc_release_manager`,
 }
+
+// Stop feedback (issue #1327; only an installation that enables admission
+// feedback): the release manager finds a terminal generation or verification
+// stop with the stage reads publication already grants, plus the observed
+// exit code of a stopped generation (migration 0075's SELECT-only policy),
+// a refused verification's decision and already-satisfied detail (0079),
+// its repair hand-off outcome (0088) and
+// when each work item was planned, records one pending comment and moves it through intent to its outcome.
+// It cannot change a row's issue, work item, attempt or stop once recorded.
+var stopFeedbackSenderPrivileges = []string{
+	`GRANT SELECT ON stop_feedback TO aisdlc_release_manager`,
+	`GRANT INSERT(repository,issue_number,work_item_uuid,attempt,intake_generation,stage,stop,stopped_at) ON stop_feedback TO aisdlc_release_manager`,
+	`GRANT UPDATE(state,comment_id,started_at,finished_at) ON stop_feedback TO aisdlc_release_manager`,
+	// The note that supersedes a posted stop comment once a later attempt
+	// of the issue opened a pull request (migration 0097, issue #1744):
+	// its own state, pull request, comment ID and times, never the stop.
+	`GRANT UPDATE(note_state,note_pull_request,note_comment_id,note_created_at,note_started_at,note_finished_at) ON stop_feedback TO aisdlc_release_manager`,
+	// The model call stop of a model-failure exit (migration 0091) names the
+	// model provider as a generation stop's cause (issue #1634).
+	`GRANT SELECT(request_id,exit_code,model_stop) ON execution_failures TO aisdlc_release_manager`,
+	// A lane planned after the stop (a relabel) makes the stop stale.
+	`GRANT SELECT(created_at) ON work_items TO aisdlc_release_manager`,
+	// A refused verification's decide reason and already-satisfied detail
+	// select the comment's template (migration 0079's SELECT-only policy,
+	// issue #1371); never the stop time or any other column.
+	`GRANT SELECT(verification_id,decision,review,evidence) ON verification_stops TO aisdlc_release_manager`,
+	// A terminal repair hand-off outcome makes a refusal terminal at once,
+	// and the comment names it from the closed set (migration 0088's
+	// SELECT-only policy, issue #1552); never the hand-off's payload. The
+	// failure summary (verification_failures) stays internal: no grant.
+	`GRANT SELECT(verification_id,outcome) ON verification_repair_handoffs TO aisdlc_release_manager`,
+	// A terminal review repair hand-off of a per-kind first repair's
+	// candidate makes its request for changes terminal at once (migration
+	// 0112's SELECT-only policy, issue #1876); never the hand-off's payload.
+	`GRANT SELECT(review_id,outcome) ON review_repair_handoffs TO aisdlc_release_manager`,
+}
+
+// Readiness feedback (issue #1339; only an installation that enables
+// admission feedback): the release manager reads the readiness holds (the
+// hold's identity, reason, cause and times, through migration 0078's
+// SELECT-only policy), records one pending comment per hold and moves it
+// through intent to its outcome. It cannot change a row's issue, hold or
+// cause once recorded, nor write a hold.
+var readinessFeedbackSenderPrivileges = []string{
+	`GRANT SELECT ON readiness_feedback TO aisdlc_release_manager`,
+	`GRANT INSERT(repository,issue_number,held_since,cause) ON readiness_feedback TO aisdlc_release_manager`,
+	`GRANT UPDATE(state,comment_id,started_at,finished_at) ON readiness_feedback TO aisdlc_release_manager`,
+	`GRANT SELECT(repository,issue_number,reason,cause,cause_since,held_since,observed_at,released_at) ON intake_lane_holds TO aisdlc_release_manager`,
+}

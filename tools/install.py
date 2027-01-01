@@ -23,9 +23,24 @@ import time
 from types import SimpleNamespace
 import urllib.request
 
+# The supported installer host is Linux amd64 (docs/quickstart.md#prerequisites).
+# This check precedes every installer import that relies on a Unix-only API
+# (fcntl locks, inotify), so an unsupported native host — Windows with Git Bash
+# included — gets the documented platform diagnostic and remedy instead of a
+# ModuleNotFoundError traceback (#1368). install_quickstart.prerequisites
+# reports the same platform-unsupported reason on the guided path.
+if platform.system() != 'Linux' or platform.machine() not in ('x86_64', 'amd64'):
+    print('[fail] platform: %s %s (platform-unsupported)' % (platform.system(), platform.machine()),
+          file=sys.stderr)
+    print('       remedy: use a Linux amd64 host; other platforms are not yet validated', file=sys.stderr)
+    print('       setup: https://github.com/os-santiago/ai-sdlc/blob/main/docs/quickstart.md#prerequisites',
+          file=sys.stderr)
+    sys.exit(1)
+
 import github_client
 import network_probe
 import install_config
+import install_options
 import install_container_run
 import project_install
 import github_merge_policy
@@ -36,6 +51,7 @@ import kind_nodes
 import host_resources
 import install_model_bridge
 import install_model_probe
+import install_model_upstream_ca
 import tekton_ci_install
 import delivery_registry
 import storage_options
@@ -44,6 +60,16 @@ import console_route_options
 ROOT = Path(__file__).resolve().parents[1]
 LOCAL = ROOT / 'runtime/k8s/deploy/local'
 CHART = ROOT / 'runtime/k8s/deploy/helm/ai-sdlc-k8s-runtime'
+# Platform values overlays: the only per-platform chart values, one file per
+# --platform (docs/architecture/installation-modes.md#42-one-rendering-path).
+PLATFORMS = LOCAL / 'platforms'
+# --delivery-approval-timeout-hours: the inclusive range (the option
+# registry's bounds, which openshift up and its schema check too).
+MIN_APPROVAL_TIMEOUT_HOURS, MAX_APPROVAL_TIMEOUT_HOURS = 1, 168
+# The options install.py itself defaults when absent; each value comes from
+# the option registry (tools/install_options.py), the images path relative to
+# the checkout.
+MAIN_DEFAULTS = ('platform', 'cluster', 'provider', 'images', 'repository', 'environment', 'profile')
 COMPONENT_NAMES = {'intake': 'intake', 'admissionController': 'admission-controller',
                    'orchestrator': 'orchestrator', 'worker': 'worker',
                    'releaseManager': 'release-manager', 'relay': 'relay'}
@@ -77,11 +103,15 @@ PRODUCTION_NAMESPACE_LABELS = {
 }
 
 
+# kubectl prints a refused API connection as "The connection to the server
+# HOST was refused - did you specify the right host or port?", without the
+# "dial tcp ... connection refused" cause (#1402).
+REFUSED = 'was refused - did you specify the right host or port'
 # Side-effect-free kubectl and helm reads retry these errors: a host resolver
 # or network blip, or an API server briefly unavailable (#1243, #1245). Any
 # other error, and every command that may change state, fails at once.
 TRANSIENT_READ_ERRORS = ('server misbehaving', 'no such host', 'temporary failure in name resolution',
-                         'connection refused', 'connection reset', 'i/o timeout', 'tls handshake timeout',
+                         'connection refused', REFUSED, 'connection reset', 'i/o timeout', 'tls handshake timeout',
                          'the server is currently unable to handle the request', 'etcdserver: request timed out',
                          'http2: client connection lost', 'context deadline exceeded', 'unexpected eof',
                          'net/http: request canceled', 'no route to host', 'network is unreachable',
@@ -90,16 +120,50 @@ TRANSIENT_READ_ERRORS = ('server misbehaving', 'no such host', 'temporary failur
 READ_BACKOFF_SECONDS = (2, 5, 10, 20, 30)
 READ_RETRY_SECONDS = 90
 # A kubectl change is retried only when its request never reached the API
-# server: kubectl could not open a TCP connection (a host resolver blip:
-# "dial tcp: lookup ...") and printed nothing on stdout, where it reports each
-# object it changed (#1245). A server's own error ("Error from server ...",
-# which can quote a webhook's dial error) is never retried. Only these verbs,
-# without an output format (which defers stdout), are retried; streaming,
-# interactive and remote-command verbs never are. Residual case: client-go
-# itself re-sends a write after a 429/5xx with Retry-After; if that re-send's
-# dial fails, the first write may have landed, and a retry then meets
-# AlreadyExists (create) or NotFound (delete) and fails visibly.
-_UNSENT = 'dial tcp'
+# server: kubectl printed nothing on stdout, where it reports each object it
+# changed (#1245), and every error line is a client-side connection error
+# (#1405): kubectl could not open a TCP connection (a host resolver blip:
+# "dial tcp: lookup ...", or a refusal: "dial tcp ...: connection refused",
+# or _REFUSED_LINE, kubectl's rewrite of an unwrapped refusal). One unsent marker is
+# not enough: a multi-document apply or create that stored object 1 but lost
+# its response ("read: connection reset by peer") and then could not dial
+# for object 2 prints both errors, one per line
+# (k8s.io/kubectl/pkg/cmd/util/helpers.go, MultipleErrors). _UNSENT_FRAME
+# matches the lines of apply's multi-line "error when retrieving current
+# configuration of:" message that carry no error of their own (prefixed with
+# "error: " when it is kubectl's only error, helpers.go checkErr); any other
+# unrecognised line (a warning, a log line) means the change runs once. A
+# server's own error ("Error from server ...", which can quote a webhook's
+# dial error) is never retried. Only these verbs, without an output format
+# (which defers stdout), are retried; streaming, interactive and
+# remote-command verbs never are.
+#
+# Residual cases, where a dial error follows a request the server may have
+# processed: client-go re-sends a write after a 429/5xx with Retry-After
+# (k8s.io/client-go/rest/request.go); Go's HTTP/2 transport, kubectl's
+# default over TLS, re-sends a request after a GOAWAY or REFUSED_STREAM
+# (both mean unprocessed) and after a peer's RST_STREAM PROTOCOL_ERROR,
+# which does not (golang.org/x/net/http2/transport.go, canRetryError). If
+# such a re-send's new dial is refused, kubectl prints "was refused" though
+# the first copy may have landed; a retry then re-applies the same state, or
+# meets AlreadyExists (create) or NotFound (delete) and fails visibly. Go's
+# HTTP/1.1 transport is not a residual case: it re-sends a request that
+# failed on a reused keep-alive connection only when nothing was written, or
+# when the request is replayable, which a write is not (GET, HEAD, OPTIONS,
+# TRACE, or an Idempotency-Key or X-Idempotency-Key header, which client-go
+# never sets; net/http
+# transport.go shouldRetryRequest and request.go isReplayable, Go 1.25).
+# Lines are split on "\n" alone and blank means ASCII whitespace only, as in
+# grep (kubectl-read-retry.sh applies the same rule); the refused pattern is
+# the wrapper's too: [^ ]+ keeps the match inside kubectl's one message.
+_DIAL_TCP = 'dial tcp'
+_REFUSED_LINE = re.compile(r'the connection to the server [^ ]+ was refused - did you specify')
+_BLANK_LINE = re.compile(r'[ \t\r\f\v]*')
+# The frame lines of "error when retrieving current configuration of:\n" +
+# resource.Info.String() + "\nfrom server for: ..."
+# (k8s.io/kubectl/pkg/cmd/apply/apply.go, k8s.io/cli-runtime/pkg/resource/visitor.go).
+_UNSENT_FRAME = re.compile(r'(error: )?error when retrieving current configuration of:|resource: "[^"]*", groupversionkind: "[^"]*"|'
+                           r'name: "[^"]*", namespace: "[^"]*"', re.I)
 _SERVER_ANSWERED = 'error from server'
 _KUBECTL_UNSENT_RETRY = {'apply', 'create', 'patch', 'delete', 'label', 'annotate', 'replace', 'scale', 'set', 'taint'}
 _KUBECTL_READS = {'get', 'api-versions', 'api-resources', 'version', 'auth'}
@@ -171,7 +235,7 @@ def read_command(args):
 
 def unsent_retry_command(args):
     """Whether args is a kubectl command that may change state and may be
-    retried when its request was not sent (see _UNSENT): not a read (reads
+    retried when its request was not sent (see unsent): not a read (reads
     have their own retry), not a streaming or interactive verb, not a wait."""
     if not args or not re.fullmatch(r'kubectl(-[0-9][0-9.]*)?|oc', os.path.basename(args[0])):
         return False
@@ -188,10 +252,20 @@ def unsent_retry_command(args):
 
 def unsent(result):
     """Whether a failed kubectl result shows its request never reached the
-    API server and that it changed nothing."""
+    API server and that it changed nothing: no stdout, no server answer, and
+    every non-blank stderr line an unsent connection error or a frame line
+    of one, at least one of them an error."""
     stderr = result.stderr.lower() if isinstance(result.stderr, str) else ''
-    return (isinstance(result.stdout, str) and not result.stdout.strip() and _UNSENT in stderr
-            and _SERVER_ANSWERED not in stderr)
+    # Any stdout, even whitespace, may report a changed object.
+    if not isinstance(result.stdout, str) or result.stdout or _SERVER_ANSWERED in stderr:
+        return False
+    errors = 0
+    for line in stderr.split('\n'):
+        if _DIAL_TCP in line or _REFUSED_LINE.search(line):
+            errors += 1
+        elif not _BLANK_LINE.fullmatch(line) and not _UNSENT_FRAME.fullmatch(line):
+            return False
+    return errors > 0
 
 
 def run(args, sleep=time.sleep, clock=time.monotonic, **kwargs):
@@ -554,12 +628,13 @@ def control_plane_address(kubectl, cluster, runner=None):
                      + cluster + '-control-plane; pass --production-url explicitly')
 
 
-def delivery_images(path, lock):
+def delivery_images(path, lock, data=None):
     """Read the reviewed delivery controller image pin written by
     install_images.py --include-delivery, from the same signed main run as
-    the installation's image lock."""
+    the installation's image lock. data, when given, are the pin's bytes
+    already read (the delivery gate hashes the same bytes)."""
     try:
-        document = json.loads(Path(path).read_text())
+        document = json.loads(data if data is not None else Path(path).read_text())
     except (OSError, ValueError):
         raise ValueError('Delivery needs delivery-images.json beside the image lock (tools/install_images.py --include-delivery) or --delivery-images') from None
     if (not isinstance(document, dict) or set(document) != {'version', 'revision', 'digest'}
@@ -655,7 +730,15 @@ def identity_material(provider, image, repository, environment):
     return json.loads(result.stdout)
 
 
-def configure_identities(kubectl, provider, lock, cluster_uid, repository, environment, freeze=None, candidate=False, verification=False, publication=False, merge=False, require_build=False, build=False, installer=None, review=False, project_manifest=None, flow_console=False, external_review=False, delivery_namespace=None):
+def configure_identities(kubectl, provider, lock, cluster_uid, repository, environment, freeze=None, candidate=False, verification=False, publication=False, merge=False, require_build=False, build=False, installer=None, review=False, project_manifest=None, flow_console=False, external_review=False, delivery_namespace=None, rotation=None):
+    """The authority policy and component identities of the installation.
+
+    rotation (install_repository_rotate.Rotation, only under `repository
+    rotate`'s --rotation-intent): the one scope change an audited rotation
+    makes is accepted, the policy's repository from the intent's source to
+    its target and the project binding from the source's digest to the
+    intent's filled target manifest. Identities and keys are kept as for any
+    existing installation, and an environment change is refused."""
     api = installer or SimpleNamespace(owned_secret=owned_secret, read_resource=read_resource,
         create_owned_secret=create_owned_secret, run=run)
     if build and (not merge or repository != 'os-santiago/saferus' or environment != 'ai-sdlc-production'):
@@ -744,12 +827,28 @@ def configure_identities(kubectl, provider, lock, cluster_uid, repository, envir
     if len(set(passwords.values())) != len(passwords):
         raise ValueError('Component database credentials must be distinct')
     current_policy = api.read_resource(kubectl, 'configmap', 'ai-sdlc-authority')
+    # The in-cluster unbound gate again (#1757 S5), on the read the
+    # identities are configured from: only a connect serves from unbound.
+    import install_repository_rotate
+    install_repository_rotate.refuse_unbound_cluster(current_policy, rotation)
+    # A rotation configures delivery for a non-home target only under the
+    # allowlist delivery grant its plan kept (#1757 S3).
+    if rotation is not None and not rotation.allows_delivery(delivery_namespace):
+        raise ValueError('The rotation\'s plan keeps no delivery grant for ' + repository + '; delivery never crosses '
+                         'repositories without one')
     if current_policy is not None:
         if current_policy.get('metadata', {}).get('annotations', {}).get('ai-sdlc.io/cluster-uid') != cluster_uid:
             raise ValueError('Authority policy ownership does not match this installation')
         policy = json.loads(current_policy.get('data', {}).get('policy.json', '{}'))
         if policy.get('repository') != repository or policy.get('environment') != environment:
-            raise ValueError('Existing authority scope differs; use its reviewed repository and environment')
+            if rotation is None or not rotation.allows_scope(policy, repository, environment):
+                raise ValueError('Existing authority scope differs; use its reviewed repository and environment')
+            if not rotation.allows_project(policy, project_manifest):
+                raise ValueError('The rotation\'s project manifest is not the one its intent names')
+            # The intent names this exact change; the rest of the policy
+            # (keys, grants, environment) stays as installed.
+            policy['repository'] = repository
+            policy.pop('projectSHA256', None)
         preserved_inner_policy = json.loads(json.dumps(policy))
         for identity in material['identities'].values():
             key_id = identity['keyId']
@@ -879,6 +978,17 @@ def external_review_policy(actors, resolve_not_applicable=None):
             'maxRounds': 1, 'deadlineSeconds': 2700, 'resolveNotApplicable': bool(resolve_not_applicable)}
 
 
+CI_FAILURE_REPAIR_DEADLINE_SECONDS = 2700
+
+
+def ci_failure_repair_policy():
+    """The enabled ai-sdlc.ci-failure-repair/v1 policy with the conservative
+    deadline (45 minutes); a publication gets at most one round, which is
+    not configurable (docs/operations/ci-failure-repair.md)."""
+    return {'version': 'ai-sdlc.ci-failure-repair/v1', 'enabled': True,
+            'deadlineSeconds': CI_FAILURE_REPAIR_DEADLINE_SECONDS}
+
+
 def verify_publication_pull_request_write(kubectl, cluster_uid, repository, installer=None):
     """Verify the existing publication credential's pull_requests write for
     external review repair; never import or replace a credential."""
@@ -900,16 +1010,67 @@ def shadow_intake_config(kubectl, cluster_uid, repository, installer=None):
     if api.owned_secret(kubectl, 'ai-sdlc-github-client', cluster_uid) != current:
         raise ValueError('GitHub client changed while deriving intake authorization; retry installation')
     credential = json.loads(current['credential.json'])
+    return {'configJSON': intake_config_json(repository, credential['actorID'])}
+
+
+def intake_config_json(repository, actor_id):
+    """The intake configuration of repository: the reviewed intake policy
+    with the repository and the GitHub client's account as its authorized
+    actor. Deterministic for the same inputs (a repository restore predicts
+    it, #1644)."""
     policy = json.loads((LOCAL / 'intake-policy.json').read_text())
     if (set(policy) != {'version', 'baseBranch', 'triggerLabel', 'authorizedActorSource', 'pollSeconds', 'maxPages'}
             or policy.pop('authorizedActorSource') != 'github-client'):
         raise ValueError('Unsupported intake actor source')
-    policy.update(repository=repository, authorizedActorIDs=[credential['actorID']])
-    return {'configJSON': json.dumps(policy, sort_keys=True)}
+    policy.update(repository=repository, authorizedActorIDs=[actor_id])
+    return json.dumps(policy, sort_keys=True)
+
+
+# What each front-door command does to one installation's cluster and local
+# state, for the repository rotation gate (#1643). WRITES: refused while a
+# rotation is interrupted, and run under the rotation lock (a rotation and
+# such a command never overlap). DELEGATES: changes an installation only
+# through WRITES commands (in-process or a child ./install.sh), which carry
+# the gate, or check the interrupted rotation themselves: quickstart runs
+# install local; eval refuses an interrupted rotation before every phase and
+# its cluster role before it deletes a cluster (its install phase runs
+# install local); openshift checks it before and inside its session lock
+# and runs install local as a child; repository is the rotation. READS: no
+# change to an installation's cluster or state (local files, the host,
+# GitHub or read-only cluster access only). A test
+# keeps this table complete over every dispatched and argparse command.
+WRITES, DELEGATES, READS = 'writes', 'delegates', 'reads'
+ARGPARSE_COMMANDS = ('plan', 'local', 'status', 'tools', 'host', 'credentials', 'sandbox', 'supply-chain',
+                     'build-foundation', 'release-target', 'registry-node', 'initial-runtime', 'doctor')
+# The argparse commands _main does not dispatch earlier: their cluster is
+# known once the configuration is resolved.
+PARSED_COMMANDS = ('plan', 'local', 'status', 'tools', 'host', 'credentials', 'sandbox')
+COMMAND_EFFECTS = {
+    'runtime-upgrade': WRITES, 'upgrade-plan': READS, 'initial-runtime': WRITES, 'release-target': WRITES,
+    'prepare': WRITES, 'build-foundation': WRITES, 'registry-node': WRITES, 'supply-chain': WRITES,
+    'quickstart': DELEGATES, 'console': READS, 'uninstall': WRITES, 'openshift': DELEGATES, 'doctor': READS,
+    'model-upstream': READS, 'init-manifest': READS, 'sample-target': READS, 'first-issue': READS,
+    'repository': DELEGATES, 'eval': DELEGATES,
+    'plan': READS, 'local': WRITES, 'status': READS, 'tools': READS, 'host': READS, 'credentials': WRITES,
+    'sandbox': WRITES,
+}
+
+# The WRITES commands that still run while the installation is unbound
+# (#1757 S5, install_repository_rotate.refuse_unbound): they never serve a
+# repository again. Every other WRITES command is refused while unbound, and
+# every READS command runs; openshift down and bridge-sync are the openshift
+# front door's, runtime-upgrade status its read-only subcommands.
+UNBOUND_SAFE = frozenset({'uninstall', 'openshift down', 'openshift bridge-sync', 'runtime-upgrade status'})
 
 
 def _main(argv, stack):
     selected = sys.argv[1:] if argv is None else argv
+    if selected and COMMAND_EFFECTS.get(selected[0]) == WRITES and selected[0] not in PARSED_COMMANDS:
+        # The commands with their own front door name their cluster with a
+        # required --cluster; the argparse ones are gated once their
+        # configuration is resolved (local_gate below).
+        import install_repository_rotate
+        install_repository_rotate.front_gate(selected[1:], stack, selected[0])
     if selected and selected[0] == 'runtime-upgrade':
         import runtime_upgrade_pause
         return runtime_upgrade_pause.main(selected[1:])
@@ -971,6 +1132,11 @@ def _main(argv, stack):
         import install_sample_target
         entry = install_sample_target.main_sample if selected[0] == 'sample-target' else install_sample_target.main_first_issue
         return entry(selected[1:])
+    if selected and selected[0] == 'repository':
+        # The audited sequential repository rotation (issue #1643):
+        # repository rotate --config LOCAL.json --to OWNER/NAME ...
+        import install_repository_rotate
+        return install_repository_rotate.main(selected[1:])
     if selected and selected[0] == 'eval':
         # The evaluation kit: its front end is standard library, but the run
         # itself drives the local-evaluation Ansible playbooks.
@@ -978,7 +1144,7 @@ def _main(argv, stack):
         import kit
         return kit.main(selected[1:])
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('command', choices=['plan', 'local', 'status', 'tools', 'host', 'credentials', 'sandbox', 'supply-chain', 'build-foundation', 'release-target', 'registry-node', 'initial-runtime', 'doctor'])
+    parser.add_argument('command', choices=ARGPARSE_COMMANDS)
     parser.add_argument('--configure-host', action='store_true', help='Raise inotify limits to committed minima for this boot; requires root')
     parser.add_argument('--config', type=Path, help='Reviewed local installation JSON; credentials remain explicit CLI choices')
     parser.add_argument('--platform', choices=['kind', 'konflux', 'openshift'])
@@ -1004,17 +1170,23 @@ def _main(argv, stack):
     parser.add_argument('--review-verdict-reask', action='store_true', default=None, help='Permit the review broker one bounded re-ask of a reviewer turn whose answer broke only the verdict format (docs/operations/review-model-guard.md); off by default; requires independent review')
     parser.add_argument('--review-repair', action='store_true', default=None, help='Permit one repair using the original remaining generation budget; requires independent review')
     parser.add_argument('--external-review-repair', action='store_true', default=None, help='Verify the publication credential for external review repair (reply to and resolve third-party review threads on published pull requests; docs/operations/external-review-repair.md); off by default; requires publication, merge and independent review')
+    parser.add_argument('--ci-failure-repair', action='store_true', default=None, help='Decide a bounded CI-failure repair round when a required check fails on a published pull request, from the check run\'s structured evidence (annotations and output summary, never job logs; docs/operations/ci-failure-repair.md); off by default; requires publication, merge and independent review')
     parser.add_argument('--external-review-actor', action='append', help='Reviewer login whose review threads external review repair may address (for example coderabbitai); repeatable, 1-8; requires --external-review-repair')
     parser.add_argument('--external-review-resolve-not-applicable', action='store_true', default=None, help='Also resolve a listed reviewer\'s thread that external review repair answers as outdated (the forge reports the commented lines changed); every other thread, and every thread by a login not on --external-review-actor, is never resolved and stays for a person (default: resolve none)')
-    parser.add_argument('--verification-repair', action='store_true', default=None, help='Derive one bounded repair generation from a "candidate-failed" verification refusal, from the refused candidate\'s failing test names and compiler error locations, or from a "no-test-change" or "no-failing-test" refusal, with fixed feedback to add tests, or from an "out-of-publication-scope" or "delta-too-large" refusal, with fixed feedback naming the manifest\'s publication scope, in its own window of at most 55 minutes with only the original remaining calls and bytes (docs/operations/verification-repair.md); off by default; requires --review-repair and the verification profile, and enables verification failure summaries; needs a project manifest whose verification has a JUnit report')
+    parser.add_argument('--verification-repair', action='store_true', default=None, help='Derive one bounded repair generation from a "candidate-failed" verification refusal, from the refused candidate\'s failing test names and compiler error locations, or from a "no-test-change" or "no-failing-test" refusal, with fixed feedback to add tests, or from an "out-of-publication-scope" or "delta-too-large" refusal, with fixed feedback naming the manifest\'s publication scope, or from a "module-mismatch" refusal, with fixed feedback naming the module the issue declares, or from a "candidate-analysis" refusal, with the failed analysis commands and their locations in changed files, in its own window of at most 55 minutes with only the original remaining calls and bytes (docs/operations/verification-repair.md); off by default; requires --review-repair and the verification profile, and enables verification failure summaries; needs a project manifest whose verification has a JUnit report')
+    parser.add_argument('--repair-budget', help='Repair budget of verification repair (docs/operations/verification-repair.md#repair-budgets): "per-kind" allows one verification repair and one review repair per issue (at most three attempts; a repair never follows a repair of the same kind), "shared" one repair of either kind; requires --verification-repair; default per-kind for a first installation, and an existing installation keeps its recorded budget')
     parser.add_argument('--admission-feedback', action='store_true', default=None, help='Post one fixed-template comment on an issue that admission did not start (for example missing acceptance criteria), once per issue revision, with the publication credential (docs/operations/admission-feedback.md); off by default; requires publication')
     parser.add_argument('--github-auth', choices=['none', 'gh-cli'], default='none')
     parser.add_argument('--refresh-github-credential', action='store_true')
+    # Internal: the installer run of `repository rotate` (phases 4 and 5),
+    # bound to the live intent file of this installation's state.
+    parser.add_argument('--rotation-intent', help=argparse.SUPPRESS)
     parser.add_argument('--codex-auth-file', type=Path, help='Explicit local Codex authentication source for the candidate sidecar Secret; not required with --model-upstream')
     parser.add_argument('--refresh-model-credential', action='store_true', help='Replace the installed Codex authentication or model service credential with the given file')
     parser.add_argument('--model-upstream', type=Path, help='Reviewed OpenAI-compatible model service document: plain HTTP to a private address or HTTPS to a DNS name (see docs/operations/model-gateway-adapters.md)')
     parser.add_argument('--skip-model-probe', action='store_true', default=None, help='Do not probe the --model-upstream from this host before applying the chart (docs/operations/model-gateway-adapters.md#model-upstream-availability); for a host that cannot reach an upstream the cluster can, such as an air-gapped host; local then applies the chart even when the upstream does not answer')
     parser.add_argument('--bridge-config', type=Path, help='Local model service configuration (tools/local_model_service/README.md) that the installer may update: after the kind cluster exists and before the chart, the node addresses are added to its allowedClients (a regular file you own, serving the --model-upstream address and port; docs/quickstart.md#local-model-bridge); requires local with --model-upstream on kind')
+    parser.add_argument('--model-upstream-ca-file', type=Path, help='PEM file of the CA certificates (basicConstraints CA:TRUE, no keys, at most 16 and 64 KiB) that issued an https:// --model-upstream certificate from a private CA; it becomes the only trust pool of the model gateways\' upstream connection and of the preflight probe, delivered as the ConfigMap ai-sdlc-model-upstream-ca (docs/operations/bring-your-own-model.md#private-ca-internal-endpoints); requires plan or local with --model-upstream')
     parser.add_argument('--model-credential-file', type=Path, help='File with the model service bearer token (one line); stored in the installer-owned Secret ai-sdlc-model-upstream-credential and sent only by the gateways; requires --model-upstream on a local candidate or verification installation')
     parser.add_argument('--runtime-class', help='Existing sandbox RuntimeClass for executor, reviewer and verification pods (for example kata); --platform openshift with the candidate or verification profile. kind installs and uses ai-sdlc-offline')
     parser.add_argument('--project-manifest', type=Path, help='Reviewed ai-sdlc.project/v1 manifest for a repository that is not a built-in reference')
@@ -1053,6 +1225,7 @@ def _main(argv, stack):
     parser.add_argument('--configure-openshift-pipelines', action='store_true', default=None, help='local --platform openshift with --tekton-ci: set the reviewed Tekton feature flags in the operator\'s TektonConfig with one idempotent merge patch, after the other preflights and before any change of the installation (off by default: the preflight then names the gaps and prints the patch for the administrator). The patch is cluster-wide: it refuses inline specifications (Pipelines-as-Code), disables the cluster, bundles, git, http and hub resolvers and credential initialization, and makes TaskRun root filesystems read-only; use it only on a cluster dedicated to ai-sdlc. It is not rolled back if a later step fails')
     parser.add_argument('--vulnerability-intake', action='store_true', default=None, help='Apply the vulnerability intake pipeline for --repository into ai-sdlc-vuln-intake after Tekton CI (docs/architecture/vulnerability-intake.md), rendered for the platform; requires plan or local, --tekton-ci and --vulnerability-intake-login; its two operator Secrets are created by the operator, never by the installer')
     parser.add_argument('--vulnerability-intake-login', help='--vulnerability-intake: the account behind the issues credential (de-duplication trusts only its issues)')
+    parser.add_argument('--vulnerability-intake-policy', help='--vulnerability-intake: an ai-sdlc.vulnerability-intake-policy/v1 JSON file for the installed pipeline (default: the built-in policy); validated before any change, its intakeLogin must be unset or equal --vulnerability-intake-login')
     parser.add_argument('--tekton-ci-repository', action='append', help='Repository (owner/name) that gets its own Tekton CI Maven cache; repeatable; default: --repository')
     parser.add_argument('--tekton-ci-candidate-pods', type=int, help='Tekton CI candidate-code (build-test) pods that may run at once (1-32, default 1); checked against the node pid budget')
     parser.add_argument('--tekton-ci-fetch-pods', type=int, help='Tekton CI fetch pods that may run at once (1-32, default 1); checked against the node pid budget')
@@ -1076,8 +1249,8 @@ def _main(argv, stack):
     if args.command not in ('plan','local','status','tools','host','credentials','sandbox'):
         raise ValueError('Delegated installer subcommands must be the first argument')
     config_digest = install_config.resolve(args)
-    defaults = dict(platform='kind', cluster='ai-sdlc', provider='auto', images=LOCAL / 'images.lock.json',
-                    repository='os-santiago/ai-sdlc', environment='ai-sdlc-production', profile='maintenance')
+    defaults = {key: install_options.value('--' + key) for key in MAIN_DEFAULTS}
+    defaults['images'] = ROOT / defaults['images']
     for key, value in defaults.items():
         if getattr(args, key) is None:
             setattr(args, key, value)
@@ -1211,6 +1384,10 @@ def _main(argv, stack):
         raise ValueError('External review actors and resolution require --external-review-repair')
     if args.external_review_repair and args.command in ('plan', 'local'):
         external_review_policy(args.external_review_actor, args.external_review_resolve_not_applicable)
+    if getattr(args, 'ci_failure_repair', None) and not (args.publication and args.merge and args.independent_review):
+        raise ValueError('CI-failure repair requires publication, merge and independent review')
+    if getattr(args, 'ci_failure_repair', None) is not None and args.command not in ('plan', 'local', 'status', 'credentials', 'sandbox'):
+        raise ValueError('--ci-failure-repair requires an installation scope')
     delivery = None
     if args.delivery and (args.command not in ('plan', 'local') or args.configure_prepared):
         # The prepared transition renders from its durable intent, which does
@@ -1222,8 +1399,10 @@ def _main(argv, stack):
         raise ValueError('--delivery-approval requires --delivery')
     if args.delivery_approval_timeout_hours is not None and not args.delivery_approval:
         raise ValueError('--delivery-approval-timeout-hours requires --delivery-approval')
-    if args.delivery_approval_timeout_hours is not None and not 1 <= args.delivery_approval_timeout_hours <= 168:
-        raise ValueError('--delivery-approval-timeout-hours must be 1 to 168')
+    if args.delivery_approval_timeout_hours is not None \
+            and not MIN_APPROVAL_TIMEOUT_HOURS <= args.delivery_approval_timeout_hours <= MAX_APPROVAL_TIMEOUT_HOURS:
+        raise ValueError('--delivery-approval-timeout-hours must be %d to %d'
+                         % (MIN_APPROVAL_TIMEOUT_HOURS, MAX_APPROVAL_TIMEOUT_HOURS))
     registry_options = {name: getattr(args, 'delivery_registry' + name, None)
                         for name in ('', '_host', '_push_secret', '_insecure', '_egress_cidr')}
     if any(option is not None for option in registry_options.values()) and not args.delivery:
@@ -1249,17 +1428,19 @@ def _main(argv, stack):
             # bounds it to a dependency version update
             # (docs/operations/delivery-controller.md#dependency-refresh).
             raise ValueError('A delivery dependency refresh requires a project manifest that protects its POMs '
-                             '(verification.dependencies keyGlobs or verification.harnessGlobs covering pom.xml at every depth)')
+                             'and root .mvn configuration (verification.dependencies keyGlobs or '
+                             'verification.harnessGlobs covering pom.xml at every depth and .mvn/** at the root)')
         if args.delivery_approval:
             # An installation setting, never the manifest's: a merged change
             # cannot turn off its own approval gate.
             delivery['approval'] = {'required': True, **({'timeoutHours': args.delivery_approval_timeout_hours}
                                                          if args.delivery_approval_timeout_hours is not None else {})}
-    intake_plan = None
-    if args.vulnerability_intake or args.vulnerability_intake_login is not None:
-        # Offline and before any effect: the options and the rendering.
+    intake_plan = intake_policy = None
+    if args.vulnerability_intake or args.vulnerability_intake_login is not None or args.vulnerability_intake_policy is not None:
+        # Offline and before any effect: the options and the rendering. The
+        # policy file is read once here; install applies this document.
         import vulnerability_intake_install
-        intake_plan = vulnerability_intake_install.installer_plan(args)
+        intake_plan, intake_policy = vulnerability_intake_install.installer_prepare(args)
     # Derived when the console links production and none was given; refused
     # before any effect when it cannot be.
     production_source = production_reason = None
@@ -1282,6 +1463,17 @@ def _main(argv, stack):
         raise ValueError('--verification-repair requires plan or local without --configure-prepared')
     if getattr(args, 'verification_repair', None) and not (args.review_repair and args.profile == 'verification'):
         raise ValueError('Verification repair requires --review-repair and the verification profile')
+    if getattr(args, 'repair_budget', None) is not None:
+        if args.repair_budget not in install_options.REPAIR_BUDGETS:
+            raise ValueError('--repair-budget must be one of: ' + ', '.join(install_options.REPAIR_BUDGETS))
+        if not getattr(args, 'verification_repair', None):
+            raise ValueError('--repair-budget requires --verification-repair')
+    if args.command in ('plan', 'local') and project_manifest is not None:
+        # Named here, not only as the terminal no-test-report stop after a
+        # full generation (#1867).
+        repair_warning = project_install.repair_disabled(project_manifest)
+        if repair_warning:
+            print('Warning: ' + repair_warning + '.', file=sys.stderr)
     if getattr(args, 'verification_dependency_maintenance', None) is not None and (args.command not in ('plan', 'local') or args.configure_prepared):
         # The prepared transition renders from its durable intent, which does
         # not record the option; refuse rather than silently omit it.
@@ -1302,9 +1494,17 @@ def _main(argv, stack):
         raise ValueError('--profile shadow/candidate/verification is valid only with plan or local')
     if ((args.codex_auth_file is not None or args.refresh_model_credential or args.model_credential_file is not None)
             and (args.command != 'local' or args.profile not in ('candidate', 'verification'))):
-        raise ValueError('Model credentials are only accepted by an explicit local candidate installation')
+        raise ValueError('Model credentials (--codex-auth-file, --model-credential-file, --refresh-model-credential) '
+                         'are accepted only by local with the candidate or verification profile; plan reads no '
+                         'credential and sends no model request, so leave the file out of plan')
     if args.model_credential_file is not None and (args.model_upstream is None or args.configure_prepared):
         raise ValueError('--model-credential-file requires --model-upstream (not a prepared configuration)')
+    if args.model_upstream_ca_file is not None and (args.model_upstream is None or args.command not in ('plan', 'local')
+                                                    or args.configure_prepared):
+        raise ValueError('--model-upstream-ca-file requires plan or local with --model-upstream (not a prepared configuration)')
+    # Read and validated before any effect, tool download included (#1594).
+    model_upstream_ca = (install_model_upstream_ca.read_bundle(args.model_upstream_ca_file)
+                         if args.model_upstream_ca_file is not None else None)
     if args.bridge_config is not None and (args.model_upstream is None or args.command != 'local'
                                            or args.platform != 'kind' or args.configure_prepared):
         raise ValueError('--bridge-config requires local with --model-upstream on the kind platform')
@@ -1322,6 +1522,7 @@ def _main(argv, stack):
         candidate_install.answer_tokens(args.generation_answer_tokens, args.model_upstream is not None)
     generation_tools = None
     sandbox_tool_default = False
+    repair_budget_report = getattr(args, 'repair_budget', None)
     if args.generation_tool_calls is not None or args.generation_tool_seconds is not None:
         import candidate_install
         generation_tools = candidate_install.tool_options(args.generation_tool_calls, args.generation_tool_seconds)
@@ -1329,7 +1530,13 @@ def _main(argv, stack):
             raise ValueError('Generator tools require plan or local with the candidate or verification profile')
         if not args.tekton_ci:
             raise ValueError('Generator tools run the reviewed Tekton catalog: --generation-tool-calls requires --tekton-ci')
-        if project_manifest is None or not candidate_install.manifest_tools(project_manifest):
+        # A repository rotation's installer run (--rotation-intent, bound to
+        # the live intent by local_gate before any effect) repeats the
+        # installed budget for a target whose manifest may offer no tool:
+        # the budget stays installed (require_unchanged_tool_budget) and
+        # that repository's generations get no tool (#1689).
+        if project_manifest is None or (not candidate_install.manifest_tools(project_manifest)
+                                        and args.rotation_intent is None):
             raise ValueError('Generator tools come from the project manifest: --generation-tool-calls requires --project-manifest '
                              'with a tekton.tools entry on maven-build-test and its tekton.modules (a project manifest requires '
                              'the verification profile; docs/architecture/tekton-task-integration.md#manifest)')
@@ -1369,10 +1576,9 @@ def _main(argv, stack):
     if args.command == 'tools':
         print(json.dumps(binaries, indent=2))
         return 0
+    # The preview renders the same value files, platform overlay included, as local does.
     helm_args = [binaries['helm'], 'template', 'ai-sdlc', CHART, '--namespace', NAMESPACE,
-                 '-f', LOCAL / 'values.yaml', '-f', LOCAL / 'profiles' / (args.profile + '.json'), '-f', args.images,
-                 # The preview renders the OpenShift profile as local does.
-                 *(['--set', 'openshift.enabled=true'] if args.platform == 'openshift' else [])]
+                 *chart_value_files(args.platform, args.profile, args.images)]
     execution_values = None
     if args.profile in ('candidate', 'verification'):
         import candidate_install
@@ -1380,10 +1586,12 @@ def _main(argv, stack):
                                                           generation_seconds=args.generation_seconds, generation_steps=args.generation_steps,
                                                           model_upstream=args.model_upstream is not None, runtime_class=runtime_class,
                                                           generation_answer_tokens=args.generation_answer_tokens, verdict_reask=bool(args.review_verdict_reask),
-                                                          verification_repair=bool(getattr(args, 'verification_repair', None)))
+                                                          verification_repair=bool(getattr(args, 'verification_repair', None)),
+                                                          repair_budget=getattr(args, 'repair_budget', None))
         if args.model_upstream is not None:
-            candidate_install.apply_model_upstream(execution_values, args.model_upstream,
-                                                   credential=args.model_credential_file is not None)
+            candidate_install.apply_model_upstream(
+                execution_values, args.model_upstream, credential=args.model_credential_file is not None,
+                ca_bundle=model_upstream_ca)
         if generation_tools is not None:
             sandbox_tool_default = (args.generation_tool_seconds is None
                                     and candidate_install.vm_sandbox_runtime(args.platform, runtime_class))
@@ -1400,6 +1608,10 @@ def _main(argv, stack):
             # the release manager's external review step off.
             execution_values['merge']['externalReviewJSON'] = json.dumps(
                 external_review_policy(args.external_review_actor, args.external_review_resolve_not_applicable), sort_keys=True)
+        if getattr(args, 'ci_failure_repair', None):
+            # Rendered into the merge ConfigMap; absent (the default) keeps
+            # the release manager's CI-failure repair step off.
+            execution_values['merge']['ciFailureRepairJSON'] = json.dumps(ci_failure_repair_policy(), sort_keys=True)
         if getattr(args, 'admission_feedback', None):
             # Rendered as AI_SDLC_ADMISSION_FEEDBACK for every component and
             # the migrator (journal grants); absent keeps the feature off.
@@ -1413,12 +1625,22 @@ def _main(argv, stack):
     # A local install needs the reviewed console pin before any effect; a plan
     # renders without it when it is not there yet.
     delivery_digest = None
+    # An explicit pin is read once: its digest reaches Helm and its bytes
+    # are what the delivery gate (#1757 S3) checks against the grant.
+    delivery_contents = None
     if delivery:
         pin = args.delivery_images or Path(args.images).with_name('delivery-images.json')
+        pin_bytes = None
+        if args.delivery_images is not None:
+            try:
+                pin_bytes = Path(args.delivery_images).read_bytes()
+            except OSError:
+                pin_bytes = None  # delivery_images refuses it
+            delivery_contents = {'--delivery-images': pin_bytes}
         # As for the console: only an absent default pin is tolerated, and
         # only by plan.
         if args.command == 'local' or args.delivery_images is not None or pin.exists():
-            delivery_digest = delivery_images(pin, image_lock(args.images))
+            delivery_digest = delivery_images(pin, image_lock(args.images), pin_bytes)
     console_digest = None
     if args.flow_console:
         pin = args.console_images or Path(args.images).with_name('console-images.json')
@@ -1493,7 +1715,7 @@ def _main(argv, stack):
                 preview_values['console'].update(console_route_options.chart_values(
                     console_route, None if preview_values.get('candidate', {}).get('apiServerCIDRs')
                     else [console_route_options.PREVIEW_API_CIDR]))
-            json.dump(preview_values, preview); preview.flush()
+            json.dump(generated_values(args.platform, preview_values), preview); preview.flush()
             run(helm_args + ['-f', preview.name], stdout=subprocess.DEVNULL)
     tekton_plan = None
     if args.tekton_ci:
@@ -1558,8 +1780,15 @@ def _main(argv, stack):
                           **({'externalReviewRepair': {'enabled': True, 'actors': args.external_review_actor,
                                                        'resolveNotApplicable': bool(args.external_review_resolve_not_applicable)}}
                              if args.external_review_repair else {}),
+                          **({'ciFailureRepair': {'enabled': True, 'deadlineSeconds': CI_FAILURE_REPAIR_DEADLINE_SECONDS}}
+                             if getattr(args, 'ci_failure_repair', None) else {}),
                           **({'admissionFeedbackEnabled': True} if getattr(args, 'admission_feedback', None) else {}),
                           **({'verificationRepairEnabled': True} if getattr(args, 'verification_repair', None) else {}),
+                          # The plan cannot read the installation: an omitted
+                          # --repair-budget shows the first-installation
+                          # default; local keeps a recorded one.
+                          **({'repairBudget': getattr(args, 'repair_budget', None) or candidate_install.DEFAULT_REPAIR_BUDGET}
+                             if getattr(args, 'verification_repair', None) else {}),
                           **({'verificationDependencyMaintenanceEnabled': True}
                              if getattr(args, 'verification_dependency_maintenance', None) else {}),
                           **({'deliveryStation': dict(delivery, enabled=True)} if delivery else {}),
@@ -1615,15 +1844,20 @@ def _main(argv, stack):
         model_probe_report = install_model_probe.preflight(model_gateway, args.model_credential_file,
                                                            bool(args.skip_model_probe),
                                                            candidate_install.read_upstream_credential)
-        warning = install_model_probe.credential_warning(model_probe_report)
-        if warning:
-            print(warning, file=sys.stderr)
+        for warning in (install_model_probe.credential_warning(model_probe_report),
+                        install_model_probe.egress_warning(model_probe_report)):
+            if warning:
+                print(warning, file=sys.stderr)
         print(json.dumps({'modelUpstreamProbe': model_probe_report}), file=sys.stderr, flush=True)
     state = Path(os.environ.get('XDG_STATE_HOME', Path.home() / '.local/state')) / 'ai-sdlc' / args.cluster
     # ai-sdlc/ itself is private too (mkdir applies mode only to the leaf), so
     # the image lock cache beside the cluster states needs no tightening.
     state.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     state.mkdir(exist_ok=True, mode=0o700)
+    # Before any effect: a plain local run is refused while a repository
+    # rotation is interrupted, and --rotation-intent binds this run to it.
+    import install_repository_rotate
+    rotation = install_repository_rotate.local_gate(state, args, stack, delivery_contents)
     if args.platform != 'openshift':
         openshift_install.refuse_other_platform(state)
     provider = args.provider
@@ -1693,8 +1927,9 @@ def _main(argv, stack):
                     shared_storage.ensure_host_dir(shared_dir)
                 config = state / 'kind-cluster.yaml'
                 config.write_text(kind_nodes.cluster_config(args.workers, shared_dir))
-            run([kind, 'create', 'cluster', '--name', args.cluster, '--config', config,
-                 '--kubeconfig', kubeconfig, '--wait', args.timeout], env=env)
+            with kind_nodes.create_env(env, provider, node_resources) as create_env:
+                run([kind, 'create', 'cluster', '--name', args.cluster, '--config', config,
+                     '--kubeconfig', kubeconfig, '--wait', args.timeout], env=create_env)
         run([kind, 'export', 'kubeconfig', '--name', args.cluster, '--kubeconfig', kubeconfig], env=env)
         kubeconfig.chmod(0o600)
         kubectl = [binaries['kubectl'], '--kubeconfig', kubeconfig, '--context', kube_context]
@@ -1707,6 +1942,29 @@ def _main(argv, stack):
             konflux_runtime_install.verify_cluster(run, kubectl, state, args.cluster, provider, cluster_uid)
         else:
             check_ownership(marker, args.cluster, provider, cluster_uid)
+
+    # The in-cluster layer of the unbound gate (#1757 S5), before any apply:
+    # the authority ConfigMap of an unbound installation refuses every
+    # changing run but a connect's (rotation), even when the local served
+    # record (local_gate) is lost. configure_identities checks it again.
+    reader = None
+    if COMMAND_EFFECTS.get(args.command) == WRITES:
+        live_authority = read_resource(kubectl, 'configmap', 'ai-sdlc-authority')
+        install_repository_rotate.refuse_unbound_cluster(live_authority, rotation)
+        reader = SimpleNamespace(
+            state=state, run=run, kubectl=kubectl, provider=provider,
+            helm=[binaries['helm'], '--kubeconfig', str(kubeconfig), '--kube-context', kube_context],
+            database=install_repository_rotate.database(kubectl))
+        if rotation is not None:
+            # A repository connect's barrier (#1757 S7c V1): its cluster
+            # marker and database token, before any apply.
+            rotation.barrier(reader, 'identities')
+        # The delivery gate's cluster half (#1757 S3), before any apply: a
+        # non-home repository's delivery rests on its allowlist entry as the
+        # database chain records it, and on no collision in the shared
+        # namespace (its offline half ran in local_gate).
+        install_repository_rotate.delivery_gate(state, args, rotation, reader, cluster_uid, delivery_contents,
+                                                live_authority)
 
     # The derived production link, read on every install once the cluster is
     # known to be ours: the address changes when the cluster is recreated,
@@ -1792,6 +2050,11 @@ def _main(argv, stack):
         storage_options.require_classes(run, kubectl, [('--storage-class', args.storage_class)])
     if args.command == 'local' and execution_values is not None:
         candidate_install.require_runtime_class(kubectl, args.runtime_class)
+        if getattr(args, 'repair_budget', None) is None:
+            # The per-kind default (issue #1876) applies to a first
+            # installation; a reconciliation that omits --repair-budget keeps
+            # the recorded budget, so its profile digest never changes.
+            repair_budget_report = candidate_install.keep_recorded_repair_budget(kubectl, execution_values)
         if sandbox_tool_default:
             # The Kata default (#1194) applies to a first installation; a
             # reconciliation that omits --generation-tool-seconds keeps the
@@ -1815,6 +2078,15 @@ def _main(argv, stack):
         config = read_resource(kubectl, 'configmap', 'ai-sdlc-config')
         mode = (config or {}).get('data', {}).get('AI_SDLC_RUNTIME_MODE', 'unknown')
         print('Installation mode: ' + mode + '. Autonomous issue-to-production delivery: unavailable.')
+        # The bound repository and the local rotation record (#1644); the
+        # database's connection history is ./install.sh repository status.
+        import install_repository_rotate
+        authority = read_resource(kubectl, 'configmap', 'ai-sdlc-authority') or {}
+        try:
+            served = json.loads(authority.get('data', {}).get('policy.json', '{}')).get('repository')
+        except ValueError:
+            served = None
+        print(json.dumps({'repository': install_repository_rotate.binding_summary(state, served, authority)}, indent=2))
         if args.tekton_ci:
             observation = (tekton_ci_install.observe_openshift(run, kubectl) if openshift
                            else tekton_ci_install.observe(run, kubectl))
@@ -1952,9 +2224,17 @@ def _main(argv, stack):
         execution_values['merge']['configJSON'] = json.dumps(native_policy, sort_keys=True)
     public_values = configure_identities(kubectl, provider, image_lock(args.images),
                                          cluster_uid, args.repository, args.environment,
-                                         freeze=args.profile == 'maintenance', candidate=args.profile in ('candidate', 'verification'), verification=args.profile == 'verification', publication=bool(args.publication), merge=bool(args.merge), build=build_bundle is not None, review=bool(args.independent_review),
-                                         project_manifest=project_manifest, flow_console=bool(args.flow_console), external_review=bool(args.external_review_repair),
-                                         delivery_namespace=delivery['namespace'] if delivery else None)
+                                         freeze=(args.profile == 'maintenance' if rotation is None else rotation.policy_freeze(args.profile == 'maintenance')), candidate=args.profile in ('candidate', 'verification'), verification=args.profile == 'verification', publication=bool(args.publication), merge=bool(args.merge), build=build_bundle is not None, review=bool(args.independent_review),
+                                         project_manifest=project_manifest, flow_console=bool(args.flow_console),
+                                         # CI-failure repair derives its round through the same
+                                         # repair-external-review grant (docs/operations/ci-failure-repair.md).
+                                         external_review=bool(args.external_review_repair or getattr(args, 'ci_failure_repair', None)),
+                                         delivery_namespace=delivery['namespace'] if delivery else None,
+                                         rotation=rotation)
+    if rotation is not None:
+        # Phase 4 of the rotation is done; the release keeps intake paused
+        # until the rotation verifies the new revision (phase 6).
+        rotation.identities(public_values['authority']['policyJSON'])
     # Only with --storage-class: default values, and so renders, are unchanged.
     public_values.update(storage_options.chart_values(args))
     if dependency_proxy is not None:
@@ -2007,7 +2287,7 @@ def _main(argv, stack):
         if args.profile == 'verification':
             candidate_install.apply_source_credential(execution_values, kubectl, cluster_uid, args.repository)
         if args.publication:
-            execution_values['publication']['credentialRevision'] = configure_publication_client(kubectl, cluster_uid, args.repository, args.github_auth, args.refresh_github_credential, project_manifest=project_manifest, external_review=bool(args.external_review_repair), admission_feedback=bool(getattr(args, 'admission_feedback', None)))
+            execution_values['publication']['credentialRevision'] = configure_publication_client(kubectl, cluster_uid, args.repository, args.github_auth, args.refresh_github_credential, project_manifest=project_manifest, external_review=bool(args.external_review_repair or getattr(args, 'ci_failure_repair', None)), admission_feedback=bool(getattr(args, 'admission_feedback', None)))
         if not openshift:
             offline_runtime.install(kubectl, provider, kind, args.cluster, cluster_uid, cache,
                                     lock['image']['repository'] + '@' + lock['components']['worker']['digest'])
@@ -2055,20 +2335,29 @@ def _main(argv, stack):
         # The chart renders the controller's Role and RoleBinding in the
         # delivery namespace; on a fresh cluster nothing else has created it.
         ensure_production_namespace(kubectl, delivery['namespace'])
+    # The chart and value files this run renders, by content (#1757 S7c
+    # N-a): stored, never rendered, so a later repository connect can pin
+    # the chart the release was installed with.
+    public_values['installer'] = {'chartTreeSHA': chart_tree_sha(args.platform, args.profile)}
+    if rotation is not None:
+        # Intake stays paused until the rotation verifies the new revision;
+        # a restore admits only the recorded home binding (#1644).
+        rotation.release(public_values)
     # This temporary Helm input contains public verification keys only. Helm
     # owns workloads and the policy ConfigMap; private data stays in Secrets.
     with tempfile.NamedTemporaryFile(mode='w', suffix='.json') as values:
-        json.dump(public_values, values)
+        json.dump(generated_values(args.platform, public_values), values)
         values.flush()
         with explained_rollout(kubectl), gateway_fail_fast(kubectl, binaries['helm']):
             run([binaries['helm'], 'upgrade', '--install', 'ai-sdlc', CHART,
                  '--kubeconfig', kubeconfig, '--kube-context', kube_context,
-                 '--namespace', NAMESPACE, '-f', LOCAL / 'values.yaml',
-                 '-f', LOCAL / 'profiles' / (args.profile + '.json'), '-f', args.images,
+                 '--namespace', NAMESPACE, *chart_value_files(args.platform, args.profile, args.images),
                  # Poll readiness during recovery rather than failing immediately
                  # on a Deployment's stale ProgressDeadlineExceeded condition.
-                 '-f', values.name, *(['--set', 'openshift.enabled=true'] if openshift else []),
-                 '--wait=legacy', '--wait-for-jobs', '--timeout', args.timeout])
+                 '-f', values.name, '--wait=legacy', '--wait-for-jobs', '--timeout', args.timeout,
+                 # An explicit bound (#1757 S7c N-b): a revision a later
+                 # connect or rollback needs is pruned only past it.
+                 '--history-max', str(HELM_HISTORY_MAX)])
     with explained_rollout(kubectl):
         run(kubectl + ['rollout', 'status', 'statefulset/ai-sdlc-postgres', '-n', NAMESPACE,
                        '--timeout', args.timeout])
@@ -2109,11 +2398,19 @@ def _main(argv, stack):
     if args.vulnerability_intake:
         # After Tekton CI: its Tasks and Pipeline need the Tekton CRDs.
         import vulnerability_intake_install
+        # A home that is not the genesis home references repository-scoped
+        # Secret names; a repository set-home's run holds the CronJob
+        # suspended, labels and journals what it creates (#1757 S8b).
+        import install_repository_home
+        intake_scope = install_repository_home.intake_scope(rotation, reader, args.repository)
         vulnerability_intake = vulnerability_intake_install.install(run, kubectl, cluster_uid, args.repository,
                                                                     args.vulnerability_intake_login, args.platform,
                                                                     intake_endpoints,
                                                                     **({'storage_class': args.storage_class}
-                                                                       if args.storage_class else {}))
+                                                                       if args.storage_class else {}),
+                                                                    **({'policy_document': intake_policy}
+                                                                       if intake_policy is not None else {}),
+                                                                    **intake_scope)
     if repository_manager:
         # After the chart (the Service's cluster IP) and Tekton CI (the
         # consumer namespace).
@@ -2139,6 +2436,9 @@ def _main(argv, stack):
         (lambda: dependency_cache_warm.after_install(
             run, kubectl, project_manifest, public_values['dependencyCacheAuto'], dependency_cache_warm_options,
             platform=args.platform, storage_class=args.storage_class)) if dependency_cache_warm_options else None)
+    # After the warm fill, with Tekton CI: the repository readiness result the
+    # doctor reports (#1332), read-only and never a failure of the install.
+    repository_readiness = repository_readiness_report(kubectl, kubeconfig, kube_context) if tekton_ci else None
     report = {'cluster': args.cluster, 'platform': args.platform, 'namespace': NAMESPACE, 'provider': provider,
               'repository': args.repository, 'environment': args.environment,
               'configurationDigest': config_digest,
@@ -2156,8 +2456,11 @@ def _main(argv, stack):
                           **({'externalReviewRepair': {'enabled': True, 'actors': args.external_review_actor,
                                                        'resolveNotApplicable': bool(args.external_review_resolve_not_applicable)}}
                              if args.external_review_repair else {}),
+                          **({'ciFailureRepair': {'enabled': True, 'deadlineSeconds': CI_FAILURE_REPAIR_DEADLINE_SECONDS}}
+                             if getattr(args, 'ci_failure_repair', None) else {}),
                           **({'admissionFeedbackEnabled': True} if getattr(args, 'admission_feedback', None) else {}),
                           **({'verificationRepairEnabled': True} if getattr(args, 'verification_repair', None) else {}),
+                          **({'repairBudget': repair_budget_report} if repair_budget_report else {}),
                           **({'verificationDependencyMaintenanceEnabled': True}
                              if getattr(args, 'verification_dependency_maintenance', None) else {}),
                           **({'deliveryStation': dict(delivery, enabled=True)} if delivery else {}),
@@ -2167,12 +2470,17 @@ def _main(argv, stack):
               **({'vulnerabilityIntake': vulnerability_intake} if vulnerability_intake else {}),
               **({'generatorTools': generator_tools_report} if generation_tools else {}),
               **({'modelUpstreamProbe': model_probe_report} if model_probe_report else {}),
+              # Only with --model-upstream-ca-file: the installed private CA
+              # bundle's digest, so a rotation is visible (#1594).
+              **({'modelUpstreamCA': install_model_upstream_ca.report(model_gateway['upstream']['caBundle'])}
+                 if model_gateway and model_gateway['upstream'].get('caBundle') else {}),
               **({'modelBridge': bridge_report} if bridge_report else {}),
               **({'repositoryManager': repository_manager_report} if repository_manager_report else {}),
               **({'dependencyOverlay': public_values['dependencyOverlay']} if dependency_overlay else {}),
               **({'dependencyCacheAuto': public_values['dependencyCacheAuto']} if dependency_cache_auto else {}),
               **({'dependencyCacheWarm': dependency_cache_warm_report} if dependency_cache_warm_report else {}),
               **({'verifierMCS': verifier_mcs} if verifier_mcs else {}),
+              **({'repositoryReadiness': repository_readiness} if repository_readiness else {}),
               **({'nodeResources': {'nodes': node_report['nodes'], 'pidBudget': node_budget,
                                     'controlPlane': nodes['controlPlane'], 'workers': nodes['workers'],
                                     **({'sharedStorage': True} if nodes.get('shared') else {}),
@@ -2186,10 +2494,33 @@ def _main(argv, stack):
         # admits no peer by default, so port-forward is the access path.
         print('Flow console: kubectl --kubeconfig ' + str(kubeconfig) + ' --context ' + str(kube_context)
               + ' -n ' + NAMESPACE + ' port-forward svc/' + CONSOLE_SERVICE + ' 8080:8091  (then open http://127.0.0.1:8080/)', file=sys.stderr)
+    if repository_readiness:
+        print(repository_readiness_line(repository_readiness), file=sys.stderr)
     if dependency_cache_warm_report:
         # Recorded above: the installation itself is complete.
         dependency_cache_warm.require(dependency_cache_warm_options, dependency_cache_warm_report)
     return 0
+
+
+READINESS_LATER = ('readiness runs with the first eligible issue or within 30 minutes; run ./install.sh doctor '
+                   'later')
+
+
+def repository_readiness_report(kubectl, kubeconfig, kube_context, runner=None):
+    """The doctor's repository-readiness check after an install (#1332):
+    the same read-only check through the doctor's guard, as {status, reason,
+    detail, remedy}. It never raises for a read failure (a warning instead)."""
+    import install_doctor
+    result = install_doctor.installed_repository_readiness(runner or run, kubectl, kubeconfig, kube_context)
+    if result['reason'] == 'repository-readiness-unknown':
+        result = dict(result, remedy=READINESS_LATER)
+    return {k: result[k] for k in ('status', 'reason', 'detail', 'remedy')}
+
+
+def repository_readiness_line(result):
+    """One line for the operator: status, reason and the remedy if any."""
+    return ('Repository readiness: ' + result['status'] + ' (' + result['reason'] + ')'
+            + (': ' + result['remedy'] if result.get('remedy') else ''))
 
 
 def verifier_mcs_then_warm(openshift, profile, align, warm):
@@ -2386,6 +2717,67 @@ def previous_repository_manager(state):
         return False
     return isinstance(report, dict) and isinstance(report.get('repositoryManager'), dict) \
         and 'mode' in report['repositoryManager']
+
+
+def chart_value_files(platform, profile, images):
+    """The committed `-f` value files of every runtime chart render and install,
+    in Helm precedence order: the shared base, the profile, the platform values
+    overlay and the image lock. Generated values follow them.
+
+    The overlay (runtime/k8s/deploy/local/platforms/<platform>.yaml) is the
+    only per-platform input. It replaces `--set openshift.enabled=true` and
+    records the same supplied value, so `helm get values` of a release
+    installed with either form re-renders identically (#1597 step 4)."""
+    return ['-f', LOCAL / 'values.yaml', '-f', LOCAL / 'profiles' / (profile + '.json'),
+            '-f', platform_overlay(platform), '-f', images]
+
+
+# The Helm release history the installer keeps (#1757 S7c N-b).
+HELM_HISTORY_MAX = 50
+
+
+def chart_tree_files(platform, profile):
+    """The files a runtime render reads besides the image lock and the
+    generated values: the chart directory and the committed value files
+    (chart_value_files), as paths relative to the checkout."""
+    files = sorted(path for path in CHART.rglob('*') if path.is_file())
+    files += [LOCAL / 'values.yaml', LOCAL / 'profiles' / (profile + '.json'), platform_overlay(platform)]
+    return [path.relative_to(ROOT) for path in files]
+
+
+def chart_tree_sha(platform, profile):
+    """The SHA-256 over the chart directory and the committed value files a
+    render of platform and profile reads: every relative path with the
+    SHA-256 of its content, in order (installer.chartTreeSHA, #1757 S7c)."""
+    entries = []
+    for relative in chart_tree_files(platform, profile):
+        entries.append(str(relative) + '\0' + digest((ROOT / relative).read_bytes()) + '\n')
+    return digest(''.join(entries).encode())
+
+
+def generated_values(platform, values):
+    """values, refused if they set a key of the platform values overlay. The
+    generated values follow the overlay, so such a key would silently override
+    the platform's own value."""
+    clash = sorted(set(platform_overlay_keys(platform)) & set(values))
+    if clash:
+        raise ValueError('Generated chart values must not set platform overlay keys: ' + ', '.join(clash))
+    return values
+
+
+def platform_overlay_keys(platform):
+    """The top-level keys of a platform values overlay, read without a YAML
+    library (the installer uses the standard library only): the unindented
+    `key:` lines. A test checks they equal the YAML parser's keys."""
+    return [match.group(1) for match in re.finditer(r'^([A-Za-z_][A-Za-z0-9_-]*):', platform_overlay(platform).read_text(), re.M)]
+
+
+def platform_overlay(platform):
+    """The committed platform values overlay of an installer --platform."""
+    overlay = PLATFORMS / (platform + '.yaml')
+    if not overlay.is_file():
+        raise ValueError('No platform values overlay for ' + platform + ': ' + str(overlay))
+    return overlay
 
 
 def main(argv=None):

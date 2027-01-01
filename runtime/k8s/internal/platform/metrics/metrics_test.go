@@ -209,24 +209,37 @@ func TestRuntimeMetricsKeepLabelsBounded(t *testing.T) {
 	MergeReconciliation("completed")
 	MergeReconciliation("merge commit deadbeef")
 	MergeAttemptsExhausted()
+	CIFailureRepair("plan-ready")
+	CIFailureRepair("check build failed: see log")
+	CIFailureRepair("plan-ready-x")
 	Quarantined("merge", true)
 	Quarantined("os-santiago/saferus", false)
 	// An unknown reason is dropped, not recorded (and never folded to "other").
 	MergeWaiting(map[string]int{"review-threads-unresolved": 3, "forge said: blocked by @someone": 1}, 2)
 	MergeParked(map[string]int{"closed": 1, "reopened by someone": 4})
+	CandidateFormat("skipped", "infrastructure")
+	CandidateFormat("applied", "")
+	CandidateFormat("skipped", "pod said: OOMKilled")
 	allowed := map[string]map[string]bool{
 		"component": set(append(Components, Other)...),
 		"loop":      set(append(Loops, Other)...),
 		"role":      set(append(ModelRoles, Other)...),
-		"outcome":   set(append(append(append(append(ModelOutcomes, DeliveryOutcomes...), ReconciliationOutcomes...), MergeReconciliationOutcomes...), Other)...),
+		"outcome":   set(append(append(append(append(append(ModelOutcomes, DeliveryOutcomes...), ReconciliationOutcomes...), MergeReconciliationOutcomes...), CandidateFormatOutcomes...), Other)...),
 		"effect":    set(append(ReconciliationEffects, Other)...),
 		"journal":   set(append(QuarantineJournals, Other)...),
-		"reason":    set(append(append(MergeWaitReasons, MergeParkReasons...), Other)...),
+		"reason":    set(append(append(append(MergeWaitReasons, MergeParkReasons...), CandidateFormatReasons...), Other)...),
+		"state":     set(append(CIFailureRepairStates, Other)...),
 		"stage":     nil, // bounded by the diagnostic functions and the charset
 	}
 	queue := set(append(QueueStages, Other)...)
 	w := httptest.NewRecorder()
 	Default.Handler().ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	// A well-formed value outside the closed set is "other", never its own
+	// series.
+	if !regexp.MustCompile(`(?m)^ai_sdlc_ci_failure_repair_steps_total\{state="other"\} 2$`).MatchString(w.Body.String()) ||
+		strings.Contains(w.Body.String(), `state="plan-ready-x"`) {
+		t.Fatal("ci failure repair state not bounded")
+	}
 	if !regexp.MustCompile(`(?m)^ai_sdlc_merge_attempts_exhausted_total [1-9]`).MatchString(w.Body.String()) {
 		t.Fatal("merge attempt exhaustion not rendered")
 	}
@@ -281,6 +294,15 @@ func TestRuntimeMetricsKeepLabelsBounded(t *testing.T) {
 	}
 	if v, _ := Default.Sample("ai_sdlc_merge_unresolved_review_threads"); v != 2 {
 		t.Fatal("unresolved thread count not recorded", v)
+	}
+	if v, _ := Default.Sample("ai_sdlc_candidate_format_total", "skipped", "infrastructure"); v != 1 {
+		t.Fatal("format skip not counted", v)
+	}
+	if v, _ := Default.Sample("ai_sdlc_candidate_format_total", "applied", "none"); v != 1 {
+		t.Fatal("format outcome without a reason not counted as none", v)
+	}
+	if v, _ := Default.Sample("ai_sdlc_candidate_format_total", "skipped", Other); v != 1 {
+		t.Fatal("free-form format reason not folded", v)
 	}
 	ForgetQuarantined("merge")
 	if _, ok := Default.Sample("ai_sdlc_quarantined", "merge"); ok {
@@ -377,10 +399,41 @@ func TestIntakeLaneCheckUnavailableCountsFailOpenRecords(t *testing.T) {
 	}
 }
 
+func TestIntakeReadinessInheritedIsCounted(t *testing.T) {
+	before, _ := Default.Sample("ai_sdlc_intake_readiness_inherited_total")
+	IntakeReadinessInherited(3)
+	IntakeReadinessInherited(0)
+	IntakeReadinessInherited(-1)
+	if v, ok := Default.Sample("ai_sdlc_intake_readiness_inherited_total"); !ok || v != before+3 {
+		t.Fatal("inherited readiness not counted", v, ok)
+	}
+}
+
 func TestIntakeHoldReleaseFailuresAreCounted(t *testing.T) {
 	before, _ := Default.Sample("ai_sdlc_intake_hold_release_failures_total")
 	IntakeHoldReleaseFailed()
 	if v, ok := Default.Sample("ai_sdlc_intake_hold_release_failures_total"); !ok || v != before+1 {
 		t.Fatal("hold release failure not counted", v, ok)
+	}
+}
+
+func TestIntakeAuthorizationUnavailableIsCountedByClosedReason(t *testing.T) {
+	before, _ := Default.Sample("ai_sdlc_intake_authorization_unavailable_total", "body-mismatch")
+	IntakeAuthorizationUnavailable("body-mismatch", 2)
+	IntakeAuthorizationUnavailable("body-mismatch", 0)
+	IntakeAuthorizationUnavailable("issue text", 3)
+	if v, ok := Default.Sample("ai_sdlc_intake_authorization_unavailable_total", "body-mismatch"); !ok || v != before+2 {
+		t.Fatal("unavailable authorization not counted", v, ok)
+	}
+	if _, ok := Default.Sample("ai_sdlc_intake_authorization_unavailable_total", "issue text"); ok {
+		t.Fatal("unknown reason recorded")
+	}
+	IntakeAuthorizationUnavailableIssues(3)
+	if v, ok := Default.Sample("ai_sdlc_intake_authorization_unavailable_issues"); !ok || v != 3 {
+		t.Fatal("unavailable issues not recorded", v, ok)
+	}
+	IntakeAuthorizationUnavailableIssues(-1)
+	if v, _ := Default.Sample("ai_sdlc_intake_authorization_unavailable_issues"); v != 0 {
+		t.Fatal("negative count recorded", v)
 	}
 }

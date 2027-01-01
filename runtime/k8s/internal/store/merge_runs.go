@@ -6,10 +6,12 @@ import (
 	"encoding/json"
 	"errors"
 	"regexp"
+	"slices"
 	"strconv"
 	"time"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/authority"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/mergegate"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/merging"
 )
 
@@ -25,6 +27,51 @@ const MergeNotSent = "not-sent"
 // failed (mergegate.ReasonRequiredCheckFailed). It is terminal for the
 // publication, like every reason other than MergeNotSent.
 const MergeRequiredCheckFailed = "required-check-failed"
+
+// MergeRequiredCheckInfraRetry is the reason of the journal record of the
+// one re-run of a pull request head's failed required jobs that the release
+// manager requests when every failed required check failed on
+// infrastructure (issue #1358, RecordInfraRetry). It is the only reason other
+// than MergeNotSent that does not end the publication: nothing was sent and
+// the merge controller observes the re-run.
+const MergeRequiredCheckInfraRetry = "required-check-infra-retry"
+
+// MergeNonRequiredCheckInfraFailure is the failure reason of a merge
+// request recorded by RefuseNonRequiredMerge (issue #1502): under the
+// manifest's strictChecks the head was held only by checks that are not
+// required and failed for good (mergegate.Observation.NonRequiredCheckFailed),
+// every one of them on infrastructure (checkretry signatures), and the
+// failure could not be cleared by the head's one re-run: the forge cannot
+// re-run the workflow run (CodeQL default setup), the credential lacks the
+// Actions write permission, or the re-run failed again. Terminal for the
+// publication, like every reason other than MergeNotSent and
+// MergeRequiredCheckInfraRetry, so the issue's lane is freed at once.
+const MergeNonRequiredCheckInfraFailure = "non-required-check-infra-failure"
+
+// MergeNonRequiredCheckFailed is the failure reason of a merge request
+// recorded by RefuseNonRequiredMerge when such a check failed without an
+// infrastructure signature (a real finding of the candidate) and stayed
+// failed for the merge controller's bounded wait
+// (mergeflow.NonRequiredCheckFailedWindow). Terminal for the publication.
+const MergeNonRequiredCheckFailed = "non-required-check-failed"
+
+// MaxInfraRetriesPerHead bounds the infrastructure re-runs the journal
+// admits for one pull request head (RecordInfraRetry).
+const MaxInfraRetriesPerHead = 1
+
+// MaxInfraRetryRuns bounds the workflow run attempts one infrastructure
+// re-run record names (checkretry.MaxRuns failed required runs).
+const MaxInfraRetryRuns = 4
+
+// mergeOpenReasons are the SQL literals of the failure reasons that leave a
+// publication selectable: nothing was sent (MergeNotSent), or the record is
+// an infrastructure re-run (MergeRequiredCheckInfraRetry). Every other
+// failure reason is terminal.
+const mergeOpenReasons = `'` + MergeNotSent + `','` + MergeRequiredCheckInfraRetry + `'`
+
+// ErrInfraRetrySpent refuses RecordInfraRetry for a head that already has
+// its infrastructure re-run.
+var ErrInfraRetrySpent = errors.New("merge infrastructure re-run already recorded for the head")
 
 // ErrMergeRoundOpen refuses RefuseMerge while an external review round of
 // the publication is planned and before its deadline: that round may still
@@ -46,7 +93,8 @@ var MergeRetryWaits = []time.Duration{30 * time.Second, 2 * time.Minute, 5 * tim
 // mergeAttemptAllowed is the SQL predicate, over the publication id in pub,
 // that admits a new merge request for it: every earlier request failed
 // "not-sent", fewer than MergeAttempts exist, and the latest earlier command
-// expired at least the scheduled wait ago. An aggregate over no rows yields
+// expired at least the scheduled wait ago. An infrastructure re-run record
+// (MergeRequiredCheckInfraRetry) is no attempt: it is left out. An aggregate over no rows yields
 // one row (count 0), so a first attempt is admitted.
 func mergeAttemptAllowed(pub string) string {
 	wait := "CASE count(*)"
@@ -57,7 +105,7 @@ func mergeAttemptAllowed(pub string) string {
 	wait += " ELSE interval '" + strconv.Itoa(int(last/time.Second)) + " seconds' END"
 	return `(SELECT count(*)<` + strconv.Itoa(MergeAttempts) + ` AND bool_and(m.reason='` + MergeNotSent + `') IS NOT FALSE
   AND COALESCE(max(m.expires_at)+` + wait + `<=clock_timestamp(),true)
-  FROM merge_requests m WHERE m.publication_id=` + pub + `)`
+  FROM merge_requests m WHERE m.publication_id=` + pub + ` AND m.reason<>'` + MergeRequiredCheckInfraRetry + `')`
 }
 
 // MergeAttemptsExhausted reports whether the request failed "not-sent" as the
@@ -73,7 +121,7 @@ func (j *MergeJournal) MergeAttemptsExhausted(ctx context.Context, id string) (b
 		return false, ErrExecution
 	}
 	var exhausted bool
-	e := j.DB.Pool.QueryRowContext(ctx, `SELECT r.state='failed' AND r.reason='`+MergeNotSent+`' AND (SELECT count(*) FROM merge_requests m WHERE m.publication_id=r.publication_id)>=`+strconv.Itoa(MergeAttempts)+` FROM merge_requests r WHERE r.id=$1`, id).Scan(&exhausted)
+	e := j.DB.Pool.QueryRowContext(ctx, `SELECT r.state='failed' AND r.reason='`+MergeNotSent+`' AND (SELECT count(*) FROM merge_requests m WHERE m.publication_id=r.publication_id AND m.reason<>'`+MergeRequiredCheckInfraRetry+`')>=`+strconv.Itoa(MergeAttempts)+` FROM merge_requests r WHERE r.id=$1`, id).Scan(&exhausted)
 	if e != nil {
 		return false, observationError(e)
 	}
@@ -93,7 +141,7 @@ type MergeClaim struct {
 // QueueMerge verifies fresh signed authority and binds the exact observed gate
 // and immutable publication fact. It never accepts an expired generation claim.
 func (j *MergeJournal) QueueMerge(ctx context.Context, r MergeRequest) error {
-	return j.insertMerge(ctx, r, false)
+	return j.insertMerge(ctx, r, "")
 }
 
 // RefuseMerge records a merge request that stopped before it was queued
@@ -105,10 +153,151 @@ func (j *MergeJournal) QueueMerge(ctx context.Context, r MergeRequest) error {
 // claimable, has no merge effect and sends nothing. Its publication is not
 // selected again.
 func (j *MergeJournal) RefuseMerge(ctx context.Context, r MergeRequest) error {
-	return j.insertMerge(ctx, r, true)
+	return j.insertMerge(ctx, r, MergeRequiredCheckFailed)
 }
 
-func (j *MergeJournal) insertMerge(ctx context.Context, r MergeRequest, refusal bool) error {
+// RefuseNonRequiredMerge records a merge request that stopped before it was
+// queued because, under strictChecks, its gate observed a head held only by
+// checks that are not required and failed for good
+// (mergegate.Observation.NonRequiredCheckFailed, issue #1502), with reason
+// MergeNonRequiredCheckInfraFailure or MergeNonRequiredCheckFailed. Like
+// RefuseMerge it is inserted failed in one transaction, never claimable,
+// sends nothing and ends the publication. Any other reason is refused.
+func (j *MergeJournal) RefuseNonRequiredMerge(ctx context.Context, r MergeRequest, reason string) error {
+	if reason != MergeNonRequiredCheckInfraFailure && reason != MergeNonRequiredCheckFailed {
+		return ErrExecution
+	}
+	return j.insertMerge(ctx, r, reason)
+}
+
+// refusalGateKind binds a refusal's reason to the kind of terminal gate its
+// signed command binds: a failed required check for MergeRequiredCheckFailed,
+// a head held only by failed checks that are not required for the
+// non-required reasons, either for the infrastructure re-run record.
+func refusalGateKind(gate []byte, reason string) bool {
+	var observed mergegate.Observation
+	if authority.DecodeStrict(gate, &observed) != nil {
+		return false
+	}
+	switch reason {
+	case MergeRequiredCheckFailed:
+		return observed.RequiredCheckFailed && !observed.NonRequiredCheckFailed
+	case MergeNonRequiredCheckInfraFailure, MergeNonRequiredCheckFailed:
+		return observed.NonRequiredCheckFailed && !observed.RequiredCheckFailed
+	case MergeRequiredCheckInfraRetry:
+		return observed.RequiredCheckFailed != observed.NonRequiredCheckFailed
+	}
+	return false
+}
+
+// RecordInfraRetry records, before the forge call, the one re-run of the
+// failed jobs of the head the signed command binds (issue #1358): of the
+// failed required checks, or (issue #1502) of the failed checks that are not
+// required when nothing else holds the head under strictChecks.
+// The command binds the same terminal gate observation as a refusal and is
+// inserted failed with MergeRequiredCheckInfraRetry in one transaction, so it
+// is never claimable and sends nothing. At most MaxInfraRetriesPerHead such
+// records exist for one publication and head, under the same lock as every
+// other merge request: a second one is refused with ErrInfraRetrySpent, so a
+// restart or a concurrent poll never re-runs the head again.
+func (j *MergeJournal) RecordInfraRetry(ctx context.Context, r MergeRequest) error {
+	return j.insertMerge(ctx, r, MergeRequiredCheckInfraRetry)
+}
+
+// InfraRetry is the infrastructure re-run record of a publication's head.
+type InfraRetry struct {
+	// RecordedAt is when the record was written, before the re-run was
+	// requested.
+	RecordedAt time.Time
+	// Runs are the workflow run attempts whose failed jobs were re-run
+	// (mergegate.Observation.InfraRetryRuns of the record's signed gate).
+	Runs []mergegate.RunAttempt
+}
+
+// InfraRetryOf reads the infrastructure re-run record of the publication's
+// head; ok is false when the head has none.
+func (j *MergeJournal) InfraRetryOf(ctx context.Context, publicationID, headSHA string) (InfraRetry, bool, error) {
+	if !publicationIDPattern.MatchString(publicationID) || !sha40.MatchString(headSHA) {
+		return InfraRetry{}, false, ErrExecution
+	}
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	if AssertComponent(ctx, j.DB.Pool, "release-manager") != nil {
+		return InfraRetry{}, false, ErrExecution
+	}
+	retries, e := infraRetries(ctx, j.DB.Pool, publicationID, headSHA)
+	if e != nil {
+		return InfraRetry{}, false, e
+	}
+	if len(retries) == 0 {
+		return InfraRetry{}, false, nil
+	}
+	return retries[0], true, nil
+}
+
+var sha40 = regexp.MustCompile(`^[0-9a-f]{40}$`)
+
+type queryer interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}
+
+// infraRetries lists the infrastructure re-run records of a publication's
+// head, oldest first. The head is read from each signed payload.
+func infraRetries(ctx context.Context, q queryer, publicationID, headSHA string) ([]InfraRetry, error) {
+	rows, e := q.QueryContext(ctx, `SELECT payload,gate,created_at FROM merge_requests WHERE publication_id=$1 AND reason='`+MergeRequiredCheckInfraRetry+`' ORDER BY created_at,id LIMIT 16`, publicationID)
+	if e != nil {
+		return nil, observationError(e)
+	}
+	defer rows.Close()
+	out := []InfraRetry{}
+	for rows.Next() {
+		var payload, gate []byte
+		var at time.Time
+		if rows.Scan(&payload, &gate, &at) != nil {
+			return nil, ErrExecution
+		}
+		var c merging.Command
+		var observed mergegate.Observation
+		// The run attempts are trusted only from the gate the record's
+		// signed command binds.
+		if authority.DecodeStrict(payload, &c) != nil || authority.Digest(gate) != c.GateSHA256 || authority.DecodeStrict(gate, &observed) != nil {
+			return nil, ErrExecution
+		}
+		if c.HeadSHA == headSHA {
+			out = append(out, InfraRetry{RecordedAt: at, Runs: observed.InfraRetryRuns})
+		}
+	}
+	if rows.Err() != nil {
+		return nil, observationError(rows.Err())
+	}
+	return out, nil
+}
+
+// validInfraRetryRuns checks the re-run attempts of a gate: the record of an
+// infrastructure re-run names one to MaxInfraRetryRuns distinct workflow run
+// attempts, positive IDs and attempts; every other request names none.
+func validInfraRetryRuns(gate []byte, retry bool) bool {
+	var observed mergegate.Observation
+	if authority.DecodeStrict(gate, &observed) != nil {
+		return false
+	}
+	runs := observed.InfraRetryRuns
+	if !retry {
+		return runs == nil
+	}
+	if len(runs) == 0 || len(runs) > MaxInfraRetryRuns {
+		return false
+	}
+	for i, run := range runs {
+		if run.RunID <= 0 || run.Attempt <= 0 || slices.Contains(runs[:i], run) {
+			return false
+		}
+	}
+	return true
+}
+
+func (j *MergeJournal) insertMerge(ctx context.Context, r MergeRequest, reason string) error {
+	refusal := reason != ""
 	if !mergeIDPattern.MatchString(r.ID) || !publicationIDPattern.MatchString(r.PublicationID) || len(r.Payload) < 1 || len(r.Payload) > 16384 || len(r.Receipt) < 1 || len(r.Receipt) > 4096 || authority.Digest(r.Payload) != r.PayloadDigest {
 		return ErrExecution
 	}
@@ -122,7 +311,7 @@ func (j *MergeJournal) insertMerge(ctx context.Context, r MergeRequest, refusal 
 		return ErrExecution
 	}
 	policy, e := j.currentGateAuthority(r.Payload, r.Receipt, r.Gate, time.Now(), refusal)
-	if e != nil {
+	if e != nil || !validInfraRetryRuns(r.Gate, reason == MergeRequiredCheckInfraRetry) || (refusal && !refusalGateKind(r.Gate, reason)) {
 		return ErrExecution
 	}
 	archived, _ := json.Marshal(policy)
@@ -148,9 +337,10 @@ func (j *MergeJournal) insertMerge(ctx context.Context, r MergeRequest, refusal 
 		}
 		// The head is the published commit, or the result of the last pushed
 		// external review round whose parent chain leads back to it; the
-		// tree is that commit's tree. No other head is accepted.
+		// tree is that commit's tree and the lineage that recorded chain. No
+		// other head or parentage is accepted.
 		chain, e := externalReviewChain(ctx, tx, r.PublicationID, proof.CommitSHA, effects[0].Receipt.SHA)
-		if e != nil || command.HeadSHA != chain.head || command.TreeSHA != chain.tree {
+		if e != nil || command.HeadSHA != chain.head || command.TreeSHA != chain.tree || command.Lineage != chain.lineage() {
 			return ErrExecution
 		}
 
@@ -176,8 +366,18 @@ func (j *MergeJournal) insertMerge(ctx context.Context, r MergeRequest, refusal 
 				return ErrMergeRoundOpen
 			}
 			current, e := externalReviewChain(ctx, tx, r.PublicationID, proof.CommitSHA, effects[0].Receipt.SHA)
-			if e != nil || command.HeadSHA != current.head || command.TreeSHA != current.tree {
+			if e != nil || command.HeadSHA != current.head || command.TreeSHA != current.tree || command.Lineage != current.lineage() {
 				return ErrExecution
+			}
+			// One infrastructure re-run per head.
+			if reason == MergeRequiredCheckInfraRetry {
+				retries, e := infraRetries(ctx, tx, r.PublicationID, command.HeadSHA)
+				switch {
+				case e != nil:
+					return ErrExecution
+				case len(retries) >= MaxInfraRetriesPerHead:
+					return ErrInfraRetrySpent
+				}
 			}
 		}
 		result, e := tx.ExecContext(ctx, `INSERT INTO merge_requests(id,publication_id,record_digest,gate_digest,authority_revision,payload_digest,payload,receipt,expires_at,gate,policy) SELECT $1,$2::text,$3,$4,$5,$6,$7,$8,$9,$10,$11 WHERE $9>clock_timestamp() AND $9<=clock_timestamp()+interval '120 seconds'
@@ -192,7 +392,7 @@ func (j *MergeJournal) insertMerge(ctx context.Context, r MergeRequest, refusal 
 		if refusal {
 			// Failed in the inserting transaction: no claim ever sees it
 			// queued.
-			result, e = tx.ExecContext(ctx, `UPDATE merge_requests SET state='failed',reason=$2 WHERE id=$1 AND state='queued' AND claim_token IS NULL`, r.ID, MergeRequiredCheckFailed)
+			result, e = tx.ExecContext(ctx, `UPDATE merge_requests SET state='failed',reason=$2 WHERE id=$1 AND state='queued' AND claim_token IS NULL`, r.ID, reason)
 			if e != nil {
 				return ErrExecution
 			}

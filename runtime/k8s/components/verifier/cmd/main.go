@@ -16,7 +16,6 @@ import (
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/memlimit"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/modelbroker"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/platform/bootstrap"
-	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/platform/metrics"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/platform/service"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/podtransport"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/publicationflow"
@@ -97,7 +96,7 @@ func main() {
 		if err != nil {
 			return nil, err
 		}
-		return podtransport.NewClient(podtransport.Config{APIServer: "https://kubernetes.default.svc", CA: ca, BearerToken: string(token)})
+		return podtransport.NewClient(podtransport.Config{APIServer: "https://kubernetes.default.svc", CA: ca, BearerToken: string(token), TokenFile: "/var/run/ai-sdlc/kubernetes/token"})
 	}
 	// Verification and reviewer pods run only in the installed sandbox
 	// RuntimeClass. Without it the verifier is not ready; each poll repeats the
@@ -210,8 +209,9 @@ func main() {
 		if verificationRepair {
 			// The independent reviewer confirms an already-satisfied
 			// decision before it is recorded (issue #1102); only its
-			// disagreement changes the stop, into the repairable
-			// no-failing-test refusal.
+			// explicit confirmation records the already-satisfied stop
+			// (issue #1337). Without verification repair nothing is
+			// asked, and no decision is recorded as already satisfied.
 			r.AlreadySatisfiedReview = reviewflow.AlreadySatisfiedReviewer{Load: loadReview}.Confirm
 		}
 		var reviewPoll queuePoll
@@ -231,9 +231,7 @@ func main() {
 		if reviewEnabled {
 			publish := handoff
 			loadRepair := repairflow.InstalledLoader(c.Authority, os.Getenv("AI_SDLC_EXECUTION_CONFIG_PATH"), os.Getenv("AI_SDLC_INTAKE_CONFIG_PATH"), "/etc/ai-sdlc/review/config.json")
-			handoff = func(ctx context.Context) (bool, error) {
-				// A repair failure cannot starve approved publication, and neither
-				// handoff runs before the existing cleanup reconcilers.
+			handoff = repairThenPublish(func(ctx context.Context) (bool, error) {
 				repaired, repairErr := repairflow.Handoff(ctx, c.DB, loadRepair)
 				if verificationRepair && repairErr == nil {
 					// One verification repair decision per cycle, after
@@ -242,16 +240,8 @@ func main() {
 					verified, repairErr = repairflow.VerificationHandoff(ctx, c.DB, loadRepair)
 					repaired = repaired || verified
 				}
-				if publish == nil {
-					return repaired, repairErr
-				}
-				published, publishErr := publish(ctx)
-				if repairErr != nil {
-					metrics.Stop("verifier", "repair-handoff", metrics.Unclassified)
-					log.Print("repair handoff stopped safely")
-				}
-				return repaired || published, publishErr
-			}
+				return repaired, repairErr
+			}, publish)
 		}
 		reconcileQueues(ctx, reviewPoll, r.PollOnce, handoff)
 	})

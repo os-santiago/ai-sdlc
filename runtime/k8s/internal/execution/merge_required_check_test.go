@@ -21,8 +21,12 @@ func (h *retryHarness) gateObserving(ready, failed bool, reasons []string, err e
 		if err != nil {
 			return mergegate.Observation{}, err
 		}
-		return mergegate.Observation{Expected: e, PolicySHA256: strings.Repeat("a", 64), ChecksSHA256: strings.Repeat("b", 64), ReviewsSHA256: strings.Repeat("c", 64),
-			Ready: ready, RequiredCheckFailed: failed, Reasons: reasons, ObservedAt: time.Now()}, nil
+		o := mergegate.Observation{Expected: e, PolicySHA256: strings.Repeat("a", 64), ChecksSHA256: strings.Repeat("b", 64), ReviewsSHA256: strings.Repeat("c", 64),
+			Ready: ready, RequiredCheckFailed: failed, Reasons: reasons, ObservedAt: time.Now()}
+		if failed {
+			o.FailedAt = h.failureTime()
+		}
+		return o, nil
 	})
 }
 
@@ -173,7 +177,7 @@ func TestMergeRefusalForAStaleHeadIsRefusedAndBacksOff(t *testing.T) {
 				handoff: handoffID('1'), republication: "publication-" + strings.Repeat("9", 64)})
 		}
 		return mergegate.Observation{Expected: e, PolicySHA256: strings.Repeat("a", 64), ChecksSHA256: strings.Repeat("b", 64), ReviewsSHA256: strings.Repeat("c", 64),
-			RequiredCheckFailed: true, Reasons: []string{mergegate.ReasonChecksNotPassed}, ObservedAt: time.Now()}, nil
+			RequiredCheckFailed: true, Reasons: []string{mergegate.ReasonChecksNotPassed}, ObservedAt: time.Now(), FailedAt: h.failureTime()}, nil
 	})
 	if state, e := h.r.PollOnce(ctx); e == nil || state != "merge-refusal-denied" {
 		t.Fatal("stale-head refusal", state, e)

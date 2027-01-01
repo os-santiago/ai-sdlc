@@ -37,7 +37,8 @@
     argv: >-
       {{ ['python3', 'tools/tekton_ci_run.py', 'maven-image', '--cluster', ai_sdlc_cluster,
           '--project', ai_sdlc_production_project, '--repository', ai_sdlc_production_repository,
-          '--module', ai_sdlc_production_module.name, '--revision', ai_sdlc_production_bootstrap_revision,
+          '--module', ai_sdlc_production_module.path | default(ai_sdlc_production_module.name),
+          '--image', ai_sdlc_production_module.name, '--revision', ai_sdlc_production_bootstrap_revision,
           '--base-image', ai_sdlc_production_base_image, '--registry-address', ai_sdlc_production_registry_address,
           '--wait', ai_sdlc_production_build_wait_seconds | string]
          + (['--platform', 'openshift', '--delivery-registry', 'internal', '--delivery-namespace', ai_sdlc_production_namespace]

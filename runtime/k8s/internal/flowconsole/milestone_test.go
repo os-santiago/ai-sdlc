@@ -305,9 +305,15 @@ func TestProgressBlockedLease(t *testing.T) {
 	}
 	// A person needed at admission blocks admitted.
 	a := newFB(t, 111).add(0, 0, "intake", "observed", C(), "").
-		add(time.Second, 0, "admission", "decision", flowevent.KindBlocked, "needs-clarification", "decision", "needs-clarification")
-	if g := flowWith(t, a.events, false); bar(g)[:7] != "rbppppp" || milestoneOf(t, g, MilestoneAdmitted).Diagnostic != "needs-clarification" {
+		add(time.Second, 0, "admission", "decision", flowevent.KindBlocked, "needs-human", "decision", "needs-human")
+	if g := flowWith(t, a.events, false); bar(g)[:7] != "rbppppp" || milestoneOf(t, g, MilestoneAdmitted).Diagnostic != "needs-human" {
 		t.Fatalf("%s %+v", bar(g), g.Milestones)
+	}
+	// A decision awaiting the author stops admitted (issue #1356).
+	c := newFB(t, 113).add(0, 0, "intake", "observed", C(), "").
+		add(time.Second, 0, "admission", "decision", flowevent.KindBlocked, "needs-clarification", "decision", "needs-clarification")
+	if g := flowWith(t, c.events, false); bar(g)[:7] != "rsppppp" || g.Progress.StoppedAt != MilestoneAdmitted || g.Progress.Cause != "needs-clarification" {
+		t.Fatalf("%s %+v", bar(g), g.Progress)
 	}
 }
 

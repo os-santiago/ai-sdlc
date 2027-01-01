@@ -3,12 +3,15 @@ package execution
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"os"
+	"strconv"
 	"time"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/authority"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/candidate"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/candidateformat"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/executor"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/intake"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/modelbroker"
@@ -116,7 +119,7 @@ func (r Runtime) PollOnce(ctx context.Context) (string, error) {
 	if e != nil {
 		return "", e
 	}
-	client, e := podtransport.NewClient(podtransport.Config{APIServer: r.APIServer, CA: ca, BearerToken: string(token)})
+	client, e := podtransport.NewClient(podtransport.Config{APIServer: r.APIServer, CA: ca, BearerToken: string(token), TokenFile: r.TokenPath})
 	if e != nil {
 		return "", ErrAuthority
 	}
@@ -195,8 +198,7 @@ func (r Runtime) PollOnce(ctx context.Context) (string, error) {
 	}
 	claim, e := Claim(ctx, r.Component.DB, ready, id)
 	if e != nil {
-		_ = r.Component.DB.RejectQueuedExecution(ctx, id)
-		return "rejected", ErrAuthority
+		return claimRefusal(ctx, r.Component.DB, id, e)
 	}
 	prep, e := prepare(ctx, r.Component.DB, func(ctx context.Context) (PreparationInputs, error) { v, _, e := load(ctx); return v, e }, claim, func(ctx context.Context, repository, sha string) (workspacebundle.Bundle, error) {
 		if ctx.Err() != nil || repository != source.repository || sha != source.bundle.SourceSHA {
@@ -227,6 +229,15 @@ func capturedState(record store.CandidateRecord) string {
 	}
 	if trace, err := steptrace.DecodeRecord(record.Trace); err == nil {
 		state += " trace=" + trace.Counts().Attribute()
+	}
+	// The format step's evidence (issue #1512): enumerated outcome and
+	// reason and a file count only, never a path or formatter output.
+	if format, err := candidateformat.DecodeEvidence([]byte(record.Format)); err == nil {
+		state += " format=" + format.Outcome
+		if format.Reason != "" {
+			state += "/" + format.Reason
+		}
+		state += " formatFiles=" + strconv.Itoa(format.Files)
 	}
 	return state
 }
@@ -273,7 +284,7 @@ func (r Runtime) CheckSandbox(ctx context.Context) (string, error) {
 	if e != nil {
 		return name, ErrAuthority
 	}
-	client, e := podtransport.NewClient(podtransport.Config{APIServer: r.APIServer, CA: ca, BearerToken: string(token)})
+	client, e := podtransport.NewClient(podtransport.Config{APIServer: r.APIServer, CA: ca, BearerToken: string(token), TokenFile: r.TokenPath})
 	if e != nil {
 		return name, ErrAuthority
 	}
@@ -308,4 +319,20 @@ func (r Runtime) gateway() (*modelbroker.Provider, error) {
 		endpoint = "http://127.0.0.1:8787/v1/chat/completions"
 	}
 	return modelbroker.NewProvider(modelbroker.ProviderConfig{Endpoint: endpoint, BearerToken: string(secret), AllowLoopbackHTTP: true, TimeoutSeconds: r.ProviderTimeoutSeconds})
+}
+
+// claimRefusal maps a refused Claim to the poll state. Repository-wide stale
+// or unobservable evidence is not a revocation: the request stays queued,
+// within its own expiry (#1286). Anything else, including one issue's stale
+// observation while intake scans are healthy, retires the request so it does
+// not hold the global queue head.
+func claimRefusal(ctx context.Context, db *store.DB, id string, e error) (string, error) {
+	if RetainQueued(e) {
+		if errors.Is(e, ErrSnapshotStale) {
+			return "source-deferred", ControllerError{"source-preflight-snapshot-stale"}
+		}
+		return "source-deferred", ControllerError{"source-preflight-authority"}
+	}
+	_ = db.RejectQueuedExecution(ctx, id)
+	return "rejected", ErrAuthority
 }

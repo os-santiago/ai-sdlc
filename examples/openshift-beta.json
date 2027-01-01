@@ -28,6 +28,10 @@
     "mode": "serviceaccount",
     "tokenSeconds": 3600
   },
+  "operatorCredential": {
+    "tokenSeconds": 604800,
+    "clusterRole": "cluster-admin"
+  },
   "install": {
     "repository": "OWNER/REPO",
     "environment": "ai-sdlc-production",
@@ -38,6 +42,7 @@
     "publication": true,
     "merge": true,
     "reviewRepair": true,
+    "admissionFeedback": true,
     "githubAuth": "gh-cli",
     "modelUpstream": "upstream.json",
     "modelCredentialFile": "model-token.txt",

@@ -68,6 +68,14 @@ class SampleTargetTests(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
+    def test_sample_commits_are_the_corpus_baselines(self):
+        # One pin, two readers: the corpus baselines (#1617) and this tool.
+        corpus = json.loads((sample.CORPUS / 'corpus.json').read_text())
+        for role, spec in sample.SAMPLES.items():
+            with self.subTest(role=role):
+                self.assertEqual(corpus['repositories'][role], spec['source'])
+                self.assertEqual(corpus['baselines'][role], {'tag': sample.BASELINE, 'commit': spec['commit']})
+
     def test_dry_run_prints_the_plan_and_changes_nothing(self):
         runner = FakeRunner()
         status, out = quiet(sample.main_sample, ['--owner', 'me', '--manifest-out', str(self.manifest)], runner)
@@ -221,6 +229,35 @@ class FirstIssueTests(unittest.TestCase):
         self.assertEqual([c[:3] for c in runner.writes()], [['gh', 'issue', 'create']])
         self.assertIn('TrimValues', runner.bodies[0])
         self.assertIn('not labelled', out)
+
+    def test_readiness_refusals_are_checked_before_filing(self):
+        # #1340: the same refusing readiness rules as admission.
+        long = 'Change the `mathutil` package so callers stop reimplementing the check; tests sit beside it. ' * 2
+        with self.assertRaisesRegex(ValueError, 'criteria-not-observable'):
+            sample.check_body(long + '\n## Acceptance criteria\n\n- It works correctly.\n- Search is faster.\n')
+        with self.assertRaisesRegex(ValueError, 'criteria-contradictory'):
+            sample.check_body(long + '\n## Acceptance criteria\n\n- `Midpoint(2, 8)` returns 5.\n- `Midpoint(2, 8)` returns 6.\n')
+        sample.check_body(long + '\n## Acceptance criteria\n\n- [ ] Heroes are sorted by name.\n- It works correctly.\n')
+        # Nested conditions are kept (#1345 re-audit).
+        sample.check_body(long + '\n## Acceptance criteria\n\n- For villains:\n  - `GET /api/item/{id}` returns `404`\n'
+                          '- For heroes:\n  - `GET /api/item/{id}` returns `200`\n')
+        # So are label lines, plain or bold (#1345 third audit).
+        sample.check_body(long + '\n## Acceptance criteria\n\n**As an anonymous user**\n- `DELETE /api/heroes/{id}` returns `401`\n'
+                          '\n**As an admin**\n- `DELETE /api/heroes/{id}` returns `204`\n')
+        sample.check_body(long + '\n## Acceptance criteria\n\nFor villains:\n- `GET /api/item/{id}` returns `404`\n'
+                          '\nFor heroes:\n- `GET /api/item/{id}` returns `200`\n')
+        with self.assertRaisesRegex(ValueError, 'no list under it'):
+            sample.check_body(long + '\n## Acceptance criteria\n\nSee the design document for the details.\n')
+
+    def test_sub_headings_and_plus_bullets_hold_their_criteria(self):
+        # #1347: ### groups inside the section keep their bullets and '+' is
+        # a bullet marker; a ## heading still ends the section.
+        long = 'Change the `mathutil` package so callers stop reimplementing the check; tests sit beside it. ' * 2
+        sample.check_body(long + '\n## Acceptance criteria\n\n### Villains\n- `GET /api/villains/{id}` returns `404`\n'
+                          '\n### Heroes\n- `GET /api/heroes/{id}` returns `404`\n\n## Notes\n- not a criterion\n')
+        sample.check_body(long + '\n## Acceptance criteria\n+ `GET /api/heroes/{id}` returns `404`\n')
+        with self.assertRaisesRegex(ValueError, 'no list under it'):
+            sample.check_body(long + '\n## Acceptance criteria\n## Notes\n- `GET /x` returns `200`\n')
 
     def test_own_body_is_checked_before_anything_is_filed(self):
         with tempfile.TemporaryDirectory() as tmp:

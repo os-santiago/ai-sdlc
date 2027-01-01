@@ -15,7 +15,11 @@ lists every Secret the chart consumes.
 The installer needs Python 3.11+, Git, Internet access and a working Docker
 or Podman installation. Allow at least 4 CPUs, 6 GiB available RAM and
 15 GiB free disk for kind, PostgreSQL and image downloads. These are initial
-planning allowances, not measured production sizing.
+planning allowances, not measured production sizing. Native Windows
+(including Git Bash) is not an installer host: it reports
+`platform-unsupported` there before doing anything; enter through a WSL2
+distribution (not yet validated) or a Linux amd64 host
+([quickstart prerequisites](quickstart.md#prerequisites)).
 
 The installer checks Linux inotify limits before creating a cluster. If it
 reports a low limit, run `sudo ./install.sh host --configure-host` once and
@@ -530,9 +534,11 @@ continue retrying pods after the installer exits with failure.
   `kubectl get pods`. Resolve the cause and rerun. A failed install exits nonzero
   and keeps its diagnostic state instead of deleting the cluster or data.
 - **Model upstream unavailable (`model-upstream-unavailable`):** with
-  `--model-upstream`, `./install.sh local` probes the model service once from
+  `--model-upstream`, `./install.sh local` probes the model service from
   the host before any cluster change. It refuses when the upstream does not
-  answer, for example HTTP 502 from a retired model. A rollout whose model
+  answer, for example HTTP 502 from a retired model; a timeout or a lost
+  connection is attempted again within the same 30-second window, up to 3
+  attempts, and the refusal lists each attempt. A rollout whose model
   gateways fail their startup benchmark is named the same way. Fix the
   upstream or select another model. On a host that cannot reach an upstream
   the cluster can, pass `--skip-model-probe`. See

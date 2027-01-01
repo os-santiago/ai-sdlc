@@ -168,14 +168,27 @@ func ParsePolicy(raw []byte) (Policy, error) {
 	return p, nil
 }
 
+// ValidRepository reports whether repository is an owner/name scope the
+// policy admits (for example example/.github). Every component that accepts
+// the policy's repository checks it with this one function.
+func ValidRepository(repository string) bool {
+	if !repositoryPattern.MatchString(repository) {
+		return false
+	}
+	for _, part := range strings.Split(repository, "/") {
+		if part == "" || part == "." || part == ".." || strings.ContainsAny(part, "\\? #\n\r\t:") {
+			return false
+		}
+	}
+	return true
+}
+
 func (p Policy) Validate() error {
 	if p.Version != "1" || !repositoryPattern.MatchString(p.Repository) || !environmentPattern.MatchString(p.Environment) {
 		return errors.New("unsupported policy version or missing repository/environment")
 	}
-	for _, part := range strings.Split(p.Repository, "/") {
-		if part == "" || part == "." || part == ".." || strings.ContainsAny(part, "\\? #\n\r\t:") {
-			return errors.New("invalid repository scope")
-		}
+	if !ValidRepository(p.Repository) {
+		return errors.New("invalid repository scope")
 	}
 	if _, ok := levels[p.Autonomy]; !ok {
 		return errors.New("unknown autonomy ceiling")

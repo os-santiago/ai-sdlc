@@ -164,6 +164,16 @@ not match the test sources.
   Exit codes cannot tell new findings from old ones. A repository whose
   analysis already fails should fix it, or scope the command to a passing
   subset, to get a signal.
+- **Repair and diagnostics (issue #1872).** The stop line of a
+  `candidate-analysis` refusal names each new failure's command index and
+  exit code (`refused-candidate-analysis analysis=commands[0]:exit=1`). With
+  verification repair enabled, the refusal is repairable once with an
+  analysis summary: the command index and exit code and, for ruff, go vet
+  and golangci-lint, the locations and rule codes the tool reported in files
+  the candidate changed, never a message
+  ([verification-repair](../operations/verification-repair.md#analysis-refusals)).
+  The generation prompt lists the analysis commands, so the generator knows
+  the candidate must pass them.
 - **Missing or extra evidence.** Analysis results that do not match the
   settings refuse with `incomplete-evidence`. This covers a missing code,
   codes on the cross run or a repetition, and codes without settings.
@@ -181,7 +191,7 @@ not match the test sources.
 - **Time budget.** Analysis runs inside the same 30-minute verification
   command window as the tests (`MaxCommandAge`). The candidate pod needs
   about `repeat × timeoutSeconds + commands × analysis timeout`, plus up to
-  480 s of overhead (300 s for image pulls, 120 s for the ready wait and a 60 s
+  600 s of overhead (300 s for image pulls, 240 s for the ready wait and a 60 s
   margin, as `repositorytests.DeadlineSeconds` adds). The manifest rules bound analysis
   to 600 s, but they do not check the sum against the window: a manifest
   near the test limits (for example `repeat: 3` with a 600 s timeout)

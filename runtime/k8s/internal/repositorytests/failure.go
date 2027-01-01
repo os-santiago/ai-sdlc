@@ -138,7 +138,8 @@ func SensitiveFailureEntry(entry string, literals []string) bool {
 	return secretscan.Redact(entry) != entry
 }
 
-// FilterFailureSummary drops every entry SensitiveFailureEntry flags, and
+// FilterFailureSummary drops every entry SensitiveFailureEntry flags (a test
+// name, a compiler error's or an analysis finding's path), and
 // every compiler message it flags (keeping the location), and marks the
 // summary truncated when it dropped one. The verifier applies it again with
 // the manifest's literals before recording, and the orchestrator and the
@@ -173,6 +174,19 @@ func FilterFailureSummary(s FailureSummary, literals []string) FailureSummary {
 			l.Message, out.Truncated = "", true
 		}
 		out.CompilerErrors = append(out.CompilerErrors, l)
+	}
+	// An analysis summary (issue #1872) keeps every failed command, its
+	// index and exit code; only its findings' paths are repository data.
+	for _, a := range s.AnalysisFailures {
+		kept := failuresummary.AnalysisFailure{Command: a.Command, ExitCode: a.ExitCode, Findings: []failuresummary.AnalysisFinding{}}
+		for _, f := range a.Findings {
+			if SensitiveFailureEntry(f.Path, literals) {
+				out.Truncated = true
+				continue
+			}
+			kept.Findings = append(kept.Findings, f)
+		}
+		out.AnalysisFailures = append(out.AnalysisFailures, kept)
 	}
 	return out
 }
@@ -338,14 +352,20 @@ func (f *failureCollector) missingDependencies() bool {
 // relative path starts at the command's working directory; one that leaves
 // the workspace is returned cleaned (and so invalid) with inside false.
 func (f *failureCollector) relative(name string) (string, bool) {
+	return relativePath(f.workspace, f.workingDir, name)
+}
+
+// relativePath is failureCollector.relative for a workspace and a command
+// working directory (also the analysis findings').
+func relativePath(workspace, workingDir, name string) (string, bool) {
 	name = strings.TrimPrefix(name, "./")
 	if path.IsAbs(name) {
-		if rest, ok := strings.CutPrefix(path.Clean(name), path.Clean(f.workspace)+"/"); ok {
+		if rest, ok := strings.CutPrefix(path.Clean(name), path.Clean(workspace)+"/"); ok {
 			return rest, true
 		}
 		return path.Base(name), false
 	}
-	joined := path.Join(f.workingDir, name)
+	joined := path.Join(workingDir, name)
 	if joined == ".." || strings.HasPrefix(joined, "../") {
 		return path.Clean(name), false
 	}

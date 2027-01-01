@@ -8,7 +8,9 @@ import (
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/execution"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/executor"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/nochange"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/platform/metrics"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/steptrace"
 )
 
 // Each stopped candidate cycle is counted under the same bounded stage its
@@ -23,6 +25,7 @@ func TestCandidateStopCountsTheLoggedStage(t *testing.T) {
 		{execution.ControllerError{Stage: "capture-delta-build"}, "capture-delta-build"},
 		{execution.ControllerError{Stage: "capture-claim-lapsed"}, "capture-claim-lapsed"},
 		{execution.ControllerError{Stage: "repair-no-change"}, "repair-no-change"},
+		{execution.ControllerError{Stage: "generation-no-change"}, "generation-no-change"},
 		{execution.ControllerError{Stage: "capture-private path"}, "unknown"},
 		{execution.ControllerError{Stage: "free text from os-santiago/private"}, "unknown"},
 		{errors.New("pq: password authentication failed for user x"), "authority-or-storage"},
@@ -50,6 +53,12 @@ func TestCandidateStopNamesTheStoppedModelRequest(t *testing.T) {
 	if line := candidateStopped(execution.ControllerError{Stage: "model-provider"}); strings.Contains(line, "request=") {
 		t.Fatal(line)
 	}
+	// A provider that rate-limited the call past the gateway's retry window
+	// is named in the worker's exit reason (issue #1634).
+	line = candidateStopped(execution.ModelRequestStopForTest("model-provider-rate-limited", 3, 70*time.Second, 200*time.Second))
+	if !strings.HasPrefix(line, "candidate reconciliation stopped safely: model-provider-rate-limited ") || !strings.Contains(line, " request=3 ") {
+		t.Fatal(line)
+	}
 }
 
 // A worker exit names SCC's original termination in the stop line, and its
@@ -74,5 +83,24 @@ func TestCandidateStopNamesSCCTermination(t *testing.T) {
 	}
 	if sccDiagnostic(execution.WorkerExitStopForTest(1, true, executor.SCCTermination{Label: "exit:7"})) != "" {
 		t.Fatal("a record without a tail logged a diagnostic line")
+	}
+}
+
+// A generation-no-change stop names its no-change diagnostic in the stop line
+// (issue #1331): the cause from the fixed set and the bounded counts, never
+// model text. Other stops, and counts out of bounds, carry none; the stop
+// metric keeps the bare stage.
+func TestCandidateStopNamesTheNoChangeDiagnostic(t *testing.T) {
+	d := nochange.Classify(nochange.Observation{Turns: 7, Trace: &steptrace.Trace{Total: 2, Steps: []steptrace.Step{{Class: steptrace.ClassRead, OK: true}, {Class: steptrace.ClassSearch, OK: true}}}})
+	line := candidateStopped(execution.NoChangeStopForTest(d))
+	if line != "candidate reconciliation stopped safely: generation-no-change cleanupPending=false workerExitCode=10 failureRecorded=true noChange=model-gave-up noChangeCounts=t7.p0.f0.n2.r1.l0.s1.q0.e0.b0.h0.o0.x0.d0" {
+		t.Fatal(line)
+	}
+	bad := nochange.Diagnostic{Cause: nochange.Other, Counts: nochange.Counts{Turns: 99, Steps: nochange.Unknown}}
+	unknown := nochange.Diagnostic{Cause: "the model said no", Counts: nochange.Counts{Turns: 1, Steps: nochange.Unknown}}
+	for _, other := range []error{execution.NoChangeStopForTest(bad), execution.NoChangeStopForTest(unknown), execution.WorkerExitStopForTest(10, true, executor.SCCTermination{}), execution.ControllerError{Stage: "export"}} {
+		if line := candidateStopped(other); strings.Contains(line, "noChange") {
+			t.Fatal(line)
+		}
 	}
 }

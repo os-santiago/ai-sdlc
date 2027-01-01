@@ -20,6 +20,12 @@ MARKER = 'openshift-ownership.json'
 OTHER_MARKERS = ('ownership.json', 'konflux-ownership.json')
 
 
+# The context names the installation record may hold: the local-evaluation
+# playbooks (roles/common/tasks/openshift-ownership.yml) bind exactly this
+# pattern, so a name outside it is refused here, before anything is recorded.
+CONTEXT_NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.:/@-]{0,252}')
+
+
 def validate_options(args):
     runtime_class = getattr(args, 'runtime_class', None)
     if args.platform != 'openshift':
@@ -33,6 +39,11 @@ def validate_options(args):
         raise ValueError('OpenShift installation requires an explicit --kubeconfig and --context')
     if args.command not in ('plan', 'local', 'status', 'credentials'):
         raise ValueError('OpenShift installation supports plan, local, status and credentials')
+    # plan and local record the context; status and credentials only read an
+    # existing installation, whatever its context is named.
+    if args.command in ('plan', 'local') and not CONTEXT_NAME.fullmatch(args.context):
+        raise ValueError('--context %r is not a supported context name: use letters, digits and _.:/@- (starting with a '
+                         'letter or digit, at most 253 characters); rename it with kubectl config rename-context' % args.context)
 
 
 def refuse_other_platform(state):

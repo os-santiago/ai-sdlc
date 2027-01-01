@@ -7,8 +7,10 @@ and ``local`` with ``--platform openshift --flow-console``; without
 ``--console-route`` nothing is added, so the values, and so the render, are
 unchanged. kind and Konflux refuse them.
 
-The cookie Secret is referenced by name only: the administrator creates it
-(``session_secret``) and the installer never creates, reads or prints it.
+The cookie Secret is referenced by name only: the installer never creates,
+reads or prints it. The administrator creates it (``session_secret``), or
+./install.sh openshift up's administrator tier creates it once when absent
+(openshift_console_route_prerequisites, #1351).
 Every value is checked against the chart's own schema (values.schema.json),
 read from the chart, so the installer never admits a value the chart
 refuses; the chart's render (plan and local) then applies its cross-field
@@ -30,7 +32,7 @@ def add_arguments(parser):
     parser.add_argument('--console-route', action='store_true', default=None, help='OpenShift: expose the flow console through its authenticated Route (oauth-proxy, OpenShift login, members of --console-route-group only); requires --flow-console, --console-route-group, --console-route-proxy-image and --console-route-oauth-cidr (docs/operations/openshift.md#flow-console-route)')
     parser.add_argument('--console-route-group', help='OpenShift group granted the console (required with --console-route)')
     parser.add_argument('--console-route-proxy-image', help='oauth-proxy image pinned by digest, registry/name@sha256:<64 hex> (required with --console-route)')
-    parser.add_argument('--console-route-cookie-secret', help='Name of the administrator-created Secret with key session_secret in ai-sdlc-runtime (default ai-sdlc-flow-console-proxy); referenced by name only, never created or read')
+    parser.add_argument('--console-route-cookie-secret', help='Name of the administrator-created Secret with key session_secret in ai-sdlc-runtime (default ai-sdlc-flow-console-proxy); referenced by name only, never created or read by the installer (./install.sh openshift up creates it when absent)')
     parser.add_argument('--console-route-host', help='Route host (default: router-assigned)')
     parser.add_argument('--console-route-oauth-cidr', action='append', help='Network the OAuth server\'s route host resolves to, for the proxy egress on 443 (repeatable, 1 to 8, prefix 1 to 32; required with --console-route)')
     parser.add_argument('--console-route-api-cidr', action='append', help='Kubernetes API endpoint address network for the proxy egress (repeatable, up to 8; default: candidate.apiServerCIDRs, or the kubernetes Service IP and endpoint addresses local reads)')
@@ -124,12 +126,15 @@ def local_values(route, values, read_api_cidrs):
     return chart_values(route, read_api_cidrs())
 
 
+DEFAULT_COOKIE_SECRET = 'ai-sdlc-flow-console-proxy'
+
+
 def report(route):
     """The plan's console route section (no Secret value: a name only)."""
     if route is None:
         return {}
     return {'consoleRoute': {'enabled': True, 'group': route['group'], 'proxyImage': route['proxyImage'],
-                             'cookieSecret': route.get('cookieSecret', 'ai-sdlc-flow-console-proxy') + ' (name only)',
+                             'cookieSecret': route.get('cookieSecret', DEFAULT_COOKIE_SECRET) + ' (name only)',
                              'host': route.get('host') or '(router-assigned)', 'oauthCIDRs': route['oauthCIDRs'],
                              'apiServerCIDRs': route.get('apiServerCIDRs', '(candidate.apiServerCIDRs or the API endpoints local reads)'),
                              'cookieExpireHours': route.get('cookieExpireHours', 8)}}

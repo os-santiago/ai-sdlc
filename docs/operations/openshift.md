@@ -8,15 +8,55 @@ CRI-O, OVN-Kubernetes). It is not yet a supported installation path.
 
 For the disposable beta cluster (epic #1141), one reviewed file describes the
 whole stack and one command stands it up or tears it down, so the cluster can
-be recreated whenever needed:
+be recreated whenever needed. Before reusing the configuration, follow the
+[beta cluster rotation checklist](#beta-cluster-rotation).
 
 ```bash
-cp examples/openshift-beta.json ocp.json   # edit: kubeconfig, context, repository, credential paths
+cp examples/openshift-beta.json ocp.json   # edit: kubeconfig, context, repository, model endpoint, credential paths
 ./install.sh openshift up     --config ocp.json --plan   # offline: every step, nothing read or changed
 ./install.sh openshift up     --config ocp.json          # operators, sandbox, registry check, installer
 ./install.sh openshift status --config ocp.json          # read-only per layer (modelBridge: probe pods)
 ./install.sh openshift down   --config ocp.json          # lists, then asks for the cluster name
 ```
+
+**Log in once.** With an `operatorCredential` block in the file, a cluster
+administrator bootstraps a dedicated operator service account once (the
+first `up`, or `./install.sh openshift credentials bootstrap --config ocp.json
+--admin-user USER --password-stdin`). Every later command authenticates with
+its private kubeconfig and renews its bounded token by itself, so an expired
+`oc login` token no longer stops `up`, `status` or `down`. This is part of
+the install requirements: see
+[OpenShift operator credential](openshift-operator-credential.md) for what
+to provide, the process, rotation, revocation and troubleshooting. The
+example opts in, so **up creates a standing cluster-admin ServiceAccount**
+(`ai-sdlc-operator`) whose renewable token lives on the workstation. Remove
+the `operatorCredential` block to keep a personal login instead.
+
+**Model endpoint (required).** The candidate and verification profiles
+generate code with a model, so `up` refuses a configuration without
+`install.modelUpstream` before it changes anything. Point it at your team's
+endpoint document, and `install.modelCredentialFile` at its token file:
+[Bring your own model endpoint](bring-your-own-model.md). To rotate the
+token, run `up --refresh-model-credential`. An endpoint whose certificate
+comes from a private (internal) CA also needs `install.modelUpstreamCaFile`
+([Private CA](bring-your-own-model.md#private-ca-internal-endpoints)). The remote model bridge and
+`modelBridge` below are a development convenience, not the path for teams.
+
+**First issue.** Once `up` reports the console, create the `ai-sdlc:shadow`
+label in the repository, file an issue with a **`## Acceptance criteria`
+heading and a bullet list** (or another accepted form, listed in the
+[issue format](../try-it.md#issue-format)) and add the label as the account
+the installation authorized. A heading such as `## Expected`,
+`## Requirements` or a bare `## Acceptance` leaves the issue
+`needs-clarification`. With
+`install.publication`, up turns on
+[admission feedback](admission-feedback.md#openshift-beta-and-quickstart-defaults)
+(`install.admissionFeedback`, the example sets it), so such an issue gets one
+comment, under the publication credential's account, that names the fix. Set
+`"admissionFeedback": false` to opt out. An existing file without the field
+turns it on at its next up, and a fine-grained publication token then fails
+that up at the installer's credential step, after the bootstrap tier
+([upgrade impact](admission-feedback.md#openshift-beta-and-quickstart-defaults)).
 
 `down` also takes `--remove-operators` to remove the operators that up
 created, `--yes` to skip the typed confirmation, `--plan` to list what it
@@ -36,16 +76,20 @@ lacks them. To use a reviewed lock instead, run
 `install.images` to the resulting `images.lock.json`. `console-images.json`
 and `delivery-images.json` must sit beside it.
 
-**State: unit-tested only.** `tools/test_openshift_up_install.py` covers it against a
-mocked cluster: a fresh up, an idempotent rerun, an operator timeout, down with
-and without `--remove-operators`, status, configuration validation and the
-offline plan, the console and production Routes. The derived installer flags,
-console Route and storage classes included, are checked against the real
+**State: unit-tested, with parts verified on the live beta.**
+`tools/test_openshift_up_install.py` covers it against a mocked cluster: a
+fresh up, an idempotent rerun, an operator timeout, down with and without
+`--remove-operators`, status, configuration validation and the offline plan,
+the console and production Routes. The derived installer flags, console Route
+and storage classes included, are checked against the real
 `./install.sh plan --platform openshift` (offline, with the chart render when
-the pinned helm is available). Nothing here has been run against a live
-OpenShift cluster yet. In particular, the OLM channels, Kata on the beta's
-nodes, the console's OAuth flow and the teardown of the operators are
-unverified.
+the pinned helm is available). On 2026-12-15, two parts ran on a live
+OpenShift 4 beta cluster: the console Route and its OAuth flow, partly
+([verification state](#verification-state)), and the operator credential's
+bootstrap, status and up-as-operator paths
+([operator credential](openshift-operator-credential.md)). This page records
+no other live verification: treat the OLM channels, Kata on the beta's nodes
+and the teardown of the operators as unverified.
 
 Three optional blocks complete the file:
 
@@ -63,9 +107,15 @@ Three optional blocks complete the file:
   ([flow console route](#flow-console-route)) with the installer's
   `--console-route` flags. It requires `install.flowConsole`. The optional
   fields are `cookieSecret`, `host`, `apiServerCIDRs` and
-  `cookieExpireHours`. The administrator still creates the group and the
-  cookie Secret beforehand. up names the Secret and never creates or reads it.
-  Each value is checked against the chart's schema.
+  `cookieExpireHours`, plus up's own `prepare` and `members`, which never
+  reach the installer. up's administrator tier creates the cookie Secret and
+  the group once when they are absent, and refuses in its preflight, before
+  any change, when it cannot
+  ([what up prepares](#what-up-prepares)). Each chart value is checked
+  against the chart's schema. `oauthCIDRs` must hold
+  the addresses the OAuth host resolves to **inside** the cluster, which can
+  differ from what your workstation resolves. up checks them and warns
+  ([OAuth host addresses](#oauth-host-addresses)).
 - `production` selects how the production role exposes each module
   ([production routes](#production-routes)): `exposure` is `route` (the
   example) or `nodeport`, and `appsDomain` (route only) sets the hosts. With
@@ -99,7 +149,9 @@ with a short-lived token of that service account, minted per run and kept
 in a private temporary kubeconfig
 ([installer service account](#installer-service-account)).
 `installerIdentity.mode: kubeconfig` runs everything with the configured
-kubeconfig instead.
+kubeconfig instead. With `operatorCredential`, the administrator tier runs as
+the [operator credential](openshift-operator-credential.md) instead of a
+personal login.
 
 With `install.tektonCI`, up also creates the administrator Group the CI
 admission policies exempt (`admins.group`, default `ai-sdlc-admins`) and
@@ -148,6 +200,7 @@ each is omitted from the installer's argv when absent:
   "externalReviewRepair": {"actors": ["coderabbitai"]},
   "reviewVerdictReask": true,
   "verificationRepair": true,
+  "repairBudget": "per-kind",
   "verificationDependencyMaintenance": true
 }
 ```
@@ -157,8 +210,23 @@ each is omitted from the installer's argv when absent:
   `acceptTerms` must be `true`. It accepts the Sonatype Nexus Repository
   Community Edition EULA and its mandatory usage telemetry on your behalf,
   and the plan repeats that. The optional `egressCIDRs` passes
-  `--repository-manager-egress-cidr` (public networks only). An external
-  manager (`--repository-manager-url`) is not part of the file yet.
+  `--repository-manager-egress-cidr` (public networks only).
+- `repositoryManager` with `"mode": "external"` uses an existing Nexus or
+  Artifactory Maven group instead of the in-cluster manager:
+  `{"mode": "external", "url": "https://nexus.example.com/repository/maven-public/",
+  "credentialFile": "nexus-credential.txt", "egressCIDRs": ["10.20.0.0/24"]}`.
+  `url` passes `--repository-manager-url` (an `https://` URL ending in `/`,
+  without credentials, query or fragment). The optional `credentialFile`
+  passes `--repository-manager-credential-file` to `local` only, never to
+  the offline plan. It names a file with one `username:password` line,
+  relative to this file, that the installer stores in the installer-owned
+  Secret `ai-sdlc-repository-manager-credential`. `egressCIDRs` passes
+  `--repository-manager-egress-cidr` with the manager's networks; private
+  networks are allowed here. It is required with `credentialFile` and with
+  `dependencyCacheAuto`. `acceptTerms` applies to `nexus` only. The
+  dependency overlay does not take the credential yet, so `dependencyOverlay`
+  with `credentialFile` is refused, as the installer refuses it
+  ([repository-manager.md](repository-manager.md)).
 - `dependencyProxy` (`maven`, `npm` or `maven,npm`), `dependencyOverlay` and
   `dependencyCacheAuto` pass the flags of the same names
   ([dependency-cache.md](dependency-cache.md)). The overlay and the automated
@@ -207,14 +275,57 @@ each is omitted from the installer's argv when absent:
   `--external-review-resolve-not-applicable`
   ([external-review-repair.md](external-review-repair.md)). It requires
   `publication`, `merge` and `independentReview`.
+- `ciFailureRepair: true` passes `--ci-failure-repair`
+  ([ci-failure-repair.md](ci-failure-repair.md)). It requires `publication`,
+  `merge` and `independentReview`.
 - `verificationDependencyMaintenance` requires the verification profile and
   `independentReview`.
+- `repairBudget` (`per-kind` or `shared`) passes `--repair-budget` and
+  requires `verificationRepair`
+  ([repair budgets](verification-repair.md#repair-budgets)). `per-kind`
+  allows one verification repair and one review repair per issue (at most
+  three attempts), `shared` one repair of either kind. Absent, a first
+  installation gets `per-kind` and a later `up` keeps the recorded budget,
+  so an existing installation's generation profile and digest never change
+  silently. To switch an existing installation, add the field and run `up`
+  again: no `openshift down` or reinstallation is needed. The switch is not
+  retroactive: a repair that work already in flight still needs is not
+  derived after it (the work stops safely, `stale`), so switch when no work
+  is in flight.
+- Sizes, waits, quotas and pins keep the installer's defaults when absent.
+  Each requires the feature it refines, and its range is checked before
+  anything runs:
+  - `dependencyOverlaySize` (`1Gi`-`999Gi`, default `2Gi`) and
+    `dependencyOverlayWait` (60-1800 seconds, default 1200) require
+    `dependencyOverlay`. They pass `--dependency-overlay-size` and
+    `--dependency-overlay-wait`.
+  - `dependencyCacheAutoSize` (default `8Gi`) and `dependencyCacheAutoWait`
+    (60-3600, default 1200) require `dependencyCacheAuto`. They pass
+    `--dependency-cache-auto-size` and `--dependency-cache-auto-wait`.
+  - `tektonCICandidatePods` and `tektonCIFetchPods` (1-32, default 1) pass
+    the Tekton CI pod quotas `--tekton-ci-candidate-pods` and
+    `--tekton-ci-fetch-pods`.
+  - `tektonCIRepositories` lists the repositories (lowercase `owner/name`,
+    1-32, the installer's grammar) that get their own Tekton CI Maven cache (`--tekton-ci-repository`, default:
+    `repository`). With `generationToolCalls` it must include `repository`.
+  - `tektonCIPipelinesOperatorUser` passes
+    `--tekton-ci-pipelines-operator-user` for an OpenShift Pipelines operator
+    installed under another service account (default
+    `system:serviceaccount:openshift-operators:openshift-pipelines-operator`).
+  - The Tekton CI fields require `tektonCI`.
+  - `deliveryApprovalTimeoutHours` (1-168, default 24) requires
+    `deliveryApproval` and passes `--delivery-approval-timeout-hours`.
+  - `deliveryImages` (requires `delivery`) and `consoleImages` (requires
+    `flowConsole`) name reviewed image pin files, relative to this file. They
+    pass `--delivery-images` and `--console-images`, and by default the pins
+    beside the image lock are used.
 - The kind evaluation's `--workers` has no field: OpenShift brings its own
   nodes, and the installer refuses `--workers` outside kind.
 
 The file (`spec/openshift-beta.schema.json`) holds no secret. It names the
 kubeconfig, the model upstream document, the model credential file, the Codex
-authentication file and the project manifest by path only. Relative paths
+authentication file, the repository manager credential file and the project
+manifest by path only. Relative paths
 resolve against the file's directory. `install.timeout` uses the installer's
 grammar, seconds or minutes (`20m`). A kubeconfig that references
 certificate, key or token files by relative path is refused: the installer
@@ -233,18 +344,59 @@ exists is never replaced or adopted, so a rerun creates only what is missing.
    name in any namespace, TektonConfig `config`, an operator CSV, or a ready
    Tekton. It then waits for that installation instead. Otherwise it creates
    the Subscription in `openshift-operators` (`operators.pipelines.channel`,
-   `latest` by default) and records on it that no TektonConfig existed
-   before. It then waits, within
+   `latest` by default) with `installPlanApproval: Automatic`, or `Manual`
+   when opted in (see
+   [Operator upgrades](#operator-upgrades-installplan-approval)), and records
+   on it that no TektonConfig existed before. It then waits, within
    `timeouts.operatorSeconds` (900 by default), for the CSV to reach
-   `Succeeded`, for TektonConfig `config` to be `Ready`, and for the Tekton
+   `Succeeded` (with Manual, approving the Subscription's first InstallPlan
+   as described there), for TektonConfig `config` to be `Ready`, and for the Tekton
    CRDs and deployments (`openshift_pipelines_gaps`). A Tekton older than the
    supported minimum is refused, with a hint to change the channel. With
    `operators.pipelines.install: false`, a missing operator is refused instead.
+
+   When TektonConfig `config` does not become `Ready`, the timeout error
+   names the failing components: the conditions of TektonConfig `config`
+   and TektonAddon `addon` that are not `True`, and up to four
+   TektonInstallerSets that are not ready, each with its condition message
+   (for example the admission webhook's refusal). Messages are reduced to
+   printable characters and cut at 300 characters.
+
+   The #1394 deadlock has a specific shape. TektonConfig is not `Ready`, its
+   `pipelineTemplates` addon is on, and a pipelines template
+   TektonInstallerSet (`addon-*-pipelinestemplate-*`) has `Ready` `False`
+   with a refusal (`enable-api-fields` or `denied the request`), not merely
+   "still installing". In that case the error also prints the reviewed
+   TektonConfig patch for a cluster administrator, computed from the
+   TektonConfig's own addon list
+   ([Tekton CI on OpenShift](#tekton-ci-on-openshift)).
+
+   With `install.configureOpenShiftPipelines` and `installerIdentity.mode`
+   `serviceaccount`, the administrator has already opted into that patch.
+   up therefore resolves exactly that deadlock itself, once, before this
+   wait:
+   1. It refuses a Tekton older than the supported minimum first.
+   2. It applies the patch with the bootstrap tier's function, which is
+      refused while the operator's CRDs or deployments are not ready and
+      waits for the reconcile. The bootstrap tier then finds nothing left to
+      patch.
+
+   up never patches early on a fresh installation whose templates are only
+   installing. With `installerIdentity.mode` `kubeconfig`, the installer
+   applies the patch after its own preflights (RuntimeClass, node selector,
+   registry), so up never patches early there. Apply the printed command,
+   then rerun.
 2. **Sandbox runtime** (`operators.sandbox.mode`):
    - `kata`: the sandboxed containers Namespace, OperatorGroup, Subscription
-     and a KataConfig. If a Subscription of the `sandboxed-containers-operator`
+     (`operators.sandbox.installPlanApproval`, `Automatic` by default) and a KataConfig. If a Subscription of the `sandboxed-containers-operator`
      package already exists under any name, up creates none of the first three
-     and only waits for that installation. Then up creates the KataConfig with
+     and only waits for that installation. A sandboxed containers CSV without
+     any Subscription counts as preinstalled: up creates none of the three
+     and waits for a CSV in phase `Succeeded`. A preinstalled CSV in phase
+     `Failed` while no CSV of the package there has succeeded is refused
+     read-only, before the Pipelines step or any other change. The wait
+     applies the same rule if that happens while up waits.
+     Then up creates the KataConfig with
      a `kataConfigPoolSelector` (`operators.sandbox.poolSelector`, a Kubernetes
      LabelSelector; by default `node-role.kubernetes.io/master` and
      `node-role.kubernetes.io/control-plane` `DoesNotExist`). Without a
@@ -265,6 +417,16 @@ exists is never replaced or adopted, so a rerun creates only what is missing.
      condition) that still leaves any node in `waitingToInstall` or
      `failedToInstall` for 120 seconds stops the wait at once, with the
      remedy. This mode requires `install.runtimeClass: kata`.
+
+     The operator's CSV reaches `Succeeded` shortly before its validating
+     webhook serves, so a KataConfig create that the API server refuses
+     because it cannot call the webhook (`failed calling webhook`) is retried
+     for up to 300 seconds; any refusal names the object and shows kubectl's
+     error. On single-node OpenShift (one control-plane node, which the
+     rollout selects), the rollout reboots the only control-plane node and
+     the API server is unreachable for several minutes: up reports the outage
+     and keeps waiting through it within `timeouts.kataSeconds`, instead of
+     failing on the first unreachable read.
 
      The OpenShift sandboxed containers 1.13 KataConfig accepts
      `kataConfigPoolSelector` changing after creation (its admission webhook
@@ -420,17 +582,258 @@ It never deletes:
 - the registry patch;
 - GitHub state.
 
-For a cluster that is already destroyed, `down --forget-state` removes only the
-local state, so that `up` can record the new cluster. It also accepts a state
-directory that holds only the pending CSV record, which an interrupted
-operators-only `down` (no installer record) leaves behind. It refuses a
-directory with anything else in it.
+### Beta cluster rotation
+
+1. Keep the old configuration and installer state until cleanup finishes.
+   Run normal `down` before destroying the cluster when possible. If the
+   cluster is already gone, use the old file with its original `modelBridge`
+   settings on the installer host. Confirm destruction independently first.
+2. Preview the local state and the exact bridge networks to remove, then
+   confirm the same operation without `--plan`.
+
+   ```bash
+   ./install.sh openshift down --config ocp.json --forget-state --plan
+   ./install.sh openshift down --config ocp.json --forget-state
+   ```
+
+3. Check that cleanup succeeded before reusing the name or addresses.
+   Both teardown paths remove the recorded UID from the local Caddy
+   allowlist, keep shared and foreign entries and configured
+   `additionalCIDRs`, and restart the proxy before forgetting local state.
+   If the managed comment is unreadable, both preview and cleanup stop
+   before changing the allowlist or forgetting the UID. Restore the complete
+   comment from a known-good copy before retrying. The prefix must be intact
+   and the JSON must contain the integer `"version": 1`.
+   The header's two phrases are reserved in the environment file: any line
+   that, ignoring case, spaces and punctuation, contains `ai-sdlc-up managed`
+   or `CLUSTER_EGRESS entries (do not edit)` is read as the header. Keep
+   them out of your own comments, or cleanup refuses the file.
+   After a failed restart, rerun cleanup to finish activation. Without `modelBridge`,
+   `--forget-state` only removes local state. A pending CSV record alone
+   from an interrupted operators-only teardown can also be forgotten.
+
+During `up`, `model-bridge-stale-owners` lists other owners that cannot be
+verified through their saved local contexts or whose UIDs differ. An outage
+or missing local record can also cause a warning. Check the UID before using
+the suggested command with that owner's file. Cleanup needs the original
+installer record and never guesses a UID from a name. If the record is lost,
+review the allowlist manually. `up` never prunes another owner.
 
 kubectl and helm always run with the file's kubeconfig and context.
 `tools/openshift_up.py` itself never gets a Secret: it lists the Helm release
 with `helm list` only. Helm still reads its release-storage Secrets internally
 for `list` and `uninstall`; nothing from them is printed. The installer that up
 runs handles its own Secrets as before.
+
+### Upgrading with published pull requests
+
+An upgrade that changes the worker or model mailbox image, the review or
+execution profile, the verification recipe, the authority or the intake
+configuration strands every published pull request of a **running work item**
+that still waits for its merge (the issue's current generation, a passed
+review, no merge and no terminal merge stop): the merge controller can no
+longer merge it, records it stranded and, after a 30-minute settle period,
+closes it with a comment; the intake then delivers the issue again as a new
+generation (a new model run; see
+[stranded publications](merge-controller.md#stranded-publications)). Other open
+pull requests on publication branches are out of the merge controller's
+reach, and an upgrade changes nothing for them (issue #1674).
+
+With `install.merge` on, `up` over an existing installation, before any
+change:
+
+1. lists the open pull requests of `install.repository` on publication
+   branches (`ai-sdlc/issue-N-…`) with the operator's `gh` credential,
+   read-only;
+2. asks the running release manager which of them it would strand. This
+   happens only after `up` has proven that the cluster is the one the
+   installer state records, and before any change. `up` runs the release
+   manager's read-only subcommand
+   `/component inspect-stranding-candidates OWNER/REPO` in its container with
+   `kubectl exec`, using the credential `up` itself runs with: the operator
+   credential when `operatorCredential` is set, otherwise the configured
+   administrator kubeconfig. Either must allow `pods/exec` in the runtime
+   namespace. The subcommand runs the store's own selection
+   (`store.InspectStrandingCandidates`, built from the same SQL as the
+   stranding journal) as the release manager's database role, in a read-only
+   transaction, and prints only counts and pull request numbers. The
+   database credential stays in the pod. `up` reads no Secret, creates no
+   object and never echoes the exec's output on failure;
+3. splits the list into three groups:
+   - **candidates**: publications of running work items. `up` refuses while
+     any is open, unless you pass `--accept-stranding`. A publication whose
+     merge request is still queued or claimed counts too: if that request
+     lapses with nothing sent (the upgrade's own release manager restart
+     drops its claim), the merge loop selects the publication again and the
+     configuration change strands it;
+   - **superseding**: retried publications that the release manager closes
+     whatever the upgrade
+     ([retried publications](merge-controller.md#retried-publications));
+     reported only;
+   - **orphaned publications, not affected by this upgrade**: everything else
+     (a closed issue, withdrawn work, an older generation of the issue, a
+     terminal merge stop). These are reported as a warning and never block.
+     See [orphaned publication pull requests](merge-controller.md#orphaned-publication-pull-requests)
+     for the cleanup.
+
+```text
+Published ai-sdlc pull requests of running work items are still waiting for their merge in OWNER/REPO: #7 (issue #5). ...
+or rerun with --accept-stranding to proceed (...). Also: orphaned publications, not affected by this upgrade, are open in OWNER/REPO: #98 (issue #95) ... Nothing was changed
+```
+
+Merge or close the candidates first, or acknowledge with
+`--accept-stranding`. `up` then proceeds and reports every group in
+`strandedPublications` (`candidates`, `superseding`, `orphaned`, `source`)
+and as a warning. A rerun that changes neither images nor configuration
+strands nothing, but `up` cannot tell that in advance, so it still asks for
+the acknowledgement when candidates exist.
+
+**Which pods are executed.** `up` runs the subcommand only in a ready,
+running pod that is not terminating and carries the annotation
+`ai-sdlc.os-santiago.dev/stranding-inspection: "v1"`. An older release
+manager image ignores arguments and would start a second release manager
+instead of answering. The annotation comes from the chart, not from the
+image: a chart from this release deployed with older release-manager image
+digests (an operator override of the image pins) carries the annotation
+although the image lacks the subcommand. Do not pin the release-manager
+image to a release older than the chart.
+
+The client gives the exec 45 seconds. If it times out, `up` falls back (see
+below), but the process in the container may run a little longer: it stops
+on its own 20-second deadline (a 10-second bound on its read-only
+transaction) and changes nothing.
+
+**Fallback.** If the release manager cannot answer, `up` cannot tell an
+orphan from a candidate. This happens when no release manager pod is ready,
+when the installed release predates the inspection (no annotation; the first
+upgrade from such a release), when the exec is refused or times out, when
+the report is malformed, or when `operatorCredential` is configured but not
+bootstrapped yet (the refusal then comes before the bootstrap). In that case
+`up` treats every open publication pull request as a candidate, as before
+#1674. It names the reason in `strandedPublications.fallback`
+(`source: fallback`) and in the refusal. Close the orphans by hand, or pass
+`--accept-stranding` once. If the GitHub list cannot be read, `up` warns and
+proceeds (the installer itself needs the same `gh` credential for merge). A
+first install has nothing to strand and is never checked.
+
+### Operator upgrades (InstallPlan approval)
+
+In #1394, OLM upgraded OpenShift Pipelines from 1.24.4 to 1.25.0 on its own.
+The 1.25 console pipeline templates use resolver params, which the reviewed
+`enable-api-fields: stable` refuses. TektonConfig never became `Ready`, and
+every later `up` timed out. The reviewed TektonConfig patch now turns that
+addon off ([Tekton CI on OpenShift](#tekton-ci-on-openshift)), which fixes
+the main cause whatever the approval mode.
+
+The Subscriptions up creates (OpenShift Pipelines, and sandboxed containers
+with `operators.sandbox.mode: kata`) keep `installPlanApproval: Automatic` by
+default.
+
+- `operators.pipelines.installPlanApproval` and
+  `operators.sandbox.installPlanApproval` (kata only) select `Automatic` (the
+  default) or `Manual`.
+- `operators.pipelines.startingCSV` and `operators.sandbox.startingCSV`
+  (optional) set the Subscription's `spec.startingCSV`, the reviewed CSV
+  to install first, such as `openshift-pipelines-operator-rh.v1.24.4`.
+
+**Manual approval is namespace-wide.** OLM generates every InstallPlan of a
+namespace as Manual while any Subscription there is Manual. The Pipelines
+Subscription lives in `openshift-operators`, the namespace of every globally
+installed operator. Manual there means that every other operator in that
+namespace, and any added later, also waits for an administrator to approve
+its installs and upgrades, including operators ai-sdlc does not own. `plan`
+states this under `namespaceWideEffect` when Manual is chosen. `up` prints a
+`WARNING` and reports it as `warning` for the Pipelines Subscription, and for
+the sandboxed containers Subscription when other Subscriptions share its
+namespace.
+
+The recommended protection against unreviewed vendor upgrades on a shared
+namespace is:
+
+- a pinned channel (`operators.pipelines.channel`, such as
+  `pipelines-1.24`, instead of `latest`);
+- `startingCSV`;
+- monitoring with `./install.sh openshift status`, which reports
+  `installedCSV`, `installPlanApproval`, pending InstallPlans and
+  `tektonConfig`.
+
+Choose Manual only with the caveat above, for example on a cluster dedicated
+to ai-sdlc.
+
+With Manual:
+
+- **What up approves.** For a Subscription up created (owned, of the
+  expected package), with `Manual` approval and no installed CSV yet, up
+  approves exactly one InstallPlan: the one that the Subscription's
+  `status.installPlanRef` names. It approves it only if the plan's
+  `spec.clusterServiceVersionNames` is exactly the expected CSV. The
+  expected CSV is `startingCSV` when set, otherwise `status.currentCSV`, the
+  channel head that OLM resolved at install time.
+  - In a shared namespace, one InstallPlan can also carry other
+    Subscriptions' CSVs. up then refuses, approves no InstallPlan, and
+    prints the commands to review and approve the plan yourself.
+  - The approval is a JSON patch that first tests the plan's CSV list and
+    `approved: false`. If OLM has not resolved `currentCSV` yet, up reads
+    again on the next poll, within `timeouts.operatorSeconds`. The API server
+    reports a failed test only as a generic 422 ("the server rejected our
+    request due to an error in our request"), so after any refused approval
+    up re-reads the plan. If the re-read finds the plan approved with the
+    expected CSV list — the patch landed and only its answer was lost — up
+    records the approval as its own. If the plan is gone or carries another
+    CSV list, up reads again on the next poll. Otherwise up stops with the
+    sanitized error.
+- **What up never approves.** Once a CSV is installed, a new InstallPlan is
+  an upgrade. up never approves it, and never approves anything for a
+  Subscription it did not create. `up` reports a waiting upgrade as
+  `upgradePending` (with a notice on standard error). `status` reports it
+  under `operators.*.upgradePending` (or `installPending` before the first
+  install), with `installPlanApproval` and `startingCSV`.
+- **Changing the mode.** An owned Subscription follows an explicitly
+  configured `installPlanApproval`, also with `operators.pipelines.install:
+  false`. When the configured value differs, up
+  changes the Subscription with a merge patch of `spec.installPlanApproval`
+  only, which installs and removes nothing, and reports the change. Without
+  the key, an existing Subscription keeps its approval. A Subscription up
+  did not create is never changed. When up switches an owned Subscription
+  from Manual to Automatic before its first install, OLM leaves the first
+  InstallPlan it generated as Manual unapproved. So up approves that one
+  plan with the same guards (owned, expected package, exactly the expected
+  CSV, tested JSON patch). If that run is interrupted before the approval,
+  the Subscription is already Automatic and a later up does not approve the
+  plan. The same applies when another Subscription of the namespace is
+  Manual, so that OLM generates the plan as Manual. In both cases, the
+  timeout of `up`'s operator wait names the plan, explains why, and gives
+  the approve command. Rerunning with `installPlanApproval: Manual` lets up
+  approve exactly the expected CSV.
+
+With Tekton CI, `status` also reports `tektonConfig`: `ready`, the
+`pipelineTemplates` addon parameter and, when TektonConfig is not ready, the
+failing components and `templatesBlocking`. `tektonConfig` itself does not
+change `ready`: a TektonConfig that is not `Ready` blocks the next `up`, not
+running PipelineRuns. In the #1394 deadlock, though, `status` (read as the
+administrator) finds the
+`configuration TektonConfig config addon (pipelineTemplates)` gap. That gap
+makes `tektonCI.ready`, and so `ready`, `false`, and reports
+`hardenedConfiguration` `false` until the patch is applied.
+
+To review and approve an upgrade under Manual approval:
+
+```bash
+oc get subscriptions.operators.coreos.com -A -o wide       # STATE UpgradePending
+oc -n openshift-operators get installplans.operators.coreos.com
+oc -n openshift-operators get installplan.operators.coreos.com INSTALL_PLAN -o yaml
+# Check spec.clusterServiceVersionNames (every CSV the plan installs, possibly
+# other operators' too), and read the release notes against the reviewed
+# configuration (runtime/k8s/deploy/tekton-ci/configuration.json).
+oc -n openshift-operators patch installplan.operators.coreos.com INSTALL_PLAN \
+  --type merge -p '{"spec":{"approved":true}}'
+```
+
+Then rerun `./install.sh openshift up --config FILE`. While the
+Subscription's `status.currentCSV` differs from `installedCSV` and the plan it
+refers to is approved, up keeps waiting until `installedCSV` is the new CSV
+and that CSV is `Succeeded`, and refuses an InstallPlan in phase `Failed`.
+It then waits for TektonConfig `config` to be `Ready`.
 
 ## What OpenShift changes
 
@@ -569,7 +972,8 @@ level.
 
 ## The profile
 
-Set `openshift.enabled: true` in the chart values. Then:
+Set `openshift.enabled: true` in the chart values. The installer does so with the
+OpenShift platform values overlay, `runtime/k8s/deploy/local/platforms/openshift.yaml`. Then:
 
 - The chart binds the `system:openshift:scc:nonroot-v2` ClusterRole, which
   grants nothing else, to two kinds of subject:
@@ -709,12 +1113,13 @@ refuses to switch back to `ai-sdlc-offline` implicitly). An
 `runtimeClass` instead, so `./install.sh local --config FILE --platform
 openshift --kubeconfig ... --context ...` keeps it on every run; the file
 leaves out `platform`, which accepts only `kind` and `konflux`, and a
-conflicting `--runtime-class` is refused. It renders the chart with
-`openshift.enabled=true`.
+conflicting `--runtime-class` is refused. It renders the chart with the
+OpenShift platform values overlay (`runtime/k8s/deploy/local/platforms/openshift.yaml`).
 
 The model endpoint must be reachable from the cluster's pods, either at a
 literal private address or over HTTPS on a public DNS name on 443
-([two endpoint forms](model-gateway-adapters.md#two-endpoint-forms)). On
+([two endpoint forms](model-gateway-adapters.md#two-endpoint-forms); a team's
+own endpoint: [Bring your own model endpoint](bring-your-own-model.md)). On
 OpenShift Local with user-mode networking, pods reach the host's addresses
 through the VM's network proxy, and the host sees the connection as coming
 from its own address. For a cluster on the internet that should use the
@@ -739,7 +1144,7 @@ yet: it is covered by unit tests only.
 | Mode | Images | Push | Pull | TLS |
 |---|---|---|---|---|
 | `zot` (default) | `registry.ai-sdlc-delivery.svc.cluster.local:5000/<module>` | the generated `ai-sdlc-registry-push` Secret ([production-delivery.md](production-delivery.md)) | anonymous | plain HTTP, as before |
-| `internal` | `image-registry.openshift-image-registry.svc:5000/<delivery namespace>/<module>` | the dedicated `ai-sdlc-delivery-pusher` ServiceAccount in `ai-sdlc-ci`, which the chart creates. RoleBinding `ai-sdlc-delivery-image-builder` grants it `system:image-builder` in the delivery namespace. Only the push step of the push Task mounts its token | RoleBinding `ai-sdlc-delivery-image-puller` grants `system:image-puller` to `system:serviceaccounts:<delivery namespace>` and to the delivery controller | verified against the namespace's `openshift-service-ca.crt` |
+| `internal` | `image-registry.openshift-image-registry.svc:5000/<delivery namespace>/<module>` | the dedicated `ai-sdlc-delivery-pusher` ServiceAccount in `ai-sdlc-ci`, which the chart creates. RoleBinding `ai-sdlc-delivery-image-builder` grants it `system:image-builder` in the delivery namespace. Only the push and attach steps of the push Task mount its token | RoleBinding `ai-sdlc-delivery-image-puller` grants `system:image-puller` to `system:serviceaccounts:<delivery namespace>` and to the delivery controller | verified against the namespace's `openshift-service-ca.crt` |
 | `external` | `<host[:port][/path]>/<module>` | a `kubernetes.io/dockerconfigjson` Secret that the operator creates in `ai-sdlc-ci`, named with `--delivery-registry-push-secret` | the operator's pull configuration in production | verified against the public roots, unless `--delivery-registry-insecure` is given (this requires an explicit port) |
 
 Chart values (with `openshift.enabled: true`). The project manifest's
@@ -813,9 +1218,20 @@ kubectl -n ai-sdlc-ci annotate secret ai-sdlc-delivery-pusher-token \
 kubectl -n ai-sdlc-ci label secret ai-sdlc-delivery-pusher-token app.kubernetes.io/managed-by=Helm
 ```
 
-Only the push step mounts the token. crane's docker config, which holds the
-token after login, lives on a memory-backed emptyDir that only the push step
-mounts, so the token never reaches the node's disk.
+Only the push step and the attach step, which pushes the image's SBOM as a
+referrer ([Delivery SBOM](tekton-ci.md#delivery-sbom)), mount the token. Each
+logs its client (crane, oras) in with it on standard input. The docker config
+that holds the token after login lives on a memory-backed emptyDir that only
+those two steps mount, so the token never reaches the node's disk. The sbom
+step between them mounts no credential.
+
+The integrated registry has no referrers API and refuses the referrers
+index oras writes, because that index has no platform on its entry. In
+this mode the attach step therefore pushes the SBOM referrer alone and
+writes the `sha256-<image hex>` index itself, with the image's platform on
+the entry. The ImageStream of each module shows that tag next to
+`<commit>`. See
+[SBOM on the OpenShift integrated registry](tekton-ci.md#sbom-on-the-openshift-integrated-registry).
 
 To rotate the token, delete the Secret and run `helm upgrade` again (the
 installer's `local` or `openshift up` does this; on a chart that predates
@@ -893,7 +1309,22 @@ is not the case today.
 - **Wired into the Tekton CI install.** For the CI catalog,
   `delivery_registry.catalog()` (with `push_task()` and `network_policy()`)
   builds the mode's `oci-image-append` Task: registry prefix, the pusher
-  token or the external Secret mounted only into the push step, and TLS. It
+  token or the external Secret mounted only into the push and attach steps,
+  and TLS (oras verifies it too; an explicitly insecure external registry
+  gets HTTPS without verification, and plain HTTP only when an anonymous
+  probe of the image, made before any credential is used, fails with both
+  the pinned oras's ordinary error status (1) and exactly its transport
+  mismatch for the selected endpoint: an HTTP error, whatever its body says,
+  a timeout or signal status even with that text, or a refused connection
+  keeps HTTPS). `push_task()` decides credential isolation and the registry
+  clients on the rewritten Task, not on its input: only the push and attach
+  steps may mount the credential volume and the generated docker config, at
+  the reviewed paths (no step template, other step, sidecar, workspace or
+  second Secret volume reaches them), and every crane and oras call must be
+  one of the reviewed calls, with no flag that turns TLS verification off
+  in a verified mode. The generated lines that carry the registry host and
+  path are data, never read as a call or a flag, so a registry such as
+  `oras.example.org/team` or `registry.example.org/insecure` is accepted. It
   also builds the `ai-sdlc-ci-registry` egress: DNS plus the integrated
   registry pods, or the external networks. The Tekton CI install applies this
   rewrite when it receives an `internal` or `external` selection
@@ -972,7 +1403,7 @@ cover them.
   --runtime-class kata --tekton-ci \
   [--tekton-ci-node-selector KEY=VALUE] [--tekton-ci-pipelines-operator-user USER] \
   [--admin-group NAME] [--configure-openshift-pipelines] \
-  [--vulnerability-intake --vulnerability-intake-login BOT]
+  [--vulnerability-intake --vulnerability-intake-login BOT [--vulnerability-intake-policy POLICY.json]]
 ```
 
 On OpenShift:
@@ -1032,7 +1463,21 @@ things in `openshift-pipelines`:
 
 - the `resolvers-feature-flags` ConfigMap sets `enable-bundles-resolver`,
   `enable-cluster-resolver`, `enable-git-resolver`, `enable-http-resolver` and
-  `enable-hub-resolver` to `false`.
+  `enable-hub-resolver` to `false`;
+- the console pipeline templates addon does not block TektonConfig
+  `config`. ai-sdlc does not use the OpenShift console pipeline templates.
+  From OpenShift Pipelines 1.25 they use resolver params, which
+  `enable-api-fields: stable` refuses. With the addon on, TektonConfig then
+  never becomes `Ready` (#1394). The gap
+  `configuration TektonConfig config addon (pipelineTemplates)` is named
+  only in that case: `pipelineTemplates` is not `false`, TektonConfig is not
+  `Ready`, and a pipelines template TektonInstallerSet is refused. An
+  installation whose templates install (1.24) keeps its readiness and its
+  preflight, and `openshift up status` reports the addon parameter for
+  information only. TektonInstallerSets are read on a best-effort basis: the
+  installer service account, which holds only `get` on TektonConfig, cannot
+  list them and so never sees the gap. `up` handles it as the
+  administrator (step 1).
 
 The administrator sets these through the operator's `TektonConfig`. The
 preflight names every gap it finds and changes nothing. When the gaps are in
@@ -1041,12 +1486,47 @@ them. `plan` prints the same command under
 `openshiftPrerequisites.pipelinesOperator.tektonConfigCommand`. It is a merge
 patch of `spec.pipeline.options.configMaps` (the field exists from OpenShift
 Pipelines 1.11; the version check above requires Tekton v0.65, about 1.17,
-as the supported minimum) that sets exactly the keys above:
+as the supported minimum) that sets exactly the keys above, and of
+`spec.addon.params`:
 
 ```bash
 oc --kubeconfig KUBECONFIG --context CONTEXT patch tektonconfig.operator.tekton.dev config --type merge \
-  -p '{"spec":{"pipeline":{"options":{"configMaps":{"feature-flags":{"data":{...}},"resolvers-feature-flags":{"data":{...}}}}}}}'
+  -p '{"spec":{"addon":{"params":[...,{"name":"pipelineTemplates","value":"false"}]},"pipeline":{"options":{"configMaps":{"feature-flags":{"data":{...}},"resolvers-feature-flags":{"data":{...}}}}}}}'
 ```
+
+The patch changes only `pipelineTemplates`. `spec.addon.params` is a list
+of name/value pairs, and a JSON merge patch replaces a list wholesale. So
+the list is computed by read-modify-write
+(`tekton_ci_install.openshift_addon_params`): the TektonConfig's current
+list, with `pipelineTemplates` set to `false` (or appended), and every other
+entry kept exactly as it is. A release's own parameters stay valid that way,
+such as `clusterTasks` on OpenShift Pipelines 1.17, whose webhook refuses
+unknown names.
+
+When the TektonConfig has no `addon.params`, or cannot be read (offline in
+`plan`, for example), the list is the single entry
+`{"name":"pipelineTemplates","value":"false"}`, and the operator defaults
+the rest. The preflight's printed command, the configure step and up's
+early patch all compute the list from the live TektonConfig.
+
+- **After an addon patch,** the configure step also waits, within its
+  reconcile checks, for TektonConfig to report `Ready`. The `pipelineTemplates`
+  gap clears as soon as `spec` holds `false`, while readiness is the
+  operator's observed status. The step reports the result as
+  `tektonConfigReady` rather than claiming it. `openshift up`'s readiness
+  wait and `status` verify it afterwards.
+- **The configure step and up's early patch** carry the read's
+  `metadata.resourceVersion` in the merge patch. If the TektonConfig changes
+  between the read and the patch, the API server refuses with 409 Conflict,
+  and the step fails without changing anything; rerun it.
+- **The printed administrator command** embeds the addon list as read when
+  it was printed, without a `resourceVersion`. Print it again if the
+  TektonConfig changed since.
+- **The offline `plan` command** (`tektonConfigCommand`) cannot read the
+  TektonConfig, so it writes the single `pipelineTemplates` entry. Applied
+  to a TektonConfig with customized addon values, this resets them to the
+  operator defaults. Prefer the preflight's printed command, or
+  `--configure-openshift-pipelines`.
 
 The printed command carries the installation's `--kubeconfig` and
 `--context` values (placeholders where they are unknown).
@@ -1059,7 +1539,9 @@ The printed command carries the installation's `--kubeconfig` and
 - credential initialization is disabled, so git and registry credentials
   from ServiceAccount-annotated Secrets are no longer mounted;
 - the root filesystem of every TaskRun container is read-only, which breaks
-  tasks that write outside their volumes.
+  tasks that write outside their volumes;
+- the OpenShift console pipeline templates addon is turned off
+  (`pipelineTemplates: false`); every other addon param is kept.
 
 Apply it only on a cluster dedicated to ai-sdlc, such as the disposable beta
 cluster. The printed patch, the `plan` output (`tektonConfigWarning`) and the
@@ -1104,8 +1586,12 @@ suspended. Unsuspend it with `kubectl patch` once the Secrets exist; a later
 `local` keeps whatever suspend value it finds. The API addresses are read only
 at install time: if the control plane's addresses change, run `local` again
 to refresh the egress policy. Triage stays
-rule-based: model triage and policy documents remain options of the render
-command. The operator still creates the `vulnerability-intake-github-read`
+rule-based: model triage remains an option of the render command. The issue
+policy is the default one with the login, or the
+`ai-sdlc.vulnerability-intake-policy/v1` file of
+`--vulnerability-intake-policy` (`install.vulnerabilityIntake.policy` in an up
+configuration, relative to that file). It is validated before any change, and
+its `intakeLogin` must be unset or equal the login. The operator still creates the `vulnerability-intake-github-read`
 and `vulnerability-intake-issues` Secrets
 ([vulnerability-intake.md](../architecture/vulnerability-intake.md)). The
 installer never creates or reads them.
@@ -1394,7 +1880,10 @@ tokens. If the administrator's credential expires during the run, refreshes
 fail with a warning on stderr (without the token) and the current token
 stays valid until its own expiry. A run therefore outlives the
 administrator credential by at most one installer token, and up still needs
-a valid administrator credential when it starts.
+a valid administrator credential when it starts. The
+[operator credential](openshift-operator-credential.md) provides one that
+does not expire between runs: a dedicated service account whose bounded
+token up renews before it acts.
 
 Before the installer, up checks with `kubectl auth can-i` as the service
 account that each of its bindings is in effect: the ClusterRole, the
@@ -1587,7 +2076,8 @@ and `pods/exec`) and act as an identity no guard matches.
   `ai-sdlc-executors/execution-controller`, `ai-sdlc-reviewers/review-controller`,
   `ai-sdlc-verifiers/ai-sdlc-ci-cache-sealer`,
   `ai-sdlc-verifiers/ai-sdlc-ci-overlay-sealer`,
-  `ai-sdlc-verifiers/verification-controller`, and
+  `ai-sdlc-verifiers/verification-controller`,
+  `ai-sdlc-verifiers/execution-format` (with `verification.format`), and
   `ai-sdlc-delivery-controller` in production), and the vulnerability
   intake's `ai-sdlc-vuln-intake/vulnerability-intake-scheduler`, which
   `install.vulnerabilityIntake` applies outside the chart. Production's
@@ -1694,6 +2184,7 @@ delete such a policy, because policies never apply to policy objects.
 | installation namespaces and production (ClusterRole `ai-sdlc-installer-namespaced`) | `ai-sdlc.os-santiago.dev` | `flowconsoles` | get | `ai-sdlc` | the flow console viewer Role grants it (a virtual resource) |
 | ai-sdlc-runtime (Role `ai-sdlc-installer-local`) | `core` | `secrets` | get, list, create, update, delete | all | Helm's release storage (named per revision), the credentials the installer creates and the database role Secrets it reads on upgrade; no watch |
 | ai-sdlc-runtime (Role `ai-sdlc-installer-local`) | `core` | `secrets` | patch | `ai-sdlc-codex-auth`, `ai-sdlc-model-upstream-credential` | the model credentials it refreshes |
+| ai-sdlc-runtime (Role `ai-sdlc-installer-local`) | `core` | `pods/portforward` | create, get | `ai-sdlc-postgres-0` | the repository rotation's maintenance database forward (#1686): its migrator inspects quiescence, records the connection, disconnects the departing repository and inspects the binding through it; repository allowlist (#1757) inspects and records allowlist revisions through it, and the installer's delivery gate (#1757 S3) inspects the allowlist through it |
 | ai-sdlc-ci (Role `ai-sdlc-installer-local`) | `core` | `secrets` | create | all | the external repository manager credential and the chart's pusher token Secret |
 | ai-sdlc-ci (Role `ai-sdlc-installer-local`) | `core` | `secrets` | get, update, patch, delete | `ai-sdlc-repository-manager-credential`, `ai-sdlc-delivery-pusher-token` | only these Secrets (Helm upgrades and removes the token Secret; the production role reads it) |
 | ai-sdlc-ci (Role `ai-sdlc-installer-local`) | `core` | `serviceaccounts/token` | create | `ai-sdlc-delivery-pusher` | the production role's short-lived push token for the base image |
@@ -1794,6 +2285,35 @@ With `ai_sdlc_production_exposure: route`:
 
 The default, `nodeport`, renders the module manifests byte for byte as
 before.
+
+The role deploys quarkus-super-heroes' modules by default. `./install.sh
+openshift up` selects another repository's modules with three `production`
+fields, set together ([another repository](production-delivery.md#another-repository)):
+
+```json
+"production": {
+  "exposure": "route", "appsDomain": "apps.beta.example.net",
+  "linkModule": "otel-example-quarkus",
+  "repository": "os-santiago/otel-example-quarkus",
+  "catalog": "runtime/k8s/deploy/tekton-ci/projects/otel-example-quarkus.json",
+  "modules": [{"name": "otel-example-quarkus", "path": ".", "port": 8080,
+               "smoke": "/api/users", "page": ""}],
+  "bootstrap": {}
+}
+```
+
+up checks them before any change and passes them as
+`ai_sdlc_production_repository`, `ai_sdlc_production_project` and
+`ai_sdlc_production_modules` (it prints them among the role's variables).
+`catalog` must be a committed catalog of `repository`, and each module's
+`path` (default its `name`; `"."` for a root module) one of its `supported`
+modules. A module takes `name` (its Route, Service, Deployment and image),
+`port`, `smoke` (its API path), optionally `page` (a path whose answer
+contains `<html`, default `/`, empty for none) and, with `nodeport` exposure
+only, `nodePort`. These modules have no database: up's installer identity
+reads only the default modules' database Secrets. The project manifest's
+delivery module must use the same name (and `path`), so up predicts the
+console link for it.
 
 With the default platform, `kind`, the rest of the role is unchanged: it
 maps the zot registry on the production node's containerd, builds the base
@@ -1902,8 +2422,8 @@ production namespace, and its token Secret. The role checks, in order:
     by digest. Its entrypoint runs `initdb` as an arbitrary UID through
     `nss_wrapper`, with the temporary passwd file in the `/tmp` emptyDir, so
     no custom SCC is needed. The kind image (Alpine) has no `nss_wrapper`
-    and needs UID 70. The Debian image keeps the same environment, probes
-    and emptyDir mounts. `registry.redhat.io/rhel9/postgresql-16` would also
+    and needs UID 70. The Debian image keeps the same environment, probes,
+    data claim and emptyDir mounts. `registry.redhat.io/rhel9/postgresql-16` would also
     support arbitrary UIDs. It was not chosen because it needs a pull secret
     and different variable names and data paths, and its read-only
     root-filesystem behaviour is unverified.
@@ -2058,7 +2578,7 @@ through a Route. The console has no login of its own, so it is exposed only
 behind the OpenShift `oauth-proxy` sidecar. There is no unauthenticated
 variant.
 
-The administrator prepares, once:
+Prepared once, before the chart's console pod starts:
 
 - an OpenShift group for the console's users, for example `oc adm groups
   new ai-sdlc-console alice bob`;
@@ -2071,6 +2591,12 @@ The administrator prepares, once:
 
 - the oauth-proxy image pinned by digest, for example the cluster's own:
   `oc get istag -n openshift oauth-proxy:v4.4 -o jsonpath='{.image.dockerImageReference}'`.
+
+With `./install.sh openshift up`, up prepares the group and the Secret
+([what up prepares](#what-up-prepares)), so only the image remains for you.
+With the chart alone, or with `./install.sh local --console-route`, the
+administrator creates both with the commands above: the installer and the
+chart only reference them by name.
 
 Chart values:
 
@@ -2085,7 +2611,7 @@ console:
     proxyImage: registry.redhat.io/openshift4/ose-oauth-proxy@sha256:<digest>
     # host: console.apps.beta.example.net   # empty: router-assigned
     # apiServerCIDRs: [10.0.0.10/32]         # API endpoint IPs; empty: candidate.apiServerCIDRs
-    oauthCIDRs: [203.0.113.10/32]            # router addresses the OAuth route host reaches
+    oauthCIDRs: [198.51.100.101/32]          # addresses the OAuth host resolves to INSIDE the cluster
     # cookieExpireHours: 8                   # 1 to 24
 ```
 
@@ -2138,11 +2664,10 @@ What the chart renders:
   read-only commands:
   - **API server:** the `kubernetes` endpoints in `default`:
     `oc get endpointslices -n default -l kubernetes.io/service-name=kubernetes -o jsonpath='{.items[*].endpoints[*].addresses[*]}'`.
-  - **OAuth route host:** the router's addresses as the proxy reaches them.
-    On a cloud cluster, these are the ingress load balancer's IPs: resolve
-    the host from `oc get route oauth-openshift -n openshift-authentication
-    -o jsonpath='{.spec.host}'`. With host-network routers, they are the
-    router nodes' addresses.
+  - **OAuth host:** the addresses the OAuth host resolves to **from inside
+    the cluster**, which are the addresses the proxy connects to. Do not
+    resolve it from your workstation. See
+    [OAuth host addresses](#oauth-host-addresses).
 
   Cloud load balancer IPs can change. Recheck them after cluster changes:
   when they are wrong, logins fail, closed, at the token exchange.
@@ -2151,6 +2676,168 @@ What the chart renders:
   without a cookie Secret name, without OAuth or API networks, with a `/0`
   network, or with a proxy port that collides with the console or a
   component.
+
+### What up prepares
+
+Without the cookie Secret, the console pod stays in `ContainerCreating`
+(`MountVolume.SetUp failed for volume "proxy-cookie": secret
+"ai-sdlc-flow-console-proxy" not found`), and Helm fails only after its whole
+`--timeout` (#1351). With `console.route`, up therefore handles both
+prerequisites as the administrator tier (the configured administrator, or
+the [operator credential](openshift-operator-credential.md)):
+
+1. **Preflight**, read-only, before any change and so before the operators
+   and the Helm wait. up checks whether the Secret
+   (`console.route.cookieSecret`, default `ai-sdlc-flow-console-proxy`)
+   exists in `ai-sdlc-runtime` by name only. It uses kubectl's server-side
+   table (`get secret NAME --no-headers`, without `-o`), whose rows hold the
+   name, type, key count and age, never the data. It also checks whether
+   `console.route.group` exists. For each absent one, up checks
+   `kubectl auth can-i create` for the administrator identity.
+2. **Creation**, after the bootstrap tier prepared `ai-sdlc-runtime` and
+   before the installer. With `installerIdentity.mode: kubeconfig`, this step
+   creates the namespace itself, exactly as the bootstrap tier does. The
+   absent Secret gets one key, `session_secret`: 16 random bytes as 32 hex
+   characters (as `openssl rand -hex 16`), generated in-process with
+   Python's `secrets` module. The manifest goes to
+   `kubectl create -f -` on stdin, so the value is never in a command line, a
+   file, a log or the report, and up never reads it back. The absent group is
+   created with no members, or with `console.route.members` (1 to 32 user
+   names). The report then says how to add users:
+   `oc adm groups add-users ai-sdlc-console alice`.
+
+An existing Secret or group is never replaced, changed or read: replacing
+the Secret would sign every user out. up uses `create`, never `apply`, so an
+object that appeared after the preflight is reported `present`. The report
+(`consoleRoutePrerequisites`) names each object with `created` or `present`
+only. An existing group that misses some `console.route.members` stays as
+it is, and the report lists those users. Both objects carry up's ownership
+markers: `down` removes the group up created (it is listed with up's owned
+Groups), never a group up did not create. `down` deletes the
+`ai-sdlc-runtime` namespace, and with it any cookie Secret in it, including
+one an administrator created by hand; the next up creates a new one, which
+signs every user out. The exception is an up that created the Secret and
+then failed before the installer wrote its ownership record: without that
+record `down` deletes no namespace, so `ai-sdlc-runtime` and the Secret
+stay. No manual step is needed. The namespace carries up's prepared
+markers, so the next up accepts it, finds the Secret and reuses it
+unchanged (`present`), and the installer then records the installation.
+
+A console group equal to `admins.group` (with `install.tektonCI`) is the
+administrator Group that the admin-group step creates or adopts; this step
+neither creates nor refuses it, even with `console.route.prepare: false`.
+
+When up cannot prepare one, it stops in the preflight with a named reason
+and the one-time command to run. On a fresh cluster, where
+`ai-sdlc-runtime` does not exist yet, the command first creates that
+namespace exactly as up's bootstrap tier would, with up's markers (a
+namespace created by hand without them is refused as a foreign
+installation), and then the Secret:
+
+- `console-route-prerequisite-missing: cookie-secret`: the Secret is absent
+  and `console.route.prepare` is `false`, the administrator identity may not
+  create Secrets in `ai-sdlc-runtime` (or, in kubeconfig mode, the
+  namespace), or the existence check itself failed;
+- `console-route-prerequisite-missing: group`: the group is absent and
+  `console.route.prepare` is `false`, or the identity may not create groups.
+
+`console.route.prepare: false` makes up check only: it never creates either
+object. `console.route.members` then is refused, and so is a
+`console.route.group` equal to `admins.group` with members (that group's
+members are `admins.users`, every one a Tekton CI administrator).
+`./install.sh openshift status` reports both prerequisites
+(`consoleRoutePrerequisites`, with `problems`), and an absent one makes the
+installation not ready. `--plan` lists the step as
+`console-route-prerequisites`.
+
+### OAuth host addresses
+
+After the browser comes back from the OAuth server, oauth-proxy redeems the
+code with a POST to the token endpoint that the API server advertises,
+`https://oauth-openshift.apps.<domain>/oauth/token`. The proxy resolves that
+name with the cluster's DNS, and the console NetworkPolicy admits the
+connection only when the address it gets is inside `oauthCIDRs`.
+
+Many clusters use **split-horizon DNS**: inside the cluster `*.apps.<domain>`
+resolves to an internal ingress VIP, and outside it resolves to a public load
+balancer. On the beta cluster, the address the workstation resolved was not
+the internal VIP that pods resolved. With only the workstation's address in
+`oauthCIDRs`, the redemption timed out:
+
+```
+oauthproxy.go:688: error redeeming code (...): Post "https://oauth-openshift.apps.<domain>/oauth/token": context deadline exceeded
+```
+
+The user saw **504 Gateway Time-out** after logging in (#1315).
+
+Find the in-cluster addresses with a one-shot pod. Run it as a cluster
+administrator, against the cluster up installs (add the configuration's
+`--kubeconfig FILE --context NAME` to each `oc` command, as up's remedy
+does), in a namespace where you may create pods, such as `ai-sdlc-netcheck`,
+which up prepares for its installer service account:
+
+```bash
+host=$(oc get --raw /.well-known/oauth-authorization-server \
+  | python3 -c 'import json,sys,urllib.parse; print(urllib.parse.urlsplit(json.load(sys.stdin)["token_endpoint"]).hostname)')
+oc run oauth-resolve -n ai-sdlc-netcheck --rm -i --restart=Never \
+  --annotations=openshift.io/required-scc=restricted-v2 \
+  --image=registry.access.redhat.com/ubi9/ubi-minimal@sha256:969c614c9128a36df6652a1b2a4e8cd20f3bb8ee0e95b4a2942389d374e82d74 \
+  -- getent ahostsv4 "$host"
+```
+
+`getent ahostsv4` prints each address once per socket type, for example
+`198.51.100.101  STREAM oauth-openshift.apps.<domain>`. List every address it
+prints in `oauthCIDRs` as a `/32`, or as the smallest network that covers
+them. The `openshift.io/required-scc` annotation makes an administrator's pod
+run under `restricted-v2`, which the namespace's `restricted` Pod Security
+level admits (OpenShift 4.14 and later). The image is the digest-pinned UBI
+minimal 9.9 that up's own check and the bridge egress probe use. With host-network routers, the
+addresses are usually the router nodes' addresses.
+
+**up checks this for you.** With `console.route`, `./install.sh openshift up`
+runs the same check as the administrator before the installer runs (plan step
+`console-oauth-reach`). It reads the token endpoint from
+`/.well-known/oauth-authorization-server`, then runs one short-lived
+`getent ahostsv4` pod: in `ai-sdlc-netcheck`, or, with
+`installerIdentity.mode: kubeconfig`, in a temporary
+`ai-sdlc-egress-probe-<id>` namespace that it deletes afterwards. If that
+deletion fails, the namespace is left behind, owned and labelled. A later up
+in kubeconfig mode, an up with `modelBridge`, and `down` remove it, but only
+once it is older than 6 hours (`STALE_SECONDS`), because a younger one may
+belong to a concurrent run. Before that, delete it by hand:
+`oc delete namespace ai-sdlc-egress-probe-<id>`. The pod uses the bridge egress probe's pinned UBI
+image, `restricted-v2`, no service account token and no credential. up
+compares the printed addresses with `oauthCIDRs` and reports the result under
+`consoleOAuth`:
+
+- `console-oauth-cidr-uncovered`: an in-cluster address is outside
+  `oauthCIDRs`. The warning names each address to add (`"198.51.100.101/32"`).
+- `console-oauth-cidr-unchecked`: the check could not run, for example
+  because the metadata was unreadable, the name has no IPv4 address in the
+  cluster, it has more than 16 (every address is compared, never a partial
+  list), or the pod did not finish within 120 s. The remedy is the manual
+  command above.
+
+Both are warnings: up continues, and the installer renders exactly the
+networks in the file. up never adds the resolved address itself. Every
+egress network of the installation is a reviewed value of the configuration
+(as for `deliveryRegistry.egressCIDRs` and `repositoryManager.egressCIDRs`),
+an unauthenticated DNS answer must not widen a NetworkPolicy on its own, and
+`plan` must render what `local` installs. A missing address does not refuse
+the installation either. The console Route is optional and everything else
+works, and the policy fails closed: the login fails and nothing more becomes
+reachable. Add the named address to `console.route.oauthCIDRs` and rerun up.
+
+### Verification state
+
+On 2026-12-15 the Route was rendered on the live OpenShift beta cluster. An
+unauthenticated request got the OpenShift sign-in page, and the redirect to
+the OAuth server and back worked. The login then failed with 504 until the
+in-cluster VIP was added to `oauthCIDRs` (#1315). Not yet verified on a
+cluster: the access review with `resourceAPIGroup` (`--openshift-sar`)
+admitting the group and refusing other users, and the API server extending
+the 3607-second projected token past one hour, which keeps logins working
+after the proxy has run for an hour.
 
 `./install.sh console --cluster NAME` on an OpenShift installation reads the
 Route (read-only, with the installation's kubeconfig and context). It
@@ -2325,7 +3012,7 @@ Not covered:
 | Sandbox runtime | gVisor under CRI-O fails. Kata cannot install on OpenShift Local (no RHCOS extensions). The validated run used `crun`, which gives no kernel sandbox. Kata needs a full OpenShift cluster |
 | Catalog PipelineRun pod templates without fixed identity | Unit tests, the catalog and chart admission policies (CEL), and the restricted-v2 emulation in kind CI ([What CI checks](#what-ci-checks)); not yet run on an OpenShift cluster |
 | Outer-loop console rollout (`console_rollout.go`) | Under `openshift.enabled` the rollout observation removes the same admission additions as the executor, verification and review transports before its exact comparison, and accepts the CRI-O image identity, and the health, rollback and browser-gate checks accept the same identity downstream (#1141 O12). Go unit tests only; not run on a cluster. The production role that deploys the console is still kind-only, and the browser station itself is not OpenShift-ready (its evidence accepts only `containerd://` container IDs and the browser image's recorded containerd digest) |
-| Workload hardening (#1141 O12) | `tools/test_workload_hardening.py` checks every container of the chart (kind and OpenShift renderings), the kind registry chart, the Tekton CI catalog, the vulnerability intake and the kustomize base for CPU and memory requests and limits and a read-only root filesystem (no exception needed today), and requires a PodDisruptionBudget for any workload rendered with more than one replica. Every chart workload is single-replica by design, so the chart renders none; CloudNativePG manages its own budgets. The replica guard is static: it reads rendered `replicas`, and no HorizontalPodAutoscaler exists today. "Every container" means the containers in those manifests: Tekton's injected containers (step init, sidecars it adds) are not covered, and controller-compiled pods are covered by the Go transport tests |
+| Workload hardening (#1141 O12) | `tools/test_workload_hardening.py` checks every container of the chart (kind and OpenShift renderings), the kind registry chart, the Tekton CI catalog and the vulnerability intake for CPU and memory requests and limits and a read-only root filesystem (no exception needed today), and requires a PodDisruptionBudget for any workload rendered with more than one replica. Every chart workload is single-replica by design, so the chart renders none; CloudNativePG manages its own budgets. The replica guard is static: it reads rendered `replicas`, and no HorizontalPodAutoscaler exists today. "Every container" means the containers in those manifests: Tekton's injected containers (step init, sidecars it adds) are not covered, and controller-compiled pods are covered by the Go transport tests |
 | Installer path (`install.sh local --platform openshift`) | Shadow and full verification profiles installed on OpenShift Local |
 | Tekton CI catalog and vulnerability intake | Applied by `./install.sh local --platform openshift --tekton-ci [--vulnerability-intake]` after the OpenShift Pipelines preflight (#1141 O9/O10). Covered by unit tests with a mocked `kubectl` only: preflight gaps, the TektonConfig patch, the applied catalog, and no upstream download. The rendered admission policy is checked with CEL. Not yet run against a cluster, and the OLM prerequisites and TektonConfig `options` patch are unverified there |
 | Production exposure by Route (`ai_sdlc_production_exposure: route`) | Rendered and tested against stub tools; not applied to a cluster. The rest of the production role is still kind-only |

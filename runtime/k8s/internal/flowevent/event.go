@@ -161,6 +161,34 @@ var attributeKeys = map[string]bool{
 	// one module and revision (a drilled run and a later delivery of the
 	// same revision).
 	"run": true,
+	// v3: the operator-only no-change diagnostic of an initial generation
+	// that ended without proposing a change (issue #1331): its cause from a
+	// fixed set and its bounded counts (nochange attribute form, for example
+	// t7.p0.f0.n12.r8.l2.s2.q0.e0.b0.h0.o0.x0.d0). Neither carries model text.
+	"noChange": true, "noChangeCounts": true,
+	// v3: the enumerated findings of a review's request for changes (issue
+	// #1504): criteria lists the failed acceptance criterion indexes,
+	// ascending and joined by ":" (for example 1:3), and findings each
+	// distinct category.severity pair, most severe first, joined by ":"
+	// (for example criterion-unmet.blocking:missing-test.major). Neither
+	// carries reviewer text.
+	"criteria": true, "findings": true,
+	// v3: an execution attempt's engine self-report (issue #1670; the
+	// execution/engine event, flowconsole engine.go): the engine's exit
+	// kind, its reported budget beside the launcher's own and whether they
+	// agree, and its bounded counts, usage and time split. Unauthenticated
+	// self-reports, never a decision input; status, reason and revision
+	// carry the attempt's validation status and the engine commit.
+	"engineExit": true, "engineBudget": true, "engineCounts": true, "engineUsage": true, "engineTime": true,
+	// v3: the first unparseable changed file of a generation-syntax stop
+	// (issue #1831), or of an engine-budget-seconds or engine-budget-steps
+	// stop (issue #1865): its base name (a value, so never a directory) and its
+	// line. Neither carries source text or a parser message.
+	"syntaxFile": true, "syntaxLine": true,
+	// v3: the repairs a refusal's repair budget was spent on (issue #1876):
+	// the repair kinds of the refused attempt's chain, in attempt order and
+	// joined by ":" (verification, review or verification:review).
+	"spent": true,
 }
 
 // previousAttributeKeys are the attribute keys of PreviousVersion.

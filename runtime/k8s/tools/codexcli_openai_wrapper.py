@@ -17,9 +17,33 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from codex_completion_process import backend_binary, complete_process
 from codex_completion_policy import policy_snapshot
 
+# The largest completion request the gateway accepts from its broker
+# (modelmailbox.MaxRequestBytes), measured as compact UTF-8 JSON
+# (``encoded_size``).
 MAX_REQUEST_BYTES = 128 * 1024
+# The most an adapter's upstream body can add to a validated request, with
+# the compact UTF-8 encoding every adapter sends (``model_adapters``): the
+# openai adapter only adds its fixed fields (model alias, max_tokens, stream
+# options, about 320 bytes); the anthropic translation adds about 40 bytes of
+# block framing per message (256 messages) and re-encodes tool-call arguments
+# as objects, which drops their escaped quotes but can lengthen a number in
+# exponent notation (1e15 becomes 1000000000000000.0). This is the planning
+# allowance, not a proof: MAX_UPSTREAM_REQUEST_BYTES is enforced on every
+# body, which is fitted or refused (model_adapters.fit_payload). Issue #1015.
+UPSTREAM_OVERHEAD_BYTES = 16 * 1024
+# The largest upstream request body the gateway ever sends, whatever the
+# installation declares: an upstream (or the remote model bridge kit) that
+# accepts this many bytes accepts every legitimate request.
+MAX_UPSTREAM_REQUEST_BYTES = MAX_REQUEST_BYTES + UPSTREAM_OVERHEAD_BYTES
 MAX_RESPONSE_BYTES = 256 * 1024
 READ_SECONDS = 3
+# The bounded reasons a completion request is refused before it is handed to
+# the backend (Handler.refused): an unauthenticated caller, an unknown path,
+# a malformed or oversized request (including one whose body did not arrive
+# within READ_SECONDS), an unexpected server failure, a gateway still
+# benchmarking, a busy single model slot, and a request the installation's
+# tool allowlist refuses.
+REFUSAL_REASONS = ("unauthorized", "unknown-endpoint", "invalid-request", "gateway-error", "benchmarking", "busy", "tool-allowlist")
 NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_-]{0,63}\Z")
 
 
@@ -49,9 +73,28 @@ def strict_json(raw):
     return result
 
 
-def validate_request(request, model="codex-cli"):
-    """Shared, backend-independent completion request contract."""
-    if not isinstance(request, dict) or len(json.dumps(request, ensure_ascii=False).encode()) > MAX_REQUEST_BYTES:
+class UpstreamRequestTooLarge(RuntimeError):
+    """The upstream request is larger than the upstream accepts: refused by the
+    gateway before sending (the installation's declared limit, or
+    ``MAX_UPSTREAM_REQUEST_BYTES``), or by the upstream itself (HTTP 413, or a
+    400 recognizable as a size refusal). The gateway answers it with HTTP 413,
+    which the broker names apart from any other provider failure."""
+    def __init__(self):
+        super().__init__("upstream request too large")
+
+
+def encoded_size(value):
+    """The bytes of ``value`` as compact UTF-8 JSON, the encoding the gateway
+    measures and sends. A lone surrogate cannot be encoded: a ValueError."""
+    return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode())
+
+
+def validate_request(request, model="codex-cli", max_bytes=MAX_REQUEST_BYTES):
+    """Shared, backend-independent completion request contract. The request's
+    size is measured as compact UTF-8 JSON (``encoded_size``), so a request
+    within ``max_bytes`` here is sent in at most that many bytes plus the
+    adapter's fixed framing."""
+    if not isinstance(request, dict) or encoded_size(request) > max_bytes:
         raise ValueError("invalid completion request")
     if set(request) - {"model", "messages", "tools", "stream", "max_tokens", "temperature", "tool_choice"}:
         raise ValueError("unknown completion parameter")
@@ -127,11 +170,52 @@ def narrow_tools(request, allowed):
     return narrowed, len(request["tools"]) - len(kept)
 
 
+# SCC's ACTION_MARKUP_RE (sc-agent-cli src/utils/embedded-tool-calls.ts at the
+# pinned revision): content it matches is parsed for tool calls, so when the
+# request offers a tool surface the gateway refuses it exactly as the mailbox
+# does (issue #894). The mailbox's embeddedMarkup (Go RE2) is the reference and
+# this must decide identically, which the shared fixture table
+# internal/modelmailbox/testdata/embedded_markup.json checks in both suites.
+# Python's re differs from RE2, so nothing here relies on its Unicode-aware
+# classes or flags:
+#   - RE2's \w is [0-9A-Za-z_] and its \b is a boundary between that ASCII
+#     class and anything else; Python's are Unicode-aware, so both are spelled
+#     out ("<tool_call\u00e9" is markup in Go, not to a Unicode \b).
+#   - RE2's \s is [\t\n\f\r ]; the rest of the class is listed explicitly.
+#   - RE2's (?i) uses Unicode simple case folding, which adds only U+017F (to
+#     s) and U+212A (to k) to ASCII letters; Python's re.IGNORECASE also folds
+#     U+0130 and U+0131 into i. So letters are explicit classes, no flag.
+_GO_FOLDS = {"k": "\u212a", "s": "\u017f"}
+_GO_LETTERS = "a-zA-Z" + "".join(_GO_FOLDS.values())  # (?i)[a-zA-Z] in RE2
+_GO_WORD = "0-9A-Za-z_"  # RE2's \w and \b class, never case folded
+
+
+def _go_fold(literal):
+    """A literal as RE2's (?i) matches it: ASCII letters fold, nothing else."""
+    return "".join(f"[{char.lower()}{char.upper()}{_GO_FOLDS.get(char.lower(), '')}]"
+                   if char.isascii() and char.isalpha() else re.escape(char) for char in literal)
+
+
+_GO_BOUNDARY = (f"(?:(?<=[{_GO_WORD}])(?![{_GO_WORD}])"
+                f"|(?<![{_GO_WORD}])(?=[{_GO_WORD}]))")
+EMBEDDED_MARKUP = re.compile(
+    r"<\|" + _go_fold("channel") + r"\|"
+    + f"|</?(?:[{_GO_LETTERS}][{_GO_LETTERS}0-9_-]*:)?"
+    + "(?:" + "|".join(_go_fold(tag) for tag in ("tool_call", "invoke", "function_calls", "function_call")) + ")"
+    + _GO_BOUNDARY
+    + "|<" + _go_fold("function")
+    + r"[\t\n\f\r \x0b\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff=>]")
+
+
 def assistant_message(content, proposed, names):
     """Shared, bounded OpenAI assistant message; proposals are never executed here."""
     if (not isinstance(content, str) or len(content.encode()) > 64 * 1024
             or not isinstance(proposed, list) or len(proposed) > 8):
         raise ValueError("invalid completion")
+    if names and EMBEDDED_MARKUP.search(content):
+        # The request offers tools: SCC would recover calls embedded in this
+        # content as markup, bypassing the exact-name check on proposed calls.
+        raise ValueError("tool-call markup in content")
     calls = []
     call_prefix = uuid.uuid4().hex
     for index, call in enumerate(proposed):
@@ -181,9 +265,20 @@ def complete(request):
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.0"
 
+    # Set once a request is handed to the completion backend; a request
+    # answered before then was refused by this server (``refused``).
+    forwarded = False
+
     def complete_request(self, request):
         # Resolved per call; alternative backends override this method.
+        self.forwarded = True
         return complete(request)
+
+    def refused(self, reason):
+        """Fixed headers for a completion request refused before it was
+        handed to the backend, by a bounded ``reason``; a subclass (the model
+        gateway) also logs the refusal. Never error text."""
+        return {}
 
     def handle_one_request(self):
         # Socket inactivity alone does not bound a slow stream of headers/body.
@@ -193,6 +288,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.connection.shutdown(socket.SHUT_RDWR)
             except OSError:
                 pass
+        self.request_started = time.monotonic()
         self.read_deadline = threading.Timer(READ_SECONDS, abort)
         self.read_deadline.daemon = True
         self.read_deadline.start()
@@ -206,11 +302,13 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, _format, *_args):
         pass
 
-    def reply(self, status, value):
+    def reply(self, status, value, headers=None):
         body = json.dumps(value).encode()
         if len(body) > MAX_RESPONSE_BYTES:
             raise ValueError("completion response exceeded bound")
         self.send_response(status)
+        for key, header in (headers or {}).items():
+            self.send_header(key, header)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
@@ -230,14 +328,15 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(200 if self.path == "/healthz" else 404, {"status": "ok"})
 
     def do_POST(self):
+        self.forwarded = False
         token = os.environ.get("CODEX_WRAPPER_TOKEN", "")
         if (len(token) < 32 or len(self.headers.get_all("Authorization", [])) != 1
                 or not hmac.compare_digest(self.headers.get("Authorization", "").encode("utf-8"),
                                            ("Bearer " + token).encode("utf-8"))):
-            self.reply(401, {"error": {"message": "authentication required"}})
+            self.reply(401, {"error": {"message": "authentication required"}}, self.refused("unauthorized"))
             return
         if self.path != "/v1/chat/completions":
-            self.reply(404, {"error": {"message": "unknown endpoint"}})
+            self.reply(404, {"error": {"message": "unknown endpoint"}}, self.refused("unknown-endpoint"))
             return
         try:
             if (self.headers.get("Transfer-Encoding") is not None
@@ -280,10 +379,27 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(payload)))
             self.end_headers()
             self.wfile.write(payload)
-        except (ValueError, KeyError, TypeError, RecursionError):
-            self.reply(400, {"error": {"message": "invalid completion request or response"}})
-        except Exception:
-            self.reply(502, {"error": {"message": "completion backend unavailable"}})
+        except UpstreamRequestTooLarge:
+            self.reply(413, {"error": {"message": "upstream request too large"}})
+        except (ValueError, KeyError, TypeError, RecursionError) as error:
+            self.reply(400, {"error": {"message": "invalid completion request or response"}},
+                       None if self.forwarded else self.refused(self.refusal_reason(error, "invalid-request")))
+        except Exception as error:
+            self.reply(502, {"error": {"message": "completion backend unavailable"}},
+                       self.failure_headers(error) if self.forwarded else self.refused(self.refusal_reason(error, "gateway-error")))
+
+    def refusal_reason(self, error, default):
+        """The bounded reason of a request refused before the backend: the
+        refusing step's own (``error.refusal``, a fixed name), else
+        ``default``."""
+        reason = getattr(error, "refusal", None)
+        return reason if reason in REFUSAL_REASONS else default
+
+    def failure_headers(self, error):
+        """Fixed headers that name why a completion failed, for the caller; a
+        subclass (the model gateway) may name an upstream rate limit. Never
+        error text."""
+        return {}
 
 
 if __name__ == "__main__":

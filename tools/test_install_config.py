@@ -55,6 +55,35 @@ class InstallationConfigurationTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 install_config.load(Path(directory) / 'install.json')
 
+    def test_a_project_manifest_without_a_junit_report_is_named_at_plan(self):
+        manifest = {'version': 'ai-sdlc.project/v1', 'repository': 'example/service', 'baseBranch': 'main',
+                    'verification': {'result': {'exitCode': True}},
+                    'merge': {'rulesetID': 1, 'required': [{'context': 'test', 'appID': 15368}],
+                              'strictChecks': True, 'resolveThreads': True, 'humanApprovals': 0}}
+        with tempfile.TemporaryDirectory() as directory:
+            config = dict(self.fixture, repository='example/service', profile='verification', independentReview=True,
+                          publication=True, projectManifest='project.json',
+                          images=str((install.ROOT / 'examples' / self.fixture['images']).resolve()))
+            (Path(directory) / 'install.json').write_text(json.dumps(config))
+
+            def plan(command='plan'):
+                (Path(directory) / 'project.json').write_text(json.dumps(manifest))
+                errors = io.StringIO()
+                with patch.object(install, 'tools', return_value={'helm': 'helm', 'kind': 'kind', 'kubectl': 'kubectl'}), \
+                        patch.object(install, 'run', side_effect=None if command == 'plan' else ValueError('stop')), \
+                        contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(errors):
+                    try:
+                        install.main([command, '--config', str(Path(directory) / 'install.json')])
+                    except ValueError:
+                        pass
+                return errors.getvalue()
+            warned = plan()
+            self.assertIn('Warning: verification repair is disabled: verification.result.junitPath is not set', warned)
+            self.assertIn('no-test-report', warned)
+            self.assertNotIn('verification repair is disabled', plan('status'))
+            manifest['verification']['result']['junitPath'] = 'ai-sdlc-junit.xml'
+            self.assertNotIn('verification repair is disabled', plan())
+
     def test_rejects_untrusted_configuration_before_tools(self):
         invalid = [dict(self.fixture, token='synthetic'), dict(self.fixture, profile='active'),
                    dict(self.fixture, repository='../repo'), dict(self.fixture, cluster='../host'),
@@ -81,6 +110,24 @@ class InstallationConfigurationTests(unittest.TestCase):
                                   '--' + option, value, '--github-auth', 'gh-cli'])
             tools.assert_not_called()
 
+    def test_maintenance_still_requires_a_repository_in_the_schema(self):
+        # #1369: the LocalInstallation schema requires an OWNER/REPO even for
+        # the repository-free maintenance profile, so quickstart fills it with
+        # its explicit internal placeholder.
+        import install_quickstart
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'install.json'
+            missing = dict(self.fixture, profile='maintenance')
+            del missing['repository']
+            path.write_text(json.dumps(missing))
+            with self.assertRaises(ValueError):
+                install_config.load(path)
+            path.write_text(json.dumps(dict(self.fixture, profile='maintenance',
+                                            repository=install_quickstart.NO_REPOSITORY)))
+            values, _ = install_config.load(path)
+            self.assertEqual((values['profile'], values['repository']),
+                             ('maintenance', install_quickstart.NO_REPOSITORY))
+
     def test_relative_lock_resolution_and_canonical_digest(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / 'install.json'
@@ -102,7 +149,10 @@ class InstallationConfigurationTests(unittest.TestCase):
         self.assertIsNone(args.profile)
 
     def test_generation_budget_is_recorded_bounded_and_candidate_only(self):
-        import jsonschema
+        try:
+            import jsonschema
+        except ImportError:
+            self.skipTest('jsonschema is installed by tools/quality-requirements.txt')
         schema = json.loads((install.ROOT / 'spec/local-install.schema.json').read_text())
         candidate = json.loads((install.ROOT / 'examples/homedir-candidate.local-install.json').read_text())
         candidate['images'] = str((install.ROOT / 'examples' / candidate['images']).resolve())
@@ -162,7 +212,10 @@ class InstallationConfigurationTests(unittest.TestCase):
                         jsonschema.validate(config, schema)
 
     def test_runtime_class_is_recorded_so_reinstalls_need_no_option(self):
-        import jsonschema
+        try:
+            import jsonschema
+        except ImportError:
+            self.skipTest('jsonschema is installed by tools/quality-requirements.txt')
         schema = json.loads((install.ROOT / 'spec/local-install.schema.json').read_text())
         candidate = json.loads((install.ROOT / 'examples/homedir-candidate.local-install.json').read_text())
         candidate['images'] = str((install.ROOT / 'examples' / candidate['images']).resolve())
@@ -215,7 +268,10 @@ class InstallationConfigurationTests(unittest.TestCase):
                 jsonschema.validate(config, schema)
 
     def test_answer_token_bound_is_recorded_bounded_and_candidate_only(self):
-        import jsonschema
+        try:
+            import jsonschema
+        except ImportError:
+            self.skipTest('jsonschema is installed by tools/quality-requirements.txt')
         schema = json.loads((install.ROOT / 'spec/local-install.schema.json').read_text())
         candidate = json.loads((install.ROOT / 'examples/homedir-candidate.local-install.json').read_text())
         candidate['images'] = str((install.ROOT / 'examples' / candidate['images']).resolve())

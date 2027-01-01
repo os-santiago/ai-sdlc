@@ -1,6 +1,8 @@
 # Expose the local model service to a remote cluster
 
 Development and evaluation only (issue #1142, OpenShift beta epic #1141).
+Teams adopting ai-sdlc connect their own endpoint instead:
+[Bring your own model endpoint](bring-your-own-model.md).
 
 The [local model service](../../tools/local_model_service/README.md) serves an
 OpenAI-compatible API on your workstation and answers each call with a local
@@ -38,7 +40,7 @@ bearer token travels in the installer-owned Secret
   random bits by default), the cluster egress allowlist in Caddy, the
   service's limits (2 concurrent completions, 60 completions per minute in
   the generated configuration,
-  128 KiB per request), and the CLI's isolation (no native tools, no files,
+  256 KiB per request), and the CLI's isolation (no native tools, no files,
   no session: a caller can obtain completions, never host access).
 - **Never** forward the service's own port (18091) on the router, bind the
   service to `0.0.0.0`, or run it without a token. The service refuses to
@@ -375,12 +377,13 @@ digest (`@sha256:969c614c…`; it has `/bin/sh` and `curl`). With the block,
      the others off. Its cost is that up never removes an old address it
      did not add itself.
    - With `allowlist: exact`, the value becomes exactly this cluster's
-     entries. Every other entry, and every other cluster's record, is
-     removed. Use it when this cluster is the bridge's only client.
+     entries. This removes foreign entries and requires a single client.
+     Another recorded owner blocks the change. Use merge for shared bridges
+     or [retire destroyed clusters](openshift.md#beta-cluster-rotation) first.
 
    The comment line and the value change in one atomic replace, so they
-   never disagree. A damaged comment line counts as empty, which only ever
-   keeps entries. When the file's content changes, up writes a temporary
+   never disagree. A damaged managed comment blocks updates until repaired.
+   When the file changes, up writes a temporary
    file beside it with the same mode, owner and SELinux label (copied when
    SELinux is present), syncs it, renames it over the file and syncs the
    directory. The previous file is kept as `caddy.env.ai-sdlc-up.bak`. A
@@ -507,8 +510,8 @@ sudo ./install.sh openshift bridge-sync --config openshift-beta.json
   address that a running `up` admitted for its installer run. `down --plan`
   is read-only and does not wait; `down --forget-state` waits too. The lock
   is per cluster name, not per bridge: with `allowlist: exact`, which keeps
-  only one cluster's entries, use one cluster per bridge, or each timer run
-  removes the other cluster's nodes.
+  only one cluster's entries, use one cluster per bridge. A timer run
+  refuses to overwrite another owner's record.
 
 To correct the drift without anyone running a command, install the
 optional timer. It runs `bridge-sync` five minutes after boot and every 15
@@ -547,7 +550,8 @@ on 443 with a certificate obtained and renewed automatically through ACME for
   peer address, never on `X-Forwarded-For`);
 - forwards only `/v1/chat/completions` and `/v1/models` to
   `127.0.0.1:MODEL_SERVICE_PORT`, and answers 404 to every other path;
-- refuses request bodies over 128 KiB (the service's own bound);
+- refuses request bodies over 256 KiB (the service's own bound; 128 KiB
+  before #1015, see [Request size limit](#request-size-limit));
 - disables the admin API, bounds header and body read times, and allows a
   completion up to about 10 minutes;
 - writes an access log to the journal without request or response headers,
@@ -578,6 +582,37 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now ai-sdlc-remote-caddy.service
 journalctl -u ai-sdlc-remote-caddy -f        # "certificate obtained successfully"
 ```
+
+### Request size limit
+
+The runtime's model gateway sends at most 144 KiB per upstream request
+(`MAX_UPSTREAM_REQUEST_BYTES`: the mailbox's 128 KiB request bound plus the
+adapter's bounded framing, see
+[upstream request limits](model-gateway-adapters.md#upstream-request-limits)).
+The kit accepts 256 KiB at both layers: Caddy's `request_body max_size
+256KiB` and the service's `MAX_REQUEST_BYTES`, which a test pins to each
+other. The 112 KiB margin also covers a gateway older than #1015, whose
+ASCII-escaped encoding made bodies larger than their mailbox request
+(about 6% on the OpenShift beta).
+
+**Upgrade note (issue #1015).** Before #1015 both layers allowed 128 KiB, the
+same bound as the mailbox request, so a request near it (a long generation
+whose conversation holds non-ASCII build output) was refused by Caddy with an
+immediate `400`, and the generation stopped on a failed model call. An
+existing bridge keeps the old limit until its operator updates the checkout
+the service runs from (`/opt/ai-sdlc` in the unit), reinstalls the Caddyfile
+from it and restarts both units:
+
+```bash
+sudo install -m 0644 tools/local_model_service/deploy/Caddyfile /etc/ai-sdlc-remote-caddy/Caddyfile
+sudo systemctl restart ai-sdlc-remote-caddy.service   # caddy validate runs first
+sudo systemctl restart ai-sdlc-remote-maas.service    # reads MAX_REQUEST_BYTES from the checkout
+```
+
+If the installed Caddyfile is a local copy with other edits, change only its
+`max_size` to `256KiB`. Until both are updated, an upgraded gateway still
+recovers: it reads a bare `400` for a body over 128 KiB as a size refusal and
+retries the call once with earlier tool results compacted.
 
 ## 9. Test from outside
 

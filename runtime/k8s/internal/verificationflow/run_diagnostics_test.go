@@ -41,6 +41,102 @@ func TestRunDiagnosticsKeepOnlyFailedRunsSanitizedAgain(t *testing.T) {
 	}
 }
 
+// The failed= line lists at most maxListedFailures digests, then how many
+// more, without changing the diagnostic itself.
+func TestOperatorDiagnosticsCapTheFailedList(t *testing.T) {
+	ids := make([]string, 20)
+	for i := range ids {
+		ids[i] = fmt.Sprintf("d%02d", i)
+	}
+
+	lines := OperatorDiagnostics(DecisionError{Reason: "x", Diagnostics: []RunDiagnostic{{Run: "cross", Repetition: 1, ExitCode: 1, Failed: ids}}})
+	if len(lines) != 1 {
+		t.Fatalf("expected 1 line, got %d", len(lines))
+	}
+
+	expectedFailed := strings.Join(ids[:16], " ") + " (+4 more)"
+	expectedLine := `run=cross repetition=1 exitCode=1 failed="` + expectedFailed + `"`
+	if lines[0] != expectedLine {
+		t.Fatalf("expected %q, got %q", expectedLine, lines[0])
+	}
+
+	if len(ids) != 20 {
+		t.Fatalf("input slice was modified, expected 20, got %d", len(ids))
+	}
+
+	ids16 := ids[:16]
+	lines16 := OperatorDiagnostics(DecisionError{Reason: "x", Diagnostics: []RunDiagnostic{{Run: "cross", Repetition: 1, ExitCode: 1, Failed: ids16}}})
+	if len(lines16) != 1 {
+		t.Fatalf("expected 1 line, got %d", len(lines16))
+	}
+
+	expectedLine16 := `run=cross repetition=1 exitCode=1 failed="` + strings.Join(ids16, " ") + `"`
+	if lines16[0] != expectedLine16 {
+		t.Fatalf("expected %q, got %q", expectedLine16, lines16[0])
+	}
+}
+
+// The cross run never carries an excerpt (its result line stays free of
+// candidate-written text): its failed test digests are logged instead, so
+// an operator can confirm which tests failed on the base code with the
+// candidate's test files — the evidence a "no-failing-test" refusal
+// discarded as baseline or cross noise (issues #1317, #1321).
+func TestTheCrossRunsFailedTestDigestsAreLogged(t *testing.T) {
+	v := project.Verification{}
+	failed, other := strings.Repeat("f", 64), strings.Repeat("a", 64)
+	results := map[string][]repositorytests.Run{
+		repositorytests.RunBaseline: {{ExitCode: 0, Tests: map[string]string{other: repositorytests.Pass}}},
+		repositorytests.RunCross: {{ExitCode: 1,
+			Tests:      map[string]string{other: repositorytests.Pass, failed: repositorytests.Fail},
+			Diagnostic: "candidate-written cross output"}},
+		repositorytests.RunCandidate: {{ExitCode: 1, Diagnostic: "[ERROR] boom"}},
+	}
+	got := runDiagnostics(v, results)
+	want := []RunDiagnostic{
+		{Run: "cross", Repetition: 1, ExitCode: 1, Failed: []string{failed}},
+		{Run: "candidate", Repetition: 1, ExitCode: 1, Text: "[ERROR] boom"},
+	}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("got %+v", got)
+	}
+	lines := OperatorDiagnostics(decisionRefusal("no-failing-test", v, results))
+	if len(lines) != 2 || lines[0] != `run=cross repetition=1 exitCode=1 failed="`+failed+`"` ||
+		lines[1] != `run=candidate repetition=1 exitCode=1 output="[ERROR] boom"` {
+		t.Fatalf("lines = %q", lines)
+	}
+	// A cross run without failed tests — whatever an excerpt it carries —
+	// adds no line.
+	results[repositorytests.RunCross] = []repositorytests.Run{{ExitCode: 1, Diagnostic: "candidate-written cross output"}}
+	if got := runDiagnostics(v, results); len(got) != 1 || got[0].Run != "candidate" {
+		t.Fatalf("a cross run without failed tests: %+v", got)
+	}
+}
+
+// A cross run's pytest collection errors are counted on its failed= line
+// (issue #1870), by count, never by name; a run without them reads as before.
+func TestTheCrossRunsCollectionErrorsAreCounted(t *testing.T) {
+	v := project.Verification{}
+	module, other := strings.Repeat("c", 64), strings.Repeat("a", 64)
+	results := map[string][]repositorytests.Run{
+		repositorytests.RunBaseline: {{ExitCode: 0, Tests: map[string]string{other: repositorytests.Pass}}},
+		repositorytests.RunCross: {{ExitCode: 2, Tests: map[string]string{module: repositorytests.Fail},
+			CollectionErrorModules: map[string]string{module: strings.Repeat("1", 16)}}},
+		repositorytests.RunCandidate: {{ExitCode: 0, Tests: map[string]string{other: repositorytests.Pass}}},
+	}
+	got := runDiagnostics(v, results)
+	if want := []RunDiagnostic{{Run: "cross", Repetition: 1, ExitCode: 2, Failed: []string{module}, CollectionErrors: 1}}; fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("got %+v", got)
+	}
+	lines := OperatorDiagnostics(decisionRefusal("no-failing-test", v, results))
+	if len(lines) != 1 || lines[0] != `run=cross repetition=1 exitCode=2 failed="`+module+`" collectionErrors=1` {
+		t.Fatalf("lines = %q", lines)
+	}
+	results[repositorytests.RunCross][0].CollectionErrorModules = nil
+	if lines := OperatorDiagnostics(decisionRefusal("no-failing-test", v, results)); len(lines) != 1 || lines[0] != `run=cross repetition=1 exitCode=2 failed="`+module+`"` {
+		t.Fatalf("lines = %q", lines)
+	}
+}
+
 // The excerpt goes to the operator log line only: quoted on one line, never
 // in the refusal's error text or its bounded stage, which reach the database
 // and metrics.
@@ -124,5 +220,28 @@ func TestCompareRunsCarriesTheExcerptsIntoTheOperatorLog(t *testing.T) {
 	failing := func(string) ([]repositorytests.Run, []byte, error) { return nil, nil, errors.New("transport") }
 	if _, _, err := compareRuns(v, changes, failing, func() error { return nil }, stage); err != (ControllerError{"results"}) {
 		t.Fatal("a collect failure", err)
+	}
+}
+
+// A cross run at the case bound, every test failed, still logs one short
+// line (issue #1868): the digest list stays capped at maxListedFailures
+// whatever repositorytests.MaxTests allows.
+func TestTheCrossRunsFailedListStaysShortAtTheCaseBound(t *testing.T) {
+	tests := make(map[string]string, repositorytests.MaxTests)
+	for i := 0; i < repositorytests.MaxTests; i++ {
+		tests[fmt.Sprintf("%064x", i)] = repositorytests.Fail
+	}
+	results := map[string][]repositorytests.Run{
+		repositorytests.RunBaseline:  {{ExitCode: 0}},
+		repositorytests.RunCross:     {{ExitCode: 1, Tests: tests}},
+		repositorytests.RunCandidate: {{ExitCode: 0}},
+	}
+	lines := OperatorDiagnostics(decisionRefusal("no-failing-test", project.Verification{}, results))
+	want := fmt.Sprintf(" (+%d more)\"", repositorytests.MaxTests-maxListedFailures)
+	if len(lines) != 1 {
+		t.Fatal("lines", len(lines))
+	}
+	if !strings.HasSuffix(lines[0], want) || len(lines[0]) > 64+maxListedFailures*65+len(want) {
+		t.Fatalf("a line of %d bytes: %.120q", len(lines[0]), lines[0])
 	}
 }

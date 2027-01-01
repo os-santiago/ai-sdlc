@@ -149,9 +149,19 @@ func restoreGitEntry(root *os.Root, s *workspaceSnapshot) error {
 // workspaceGit runs git on the generation's workspace (parent holds
 // repository and git) with a private index file, writing its standard output
 // to stdout, or returning at most limit bytes of it when stdout is nil.
+// Every call runs against a fresh Git directory (generatortools.FreshGitDir):
+// the generation's objects are read through info/alternates, and no
+// configuration, attributes, excludes or refs it wrote can apply. The last
+// GIT_DIR wins the environment's duplicate keys.
 func workspaceGit(ctx context.Context, parent, index string, limit int, stdout io.Writer, args ...string) ([]byte, error) {
+	hardened, err := generatortools.FreshGitDir(filepath.Join(parent, "tmp"), filepath.Join(parent, "git"))
+	if err != nil {
+		return nil, errSnapshot
+	}
+	defer os.RemoveAll(hardened)
 	env := append([]string{"PATH=/usr/local/bin:/usr/bin:/bin", "HOME=/nonexistent", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null",
 		"GIT_TERMINAL_PROMPT=0", "GIT_ATTR_NOSYSTEM=1", "GIT_NO_LAZY_FETCH=1", "LC_ALL=C", "GIT_INDEX_FILE=" + index}, GitEnvironment(parent)...)
+	env = append(env, "GIT_DIR="+hardened)
 	command := exec.CommandContext(ctx, "/usr/bin/git", append(append([]string{}, generatortools.GitHardening...), args...)...)
 	command.Dir, command.Env = filepath.Join(parent, "repository"), env
 	var out bytes.Buffer
@@ -160,7 +170,7 @@ func workspaceGit(ctx context.Context, parent, index string, limit int, stdout i
 		command.Stdout = stdout
 	}
 	command.WaitDelay = 5 * time.Second
-	err := command.Run()
+	err = command.Run()
 	if err == nil && out.Len() > limit {
 		err = errSnapshot
 	}
@@ -200,9 +210,10 @@ type baselineBlob struct {
 }
 
 // baselineBlobs lists the baseline commit's regular files with their blob
-// ids and sizes.
-func baselineBlobs(ctx context.Context, parent string) (map[string]baselineBlob, error) {
-	raw, err := workspaceGit(ctx, parent, snapshotIndex(parent), maxListingBytes, nil, "ls-tree", "-r", "-l", "-z", "--full-tree", generatortools.BaselineRef)
+// ids and sizes. baseline is the commit's object id, resolved before the
+// generation ran.
+func baselineBlobs(ctx context.Context, parent, baseline string) (map[string]baselineBlob, error) {
+	raw, err := workspaceGit(ctx, parent, snapshotIndex(parent), maxListingBytes, nil, "ls-tree", "-r", "-l", "-z", "--full-tree", baseline)
 	if err != nil {
 		return nil, errSnapshot
 	}
@@ -223,14 +234,14 @@ func baselineBlobs(ctx context.Context, parent string) (map[string]baselineBlob,
 }
 
 // ignoredPaths lists the untracked files the current ignore rules ignore,
-// against a private index holding the baseline.
-func ignoredPaths(ctx context.Context, parent string) (map[string]bool, error) {
+// against a private index holding the baseline commit baseline.
+func ignoredPaths(ctx context.Context, parent, baseline string) (map[string]bool, error) {
 	index := snapshotIndex(parent)
 	defer os.Remove(index)
 	if err := os.Remove(index); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, errSnapshot
 	}
-	if _, err := workspaceGit(ctx, parent, index, 0, nil, "read-tree", generatortools.BaselineRef); err != nil {
+	if _, err := workspaceGit(ctx, parent, index, 0, nil, "read-tree", baseline); err != nil {
 		return nil, errSnapshot
 	}
 	raw, err := workspaceGit(ctx, parent, index, maxListingBytes, nil, "ls-files", "-z", "--others", "--ignored", "--exclude-standard")
@@ -368,15 +379,16 @@ func readBounded(root *os.Root, rel string, limit int64) ([]byte, fs.FileMode, e
 	return content, info.Mode().Perm(), nil
 }
 
-// snapshotWorkspace takes the inventory of the repository's current files.
-func snapshotWorkspace(ctx context.Context, parent string) (*workspaceSnapshot, error) {
+// snapshotWorkspace takes the inventory of the repository's current files,
+// against the baseline commit baseline.
+func snapshotWorkspace(ctx context.Context, parent, baseline string) (*workspaceSnapshot, error) {
 	ctx, cancel := context.WithTimeout(ctx, snapshotBound)
 	defer cancel()
-	baseline, err := baselineBlobs(ctx, parent)
+	blobs, err := baselineBlobs(ctx, parent, baseline)
 	if err != nil {
 		return nil, err
 	}
-	ignored, err := ignoredPaths(ctx, parent)
+	ignored, err := ignoredPaths(ctx, parent, baseline)
 	if err != nil {
 		return nil, err
 	}
@@ -404,7 +416,7 @@ func snapshotWorkspace(ctx context.Context, parent string) (*workspaceSnapshot, 
 			}
 			s.entries[rel] = snapshotEntry{mode: fs.ModeSymlink, link: target}
 		case d.Type().IsRegular():
-			base, inBaseline := baseline[rel]
+			base, inBaseline := blobs[rel]
 			if ignored[rel] && !inBaseline {
 				s.entries[rel] = snapshotEntry{ignored: true}
 				return nil

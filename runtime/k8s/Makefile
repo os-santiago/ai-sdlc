@@ -1,4 +1,4 @@
-.PHONY: build test fmt vet render-k8s render-openshift helm-lint containers
+.PHONY: build test fmt vet helm-lint containers
 
 COMPONENTS := intake admission-controller orchestrator worker release-manager relay verifier migrator model-mailbox artifact-builder build-controller deployer browser-verifier flow-console
 
@@ -13,14 +13,6 @@ fmt:
 
 vet:
 	go vet ./...
-
-# Kustomize overlays render cleanly (no live cluster required).
-render-k8s:
-	kustomize build deploy/kustomize/overlays/development >/dev/null
-	kustomize build deploy/kustomize/overlays/production >/dev/null
-
-render-openshift:
-	kustomize build deploy/kustomize/overlays/openshift >/dev/null
 
 helm-lint:
 	helm lint deploy/helm/ai-sdlc-k8s-runtime

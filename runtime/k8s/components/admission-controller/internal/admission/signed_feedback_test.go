@@ -66,11 +66,12 @@ func TestSignedAdmissionJournalsFeedbackOncePerRevision(t *testing.T) {
 	}
 	rows := func() int { t.Helper(); return f.Count(t, `SELECT count(*) FROM admission_feedback`) }
 
-	// Hand-written "## Acceptance" with prose only: no criteria.
+	// Hand-written "## Acceptance" with prose only: no criteria. The issue
+	// names no module either, so the row also holds that advisory (#1340).
 	missing := long + "\n## Acceptance\nThe setup should be documented.\n"
 	apply(snapshot(1, true, missing))
 	if decision("1") != "needs-clarification" || rows() != 1 ||
-		f.Count(t, `SELECT count(*) FROM admission_feedback WHERE decision='needs-clarification' AND codes='acceptance-criteria-missing' AND state='pending' AND generation=1`) != 1 {
+		f.Count(t, `SELECT count(*) FROM admission_feedback WHERE decision='needs-clarification' AND codes='acceptance-criteria-missing,module-not-named' AND state='pending' AND generation=1`) != 1 {
 		t.Fatal("feedback not journaled for a needs-clarification decision")
 	}
 	// The same revision evaluated again adds nothing.
@@ -102,5 +103,13 @@ func TestSignedAdmissionJournalsFeedbackOncePerRevision(t *testing.T) {
 	apply(snapshot(6, true, long+"\n## AC\n"))
 	if decision("6") != "needs-clarification" || rows() != 1 || f.Count(t, `SELECT generation FROM admission_heads`) != 6 {
 		t.Fatal("journal failure changed the decision")
+	}
+	// Readiness (#1340): a contradiction refuses, and the journal row holds
+	// the blocking code and the advisory one, in display order.
+	provision(true)
+	apply(snapshot(7, true, long+"\n## Acceptance criteria\n- Opening the setup returns 200.\n- Opening the setup returns 204.\n"))
+	if decision("7") != "needs-clarification" || rows() != 2 ||
+		f.Count(t, `SELECT count(*) FROM admission_feedback WHERE codes='criteria-contradictory,module-not-named' AND state='pending' AND generation=7`) != 1 {
+		t.Fatal("readiness feedback not journaled with its advisory")
 	}
 }

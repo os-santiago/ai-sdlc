@@ -28,11 +28,12 @@ import (
 // operations), reservation, lineage, child allowance and closure; only the
 // trigger, the evidence binding and the feedback differ.
 
-// verificationEnabled is the generation profile's opt-in: maxRepairs 1 (review
-// repair) and verificationRepair, bound into the original signed generation.
+// verificationEnabled is the generation profile's opt-in: a repair budget
+// (maxRepairs 1, or the per-kind 2) and verificationRepair, bound into the
+// original signed generation.
 func verificationEnabled(in Inputs) bool {
 	profile, e := executor.ParseProfile(in.Profile, authority.Digest(in.Profile))
-	return e == nil && profile.MaxRepairs == 1 && profile.VerificationRepair
+	return e == nil && profile.RepairAllowed() && profile.VerificationRepair
 }
 
 // testReport returns the manifest the policy binds (with a verification)
@@ -51,52 +52,55 @@ func testReport(repository string, p authority.Policy) (project.Manifest, bool, 
 // VerificationHandoff runs only in the verifier's bounded reconciler, after
 // verification cleanup. It decides once per refusal fact: a signed
 // references-only command, or a terminal outcome with a signed rejection
-// fact. A refusal of a repaired candidate is terminal: one repair only.
+// fact. A refusal of a repaired candidate is terminal once its repair
+// budget is spent (childChain: one repair, or one per kind under maxRepairs 2).
+//
+// Every error names its bounded stage (FailureStage).
 func VerificationHandoff(ctx context.Context, db *store.DB, load Loader) (bool, error) {
 	if db == nil || load == nil {
-		return false, repair.ErrRepair
+		return false, staged("configuration", repair.ErrRepair)
 	}
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	in, e := load(ctx)
 	if e != nil || in.Identity.Role != "verifier" {
-		return false, repair.ErrRepair
+		return false, staged("configuration", repair.ErrRepair)
 	}
-	stopID, reason, child, e := db.NextVerificationRejectedStop(ctx)
+	stopID, reason, child, e := db.NextVerificationRejectedStop(ctx, in.Policy.Repository)
 	if e != nil {
-		return false, e
+		return false, staged("verification-refusal-read", e)
 	}
 	if stopID != "" {
 		f, e := db.ReadVerificationRefusal(ctx, stopID)
 		if e != nil {
-			return false, e
+			return false, staged("verification-refusal-read", e)
 		}
 		request, e := db.ReadVerification(ctx, stopID)
 		if e != nil {
-			return false, e
+			return false, staged("verification-refusal-read", e)
 		}
 		parent, e := db.ReadVerificationCandidate(ctx, request.CandidateID)
 		if e != nil {
-			return false, e
+			return false, staged("verification-refusal-read", e)
 		}
 		_, e = verificationStopHandoff(ctx, db, load, in, f, parent.WorkItem, reason, child, false)
-		return false, e
+		return false, staged("verification-stop-record", e)
 	}
-	f, e := db.NextVerificationRefusal(ctx)
+	f, e := db.NextVerificationRefusal(ctx, in.Policy.Repository)
 	if e != nil || f.VerificationID == "" {
-		return false, e
+		return false, staged("verification-refusal-read", e)
 	}
 	request, e := db.ReadVerification(ctx, f.VerificationID)
 	if e != nil {
-		return false, e
+		return false, staged("verification-refusal-read", e)
 	}
 	parent, e := db.ReadVerificationCandidate(ctx, request.CandidateID)
 	if e != nil {
-		return false, e
+		return false, staged("verification-refusal-read", e)
 	}
 	terminal := func(reason string) (bool, error) {
 		_, e := verificationStopHandoff(ctx, db, load, in, f, parent.WorkItem, reason, "", true)
-		return false, e
+		return false, staged("verification-stop-record", e)
 	}
 	if !verificationEnabled(in) {
 		return terminal("not-authorized")
@@ -105,9 +109,18 @@ func VerificationHandoff(ctx context.Context, db *store.DB, load Loader) (bool, 
 	if authority.DecodeStrict(parent.Payload, &original) != nil || original.WorkItemID != parent.WorkItem {
 		return terminal("stale")
 	}
-	// A repaired candidate (of either kind) or an external review child never
-	// derives another repair.
-	if original.Attempt != 1 || original.Repair != nil || original.ExternalReview != nil {
+	// A repaired candidate or an external review child never derives
+	// another repair, except a review repair's child under the per-kind
+	// budget (childChain): its repair budget is otherwise spent.
+	lineage, found, e := db.ReadRepairChild(ctx, parent.Record.RequestID)
+	if e != nil {
+		return false, staged("verification-refusal-read", e)
+	}
+	profile, e := executor.ParseProfile(in.Profile, authority.Digest(in.Profile))
+	if e != nil {
+		return terminal("not-authorized")
+	}
+	if _, ok := childChain(profile, original, lineage, found, true); !ok || original.ID() != parent.Record.RequestID {
 		return terminal("terminal-rejection")
 	}
 	if !time.UnixMilli(original.ExpiresAt).After(time.Now()) {
@@ -137,7 +150,7 @@ func VerificationHandoff(ctx context.Context, db *store.DB, load Loader) (bool, 
 	} else if !report {
 		return terminal("no-test-report")
 	}
-	allowance, e := db.ReadRepairAllowance(ctx, original.WorkItemID, original.ID(), parent.Record.AllocationID)
+	allowance, e := db.ReadRepairAllowance(ctx, original.WorkItemID, original.ID(), parent.Record.AllocationID, original.Attempt)
 	if e != nil {
 		if errors.Is(e, store.ErrRepairExhausted) {
 			return terminal("exhausted")
@@ -145,10 +158,10 @@ func VerificationHandoff(ctx context.Context, db *store.DB, load Loader) (bool, 
 		if errors.Is(e, store.ErrRepairExpired) {
 			return terminal("expired")
 		}
-		return false, e
+		// Unobservable capacity is never exhaustion: retried next cycle.
+		return false, staged("repair-allowance-unavailable", e)
 	}
-	profile, e := executor.ParseProfile(in.Profile, authority.Digest(in.Profile))
-	if e != nil || !enoughCalls(profile, execution.ToolSpecOf(manifest), allowance) {
+	if !enoughCalls(profile, execution.ToolSpecOf(manifest), allowance) {
 		return terminal("exhausted")
 	}
 	c := repair.Command{Version: repair.VerificationVersion, Repository: original.Repository, WorkItemID: original.WorkItemID, AuthorityRevision: in.Policy.Revision(),
@@ -161,10 +174,10 @@ func VerificationHandoff(ctx context.Context, db *store.DB, load Loader) (bool, 
 	raw, _ := json.Marshal(c)
 	sealed, e := in.Identity.Seal(in.Policy, c.ID(), "repair-candidate", raw)
 	if e != nil {
-		return false, repair.ErrRepair
+		return false, staged("repair-command", repair.ErrRepair)
 	}
 	if _, e = repair.VerifyVerification(in.Policy, sealed, raw, time.Now()); e != nil {
-		return false, e
+		return false, staged("repair-command", e)
 	}
 	e = db.WithTx(ctx, func(tx *sql.Tx) error {
 		if e := store.RecordVerificationRepairHandoff(ctx, tx, f.VerificationID, c.WorkItemID, f.FailureDigest, "forwarded", raw); e != nil {
@@ -182,7 +195,7 @@ func VerificationHandoff(ctx context.Context, db *store.DB, load Loader) (bool, 
 		_, e = repair.VerifyVerification(latest.Policy, sealed, raw, time.Now())
 		return e
 	})
-	return e == nil, e
+	return e == nil, staged("repair-handoff-record", e)
 }
 
 func verificationStopHandoff(ctx context.Context, db *store.DB, load Loader, in Inputs, f store.VerificationRefusal, work, reason, child string, newOutcome bool) (bool, error) {
@@ -222,20 +235,20 @@ func verificationStopHandoff(ctx context.Context, db *store.DB, load Loader, in 
 // rewriting). The result is the refusal's reason and the canonical summary
 // the child reads: for a missing-tests refusal, exactly the empty summary
 // (ParseFailureRecord refuses any other), so its child gets only the fixed
-// feedback its reason selects.
+// feedback its reason selects; for a candidate-analysis refusal, its
+// analysis summary (repair.SummaryShape, issue #1872).
 func verificationSummary(ctx context.Context, tx *sql.Tx, id, payloadDigest, failureDigest string, v project.Verification) (string, []byte, error) {
 	record, digest, e := store.ReadVerificationFailureTx(ctx, tx, id, payloadDigest)
 	if e != nil || digest != failureDigest {
 		return "", nil, repair.ErrRepair
 	}
 	parsed, e := verificationflow.ParseFailureRecord(record, id, payloadDigest)
-	if e != nil || (parsed.Reason != store.VerificationFailureReason && !repair.FixedFeedbackRefusal(parsed.Reason)) {
+	if e != nil || (!repair.SummaryRefusal(parsed.Reason) && !repair.FixedFeedbackRefusal(parsed.Reason)) {
 		return "", nil, repair.ErrRepair
 	}
 	summary := repositorytests.FilterFailureSummary(parsed.Summary, repositorytests.SecretLiterals(v.Env))
 	raw, e := json.Marshal(summary)
-	if e != nil || !failuresummary.Valid(summary) || len(raw) > store.MaxVerificationRepairSummaryBytes ||
-		(repair.FixedFeedbackRefusal(parsed.Reason) && !failuresummary.IsEmpty(summary)) {
+	if e != nil || !failuresummary.Valid(summary) || len(raw) > store.MaxVerificationRepairSummaryBytes || !repair.SummaryShape(parsed.Reason, summary) {
 		return "", nil, repair.ErrRepair
 	}
 	return parsed.Reason, raw, nil
@@ -274,11 +287,22 @@ func verificationEffect(ctx context.Context, tx *sql.Tx, load Loader, receipt au
 		return nil, repair.ErrRepair
 	}
 	original, e := execution.Verify(in.Policy, signed, parent.Payload, time.Now())
-	// The original signed generation names the installed profile's digest,
-	// which verificationEnabled checked carries maxRepairs 1 and
-	// verificationRepair: the opt-in is the original's, never a later one.
-	if e != nil || original.Attempt != 1 || original.Repair != nil || original.ExternalReview != nil || original.ID() != c.Reference.ParentCandidateID ||
+	// The refused signed generation names the installed profile's digest,
+	// which verificationEnabled checked carries a repair budget and
+	// verificationRepair: the opt-in is the original's, never a later one
+	// (a repair child copies its original's digest). It is an original, or,
+	// under the per-kind budget, a review repair's child (childChain);
+	// "original" below is that parent generation.
+	if e != nil || original.ID() != c.Reference.ParentCandidateID ||
 		original.WorkItemID != c.WorkItemID || original.ProfileSHA256 != authority.Digest(in.Profile) || c.ExpiresAt > original.ExpiresAt {
+		return nil, repair.ErrRepair
+	}
+	lineage, found, e := store.ReadRepairChildTx(ctx, tx, original.ID())
+	if e != nil {
+		return nil, e
+	}
+	chain, ok := childChain(in.Runtime.Profile, original, lineage, found, true)
+	if !ok {
 		return nil, repair.ErrRepair
 	}
 	if authority.DecodeStrict(refusal.Verification.Receipt, &signed) != nil {
@@ -298,7 +322,7 @@ func verificationEffect(ctx context.Context, tx *sql.Tx, load Loader, receipt au
 	if e != nil {
 		return nil, e
 	}
-	allowance, e := store.LockRepairParent(ctx, tx, c.WorkItemID, original.ID(), parent.Record.AllocationID)
+	allowance, e := store.LockRepairParent(ctx, tx, c.WorkItemID, original.ID(), parent.Record.AllocationID, original.Attempt)
 	if e != nil {
 		return nil, e
 	}
@@ -312,17 +336,17 @@ func verificationEffect(ctx context.Context, tx *sql.Tx, load Loader, receipt au
 		return nil, repair.ErrRepair
 	}
 	child := original
-	child.Attempt = 2
+	child.Attempt = chain.Attempt
 	child.Repair = &c.Reference
 	// As a review repair child, it runs in its own window
 	// (execution.RepairExpiry) with the parent's unused calls and bytes;
 	// deriving still requires the original, the refused verification and
 	// this signed command to be valid now and after every wait below.
-	child.ExpiresAt = execution.RepairExpiry(time.Now(), in.Runtime.Profile.MaxSeconds, execution.StartSecondsFor(c.Repository, in.Policy.ProjectSHA256))
+	child.ExpiresAt = execution.RepairExpiryFor(time.Now(), c.Repository, in.Policy.ProjectSHA256, in.Runtime.Profile.MaxSeconds)
 	allowance.ExpiresAt = time.UnixMilli(child.ExpiresAt)
 	payload, _ := json.Marshal(child)
 	if e = store.InsertVerificationRepairReservation(ctx, tx, c.WorkItemID, c.Reference.VerificationID, c.Reference.FailureSHA256, original.ID(), parent.Record.AllocationID,
-		child.ID(), store.NewID(), authority.Digest(raw), payload, allowance, reason, summary); e != nil {
+		child.ID(), store.NewID(), authority.Digest(raw), payload, allowance, reason, summary, chain); e != nil {
 		return nil, e
 	}
 	latest, e := load(ctx)

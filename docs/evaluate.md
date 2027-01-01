@@ -114,12 +114,13 @@ does not pass `--check` as shipped. Copy it to a directory of your own, set
 | `owner` | Owner of the per-run repositories |
 | `corpus.roles` | Roles to evaluate, one cell each, in this order |
 | `model.upstream`, `model.credentialFile` | Passed to the installer |
+| `model.caFile` | Optional. PEM bundle of the CA certificates that sign an `https://` model upstream served under a private CA; passed as `--model-upstream-ca-file` (see [Private CA](operations/bring-your-own-model.md#private-ca-internal-endpoints)). The kit checks only that the file exists |
 | `model.cell` | Model label of the cell in every report, for example `hosted-api` or `local-llama` |
 | `cluster.name` | kind cluster, recreated for every cell. Only `ai-sdlc-eval-*` names are accepted. That is a naming restriction, not a protection. Without asking, the kit recreates only a cluster this run recorded installing. Deleting an existing installer-owned cluster that this run did not create needs `--confirm <name>@<cluster UID>`, which allows that exact cluster only (see [Run it](#run-it)). The installer's ownership checks still apply |
 | `cluster.provider`, `cluster.workers` | `podman` (default) or `docker`; workers (default 2, at most 4 as the installer allows). The kit's default shared storage needs at least one worker; a `go` or `python` cell can drop it with the install flag `shared-storage: false`, a `java` cell cannot |
 | `cluster.hostAllowlist` | Opt-in, `{"enabled": true, "keep": [...], "pruneNetwork": "..."}`: allowlist the node addresses in a host model service (`ai-sdlc-local-maas`) while the installer runs. Leave it out unless your host runs that service |
 | `run.attempts`, `run.timeoutMinutes`, `run.settleMinutes` | Battery budget (defaults 2, 15, 5). A corpus definition's own timeout raises `timeoutMinutes` |
-| `install.flags`, `install.roleFlags.<role>` | Extra `./install.sh local` flags, for all roles or one. `false` drops a kit default. The kit sets `cluster`, `provider`, `repository`, `project-manifest`, `images`, `model-upstream`, `model-credential-file` and `workers` itself |
+| `install.flags`, `install.roleFlags.<role>` | Extra `./install.sh local` flags, for all roles or one. `false` drops a kit default. The kit sets `cluster`, `provider`, `repository`, `project-manifest`, `images`, `model-upstream`, `model-credential-file`, `model-upstream-ca-file` and `workers` itself |
 | `output` | Report directory of this run |
 
 Each cell installs with these defaults:

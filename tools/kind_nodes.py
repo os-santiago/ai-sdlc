@@ -18,10 +18,13 @@ and the Tekton CI quotas decide how many CI pods run at once next to the
 node's own baseline and one verification run. The committed policy is
 runtime/k8s/deploy/local/node-resources.json.
 """
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
 import re
+import sys
+import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 LOCAL = ROOT / 'runtime/k8s/deploy/local'
@@ -299,12 +302,43 @@ def apply(run, provider, cluster, node, want):
     _command(run, [provider, 'update', *args, node], check=True)
     observed = inspect(run, provider, node)
     cgroup = _cgroup(run, provider, node, 'pids.max')
-    if (observed['pidsLimit'] != target or cgroup != str(target)
+    # Podman 4.9 may still report the creation limit after a successful update.
+    stale = observed['pidsLimit'] != target
+    detail = 'pids.max wanted %d, live inner %s, inspect %s' % (target, cgroup, observed['pidsLimit'])
+    if (cgroup != str(target) or (stale and provider != 'podman')
             or (want.get('memory') and observed['memory'] != want['memory'])
             or (want.get('cpus') and observed['cpus'] != want['cpus'])):
-        raise ValueError('The node container %s did not apply its resource limits' % node)
-    return {'node': node, 'pidsLimit': observed['pidsLimit'], 'memory': observed['memory'],
+        raise ValueError('The node container %s did not apply its resource limits (%s)' % (node, detail))
+    if stale:
+        print('Warning: stale Podman metadata for %s (%s)' % (node, detail), file=sys.stderr)
+    return {'node': node, 'pidsLimit': target, 'memory': observed['memory'],
             'cpus': observed['cpus'], 'changed': changed}
+
+
+@contextmanager
+def create_env(env, provider, want):
+    """The environment for ``kind create cluster``: on podman, a scoped
+    containers.conf selected through ``CONTAINERS_CONF_OVERRIDE`` so the node
+    containers are created with the requested pid limit.
+
+    Podman 4.9 applies ``podman update --pids-limit`` to the live cgroup but
+    keeps reporting the creation value in inspect (#1370), and an existing
+    node keeps its creation value, so a new cluster is created with the
+    limit rather than only updated to it later. The file sets only
+    pids_limit; the rest of the containers.conf chain still applies. An
+    existing operator override takes precedence over the temporary file."""
+    if provider != 'podman' or not want:
+        yield env
+        return
+    if env.get('CONTAINERS_CONF_OVERRIDE'):
+        print('Warning: preserving CONTAINERS_CONF_OVERRIDE. Set pids_limit = %d under [containers] '
+              'in that file to apply the limit at creation.' % want['pidsLimit'], file=sys.stderr)
+        yield env
+        return
+    with tempfile.NamedTemporaryFile(mode='w', prefix='kind-containers-', suffix='.conf') as config:
+        config.write('[containers]\npids_limit = %d\n' % want['pidsLimit'])
+        config.flush()
+        yield dict(env, CONTAINERS_CONF_OVERRIDE=config.name)
 
 
 def validate_options(args, cgroup_root=Path('/sys/fs/cgroup')):

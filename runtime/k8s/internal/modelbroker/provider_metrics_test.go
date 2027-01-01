@@ -2,6 +2,7 @@ package modelbroker
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -32,6 +33,8 @@ func TestObservedInvokeCountsOneBoundedOutcomePerCall(t *testing.T) {
 			w.WriteHeader(http.StatusUnauthorized)
 		case "unavailable":
 			w.WriteHeader(http.StatusServiceUnavailable)
+		case "too-large":
+			w.WriteHeader(http.StatusRequestEntityTooLarge)
 		case "redirect":
 			w.Header().Set("Location", "http://example.invalid/")
 			w.WriteHeader(http.StatusFound)
@@ -58,6 +61,7 @@ func TestObservedInvokeCountsOneBoundedOutcomePerCall(t *testing.T) {
 		{"ok", "generator", metrics.ModelSuccess},
 		{"unauthorized", "reviewer", metrics.ModelStatus4xx},
 		{"unavailable", "generator", metrics.ModelStatus5xx},
+		{"too-large", "generator", metrics.ModelRequestTooLarge},
 		{"redirect", "generator", metrics.ModelStatusOther},
 		{"html", "reviewer", metrics.ModelInvalidResponse},
 		{"user-role", "generator", metrics.ModelInvalidResponse},
@@ -134,3 +138,23 @@ func TestObservedInvokeCountsOneBoundedOutcomePerCall(t *testing.T) {
 type roundTripper func(*http.Request) (*http.Response, error)
 
 func (f roundTripper) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// The gateway's 413 (issue #1015) is its own error and outcome: the request
+// does not fit the upstream even compacted. It is still a provider failure.
+func TestGateway413IsUpstreamRequestTooLarge(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusRequestEntityTooLarge)
+		_, _ = io.WriteString(w, `{"error":{"message":"upstream request too large"}}`)
+	}))
+	defer server.Close()
+	provider, err := NewProvider(ProviderConfig{Endpoint: server.URL + "/v1/chat/completions", BearerToken: strings.Repeat("x", 32), AllowLoopbackHTTP: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, outcome, err := provider.call(context.Background(), []byte(`{}`), 1024)
+	if raw != nil || outcome != metrics.ModelRequestTooLarge || !errors.Is(err, ErrUpstreamRequestTooLarge) || !errors.Is(err, ErrProvider) {
+		t.Fatal("gateway 413", outcome, err)
+	}
+}

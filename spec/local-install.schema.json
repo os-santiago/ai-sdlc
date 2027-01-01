@@ -74,6 +74,7 @@
         "kind",
         "konflux"
       ],
+      "default": "kind",
       "description": "kind creates an owned runtime cluster; konflux uses an existing owned supply-chain cluster with frozen default or explicitly approved build capability."
     },
     "buildBundle": {
@@ -111,24 +112,31 @@
       "type": "boolean",
       "description": "Also resolve a listed reviewer's thread answered as outdated; no other thread, and no thread by a login outside externalReviewActors, is ever resolved as not applicable. Default false. Requires externalReviewRepair."
     },
+    "ciFailureRepair": {
+      "type": "boolean",
+      "description": "Decide a bounded CI-failure repair round when a required check fails on a published pull request, from the check run's structured evidence only (docs/operations/ci-failure-repair.md); disabled by default. Requires publication, merge and independent review."
+    },
     "externalReviewRepair": {
       "type": "boolean",
       "description": "Verify the publication credential for external review repair (reply to and resolve third-party review threads); disabled by default. Requires publication, merge and independent review."
     },
     "generationSeconds": {
       "type": "integer",
+      "default": 600,
       "minimum": 600,
       "maximum": 1800,
       "description": "Generation time budget in seconds, recorded in the execution configuration; defaults to 600. Requires the candidate or verification profile."
     },
     "generationSteps": {
       "type": "integer",
+      "default": 24,
       "minimum": 24,
       "maximum": 64,
       "description": "Generation SCC tool-step budget, recorded in the execution configuration; defaults to 24. Requires the candidate or verification profile; above 24 also requires the --model-upstream installation option."
     },
     "generationAnswerTokens": {
       "type": "integer",
+      "default": 4096,
       "minimum": 4096,
       "maximum": 8192,
       "description": "Requested output tokens per generator model answer (the profile's maxTokens), recorded in the execution configuration; defaults to 4096. Requires the candidate or verification profile; above 4096 also requires the --model-upstream installation option."
@@ -376,6 +384,36 @@
           },
           "profile": {
             "const": "verification"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "ciFailureRepair"
+        ],
+        "properties": {
+          "ciFailureRepair": {
+            "const": true
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "publication",
+          "merge",
+          "independentReview"
+        ],
+        "properties": {
+          "publication": {
+            "const": true
+          },
+          "merge": {
+            "const": true
+          },
+          "independentReview": {
+            "const": true
           }
         }
       }

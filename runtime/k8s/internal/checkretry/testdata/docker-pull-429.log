@@ -1,0 +1,3 @@
+2026-12-16T18:01:58.4410021Z ##[group]Run docker pull postgres:17
+2026-12-16T18:01:59.0000000Z Error response from daemon: toomanyrequests: You have reached your unauthenticated pull rate limit. https://www.docker.com/increase-rate-limit
+2026-12-16T18:01:59.1000000Z ##[error]Process completed with exit code 1.

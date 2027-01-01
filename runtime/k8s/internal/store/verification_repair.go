@@ -33,8 +33,13 @@ type VerificationRefusal struct {
 
 // NextVerificationRefusal returns the oldest refusal fact without a decision
 // whose verification is cleaned up: no repair decision runs before the
-// refused candidate's verification pods are retired.
-func (db *DB) NextVerificationRefusal(ctx context.Context) (VerificationRefusal, error) {
+// refused candidate's verification pods are retired. It reads only the
+// policy repository's generations (#1642): another repository's refusal,
+// left by a repository rotation, is never decided under this policy.
+func (db *DB) NextVerificationRefusal(ctx context.Context, repository string) (VerificationRefusal, error) {
+	if !laneRepository.MatchString(repository) {
+		return VerificationRefusal{}, ErrExecution
+	}
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	if AssertComponent(ctx, db.Pool, "verifier") != nil {
@@ -44,7 +49,8 @@ func (db *DB) NextVerificationRefusal(ctx context.Context) (VerificationRefusal,
 	err := db.Pool.QueryRowContext(ctx, `SELECT f.verification_id,f.payload_digest,f.failure_digest,f.created_at FROM verification_refusals f JOIN verification_requests v ON v.id=f.verification_id
  WHERE v.state='failed' AND v.reason='comparison-failed' AND v.cleanup_state='complete' AND v.payload_digest=f.payload_digest
  AND NOT EXISTS(SELECT 1 FROM verification_repair_handoffs h WHERE h.verification_id=f.verification_id)
- ORDER BY f.created_at,f.verification_id LIMIT 1`).Scan(&r.VerificationID, &r.PayloadDigest, &r.FailureDigest, &r.RecordedAt)
+ AND EXISTS(SELECT 1 FROM execution_requests e WHERE e.id=v.candidate_id AND e.repository=$1)
+ ORDER BY f.created_at,f.verification_id LIMIT 1`, repository).Scan(&r.VerificationID, &r.PayloadDigest, &r.FailureDigest, &r.RecordedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return VerificationRefusal{}, nil
 	}
@@ -100,9 +106,13 @@ func RecordVerificationRepairHandoff(ctx context.Context, tx *sql.Tx, id, work, 
 
 // NextVerificationRejectedStop returns the oldest decision that needs a
 // signed rejection fact: a terminal outcome, or a forwarded repair whose
-// child can no longer reach the worker (repairUnreachable). No execution
-// is manufactured.
-func (db *DB) NextVerificationRejectedStop(ctx context.Context) (id, reason, child string, err error) {
+// child can no longer reach the worker (repairUnreachableFor). No execution
+// is manufactured. Only decisions of repository (the policy repository)
+// are returned.
+func (db *DB) NextVerificationRejectedStop(ctx context.Context, repository string) (id, reason, child string, err error) {
+	if !laneRepository.MatchString(repository) {
+		return "", "", "", ErrExecution
+	}
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	if AssertComponent(ctx, db.Pool, "verifier") != nil {
@@ -112,8 +122,9 @@ func (db *DB) NextVerificationRejectedStop(ctx context.Context) (id, reason, chi
  FROM verification_repair_handoffs h JOIN model_budgets b ON b.work_item_uuid=h.work_item_uuid
  LEFT JOIN execution_repairs r ON r.work_item_uuid=h.work_item_uuid AND r.parent_verification_id=h.verification_id
  WHERE NOT EXISTS(SELECT 1 FROM verification_repair_stops s WHERE s.verification_id=h.verification_id)
- AND (h.outcome<>'forwarded' OR (`+repairUnreachable+` AND NOT EXISTS(SELECT 1 FROM execution_requests e WHERE e.id=r.child_request_id)))
- ORDER BY h.created_at,h.verification_id LIMIT 1`).Scan(&id, &reason, &child)
+ AND (h.outcome<>'forwarded' OR (`+repairUnreachableFor(verificationParentCandidate("h.verification_id"))+` AND NOT EXISTS(SELECT 1 FROM execution_requests e WHERE e.id=r.child_request_id)))
+ AND EXISTS(SELECT 1 FROM verification_requests q JOIN execution_requests e ON e.id=q.candidate_id WHERE q.id=h.verification_id AND e.repository=$1)
+ ORDER BY h.created_at,h.verification_id LIMIT 1`, repository).Scan(&id, &reason, &child)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", "", "", nil
 	}
@@ -146,7 +157,7 @@ func RecordVerificationRejectedStop(ctx context.Context, tx *sql.Tx, s repair.Ve
 			return ErrExecution
 		}
 		var eligible bool
-		if tx.QueryRowContext(ctx, `SELECT `+repairUnreachable+` AND COALESCE(r.child_request_id,'')=$2
+		if tx.QueryRowContext(ctx, `SELECT `+repairUnreachableFor(verificationParentCandidate("$3"))+` AND COALESCE(r.child_request_id,'')=$2
  AND NOT EXISTS(SELECT 1 FROM execution_requests e WHERE e.id=r.child_request_id)
  FROM model_budgets b LEFT JOIN execution_repairs r ON r.work_item_uuid=b.work_item_uuid AND r.parent_verification_id=$3 WHERE b.work_item_uuid=$1`, s.WorkItemID, s.UnstartedChildID, s.VerificationID).Scan(&eligible) != nil || !eligible {
 			return ErrExecution
@@ -243,18 +254,19 @@ const MaxVerificationRepairSummaryBytes = 4096
 // inserts the child lineage (parent_verification_id), the child allowance
 // and the filtered summary the child reads, with the refusal's reason (a
 // missing-tests reason only with the empty summary; schema 55 binds the
-// reason to the failure record's). The work item key keeps one repair of
-// either kind per issue.
-func InsertVerificationRepairReservation(ctx context.Context, tx *sql.Tx, work, verification, failureDigest, parent, parentAllocation, child, childAllocation, handoffDigest string, payload []byte, a RepairAllowance, reason string, summary []byte) error {
+// reason to the failure record's). The lineage keys keep one repair per kind
+// and attempt of an issue, and the chain key keeps one repair of either kind
+// under the shared budget (0112).
+func InsertVerificationRepairReservation(ctx context.Context, tx *sql.Tx, work, verification, failureDigest, parent, parentAllocation, child, childAllocation, handoffDigest string, payload []byte, a RepairAllowance, reason string, summary []byte, chain RepairChain) error {
 	if AssertComponent(ctx, tx, "orchestrator") != nil || len(payload) < 1 || len(payload) > 16384 || !modelDigest.MatchString(handoffDigest) || !modelDigest.MatchString(failureDigest) ||
-		len(summary) < 1 || len(summary) > MaxVerificationRepairSummaryBytes || !repairFeedback(reason, summary) {
+		len(summary) < 1 || len(summary) > MaxVerificationRepairSummaryBytes || !repairFeedback(reason, summary) || !chain.valid() {
 		return ErrExecution
 	}
 	var found string
 	if tx.QueryRowContext(ctx, `SELECT verification_id FROM verification_repair_handoffs WHERE verification_id=$1 AND work_item_uuid=$2 AND outcome='forwarded' AND payload_digest=$3`, verification, work, handoffDigest).Scan(&found) != nil {
 		return ErrExecution
 	}
-	if _, e := tx.ExecContext(ctx, `INSERT INTO execution_repairs(work_item_uuid,parent_verification_id,parent_candidate_id,parent_allocation_id,child_request_id,child_allocation_id,handoff_digest,child_payload,expires_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)`, work, verification, parent, parentAllocation, child, childAllocation, handoffDigest, payload, a.ExpiresAt); e != nil {
+	if _, e := tx.ExecContext(ctx, `INSERT INTO execution_repairs(work_item_uuid,parent_verification_id,parent_candidate_id,parent_allocation_id,child_request_id,child_allocation_id,handoff_digest,child_payload,expires_at,attempt,repair_budget,parent_repair_child) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`, work, verification, parent, parentAllocation, child, childAllocation, handoffDigest, payload, a.ExpiresAt, chain.Attempt, chain.Budget, chain.parentChild(parent)); e != nil {
 		return ErrExecution
 	}
 	if _, e := tx.ExecContext(ctx, `INSERT INTO repair_model_budgets(work_item_uuid,allocation_id,max_calls,max_input_bytes,max_output_bytes,response_limit,expires_at) VALUES($1,$2,$3,$4,$5,$6,$7)`, work, childAllocation, a.Limits.Calls, a.Limits.InputBytes, a.Limits.OutputBytes, a.ResponseLimit, a.ExpiresAt); e != nil {
@@ -267,12 +279,16 @@ func InsertVerificationRepairReservation(ctx context.Context, tx *sql.Tx, work, 
 }
 
 // repairFeedback reports whether a child's feedback row is well formed: a
-// "candidate-failed" summary, or a missing-tests reason with exactly the
+// "candidate-failed" or "candidate-analysis" summary, or a fixed-feedback reason with exactly the
 // canonical empty summary (its child gets fixed feedback and nothing
 // candidate-derived).
 func repairFeedback(reason string, summary []byte) bool {
-	if reason == VerificationFailureReason {
-		return true
+	if repair.SummaryRefusal(reason) {
+		// A valid summary of the shape its reason admits: a candidate-failed
+		// summary never lists analysis failures, a candidate-analysis one
+		// only them (repair.SummaryShape, issue #1872).
+		var s failuresummary.Summary
+		return authority.DecodeStrict(summary, &s) == nil && failuresummary.Valid(s) && repair.SummaryShape(reason, s)
 	}
 	empty, _ := json.Marshal(failuresummary.Empty())
 	return repair.FixedFeedbackRefusal(reason) && bytes.Equal(summary, empty)
@@ -300,14 +316,14 @@ func (db *DB) ReadVerificationRepairPreparation(ctx context.Context, request str
  JOIN execution_requests original ON original.id=r.parent_candidate_id AND original.work_item_uuid=r.work_item_uuid
  JOIN work_items w ON w.uuid=r.work_item_uuid
  WHERE r.child_request_id=$1 AND r.parent_review_id IS NULL AND r.expires_at>clock_timestamp() AND b.expires_at=r.expires_at
- AND original.attempt=1 AND original.state='stopped' AND original.stop_reason='candidate-captured' AND w.status='running'
+ AND original.attempt=r.attempt-1 AND original.state='stopped' AND original.stop_reason='candidate-captured' AND w.status='running'
  AND (b.state IN ('reserved','active') OR (b.state='stopped' AND b.stop_reason='candidate-captured')
  OR (b.state='stopped' AND b.stop_reason='uncertain-outcome' AND EXISTS(SELECT 1 FROM execution_failures ef WHERE ef.request_id=r.child_request_id AND ef.exit_code=$2)))`, request, candidate.ModelFailureExitCode).Scan(&parent, &verification, &failure, &reason, &child, &summary, &digest, &calls) != nil ||
 		!bytes.Equal(child, payload) || len(summary) < 1 || len(summary) > MaxVerificationRepairSummaryBytes || authority.Digest(summary) != digest || !repairFeedback(reason, summary) {
 		return deny()
 	}
 	var s failuresummary.Summary
-	if authority.DecodeStrict(summary, &s) != nil || !failuresummary.Valid(s) {
+	if authority.DecodeStrict(summary, &s) != nil || !failuresummary.Valid(s) || !repair.SummaryShape(reason, s) {
 		return deny()
 	}
 	if canonical, _ := json.Marshal(s); !bytes.Equal(canonical, summary) {
@@ -319,9 +335,11 @@ func (db *DB) ReadVerificationRepairPreparation(ctx context.Context, request str
 	}
 	a := repair.Assignment{Reference: repair.Reference{ParentCandidateID: parent, VerificationID: verification, FailureSHA256: failure, ParentTreeSHA256: p.Record.CandidateTreeSHA256, OriginalTreeSHA256: p.Record.SourceTreeSHA256},
 		VerificationFailure: &s, RemainingCalls: calls}
-	if reason != VerificationFailureReason {
+	if !repair.SummaryRefusal(reason) {
 		// A missing-tests refusal: the child gets the reason of its fixed
-		// feedback and no summary (repairFeedback checked it is empty).
+		// feedback and no summary (repairFeedback checked it is empty). A
+		// candidate-analysis child keeps its analysis summary, which
+		// selects its own prompt section (issue #1872).
 		a.VerificationFailure, a.Refusal = nil, reason
 	}
 	return a, p, nil

@@ -15,6 +15,7 @@
       - ai_sdlc_production_base_repository is match('^[a-z0-9]+([._-][a-z0-9]+)*$')
       - ai_sdlc_production_registry_user is match('^[a-z0-9][a-z0-9-]{0,31}$')
       - ai_sdlc_production_repository is match('^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}/[A-Za-z0-9_.-]{1,100}$')
+      - ai_sdlc_production_system is string and ai_sdlc_production_system is match('^[A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?\Z')
       - ai_sdlc_production_revision == '' or ai_sdlc_production_revision is match('^[0-9a-f]{40}$')
       - ai_sdlc_production_modules | length > 0
       - ai_sdlc_production_modules | map(attribute='name') | unique | length == ai_sdlc_production_modules | length
@@ -49,7 +50,7 @@
         or ai_sdlc_production_base_keep_digest is match('^sha256:[0-9a-f]{64}$')
     fail_msg: >-
       Invalid production inputs: lowercase namespaces, the registry host registry.<namespace>.svc.cluster.local,
-      an IPv4 cluster IP, images pinned by digest, owner/name, a full revision (or empty), distinct modules,
+      an IPv4 cluster IP, images pinned by digest, owner/name, a system label value, a full revision (or empty), distinct modules,
       the exposure nodeport or route, a DNS apps domain (or empty) and an absolute CA file path (or empty);
       the platform kind or openshift (openshift: exposure route, a DNS registry endpoint, a RuntimeClass name
       and an absolute project manifest path, each or empty; a pusher token wait of 0 to 600 seconds;
@@ -59,11 +60,25 @@
 - name: Validate the modules
   ansible.builtin.assert:
     that:
-      - item.name is match('^[a-z0-9]+([._-][a-z0-9]+)*$')
-      - item.database_service is match('^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$')
-      - item.database is match('^[a-z_][a-z0-9_]{0,62}$')
-      - item.database_user is match('^[a-z_][a-z0-9_]{0,62}$')
-      - item.datasource in ['jdbc', 'reactive']
+      # name: an RFC 1035 label (it names the Service) and a maven-image
+      # --image name (tools/tekton_ci_run.py IMAGE_NAME): no consecutive hyphens.
+      # \Z, not $: $ would also accept a trailing newline (openshift up uses fullmatch).
+      - item.name is string and item.name | length <= 63 and item.name is match('^[a-z][a-z0-9]*(-[a-z0-9]+)*\Z')
+      # path (optional): the module directory, "." or a relative directory
+      # without dot segments (the Tekton CI catalog's module key).
+      - >-
+        item.path is not defined or item.path == '.'
+        or (item.path is string and item.path is match('^[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*$')
+            and not ('/' ~ item.path ~ '/') is search('/[.][.]?/'))
+      # The database is all or nothing: database_service with its database,
+      # user and datasource kind, or none of them.
+      - >-
+        item.database_service is defined
+        or (item.database is not defined and item.database_user is not defined and item.datasource is not defined)
+      - item.database_service is not defined or item.database_service is match('^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$')
+      - item.database_service is not defined or item.database | default('') is match('^[a-z_][a-z0-9_]{0,62}$')
+      - item.database_service is not defined or item.database_user | default('') is match('^[a-z_][a-z0-9_]{0,62}$')
+      - item.database_service is not defined or item.datasource | default('') in ['jdbc', 'reactive']
       - item.port | int > 0 and item.port | int < 65536
       - ai_sdlc_production_exposure == 'route' or (item.node_port | default(0) | int >= 30000 and item.node_port | default(0) | int <= 32767)
       - ai_sdlc_production_exposure != 'route' or (item.name ~ '-' ~ ai_sdlc_production_namespace) | length <= 63
@@ -71,9 +86,11 @@
         ai_sdlc_production_exposure != 'route' or ai_sdlc_production_apps_domain == ''
         or (item.name ~ '-' ~ ai_sdlc_production_namespace ~ '.' ~ ai_sdlc_production_apps_domain) | length <= 253
       - item.smoke is match('^/[A-Za-z0-9/_.-]*$')
+      - item.page | default('/') == '' or item.page | default('/') is match('^/[A-Za-z0-9/_.-]*$')
     fail_msg: >-
-      Invalid production module {{ item.name | default('?') }}: name, database names, datasource (jdbc or reactive),
-      port, NodePort (30000-32767, nodeport exposure), smoke path, or (route exposure)
+      Invalid production module {{ item.name | default('?') }}: name (an RFC 1035 label without consecutive hyphens), path ("." or a relative directory
+      without dot segments), database (database_service, database, database_user and datasource jdbc or reactive,
+      all or none), port, NodePort (30000-32767, nodeport exposure), smoke and page paths, or (route exposure)
       name and namespace longer than one DNS label or a Route host over 253 characters.
     quiet: true
   loop: "{{ ai_sdlc_production_modules }}"

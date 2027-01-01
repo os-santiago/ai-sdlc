@@ -339,6 +339,25 @@ reconciled request is not published. To deliver the issue again, re-label it:
    issue is then admitted, generated, verified, reviewed and published again from
    the start, under a new claim and a new branch name.
 
+Step 2 is not required for correctness. Each `labeled` event has its own
+identity, and intake binds the newest one into the issue revision, so a label
+removed and added back between two scans is still a new authorization.
+Intake records it as a new eligible generation, or holds it behind another
+issue's active lane ([repository lanes](repository-lanes.md)), as it would
+after a slow re-label. Waiting one poll lets the flow console show the
+withdrawal before the new generation.
+
+If intake scans are failing at that time (`intake scan incomplete`, see
+[intake backoff](intake-backoff.md)), the new generation's evidence can be
+older than its window when the worker picks it up: the repository's intake
+watermark itself is old. The request then stays queued
+(`source-preflight-snapshot-stale`) until a complete scan refreshes the
+evidence, within the request's expiry ([source availability](source-availability.md)).
+It is not retired as `authority-revoked` (#1286). This applies only to
+repository-wide staleness: when scans are healthy but the new generation's own
+observation is old (for example it is held behind another issue's lane), the
+request is retired as `authority-revoked` as before.
+
 ### Leftover branch or pull request (decision, can be changed later)
 
 The runtime never deletes or closes anything on the forge, and reconciliation

@@ -16,7 +16,7 @@ import subprocess
 import tempfile
 
 import fixture_runtime_class
-from network_probe import cleanup_namespace
+from network_probe import await_terminating_predecessor, cleanup_namespace
 from verify_pod_transport import TransportFixture
 from verify_verification_flow import verify as verify_behavior
 from model_fixture_environment import provider_environment
@@ -76,6 +76,8 @@ def verify(kubectl, worker, mailbox, candidate_binary, review_binary, source_sha
 
     previous = os.environ.get('AI_SDLC_REVIEW_CONTROL')
     try:
+        # The name is fixed: a previous scenario's namespace may still be terminating (#1364).
+        await_terminating_predecessor(command, namespace)
         created = json.loads(command(['create', '-f', '-', '-o', 'json'], {
             'apiVersion': 'v1', 'kind': 'Namespace', 'metadata': {'name': namespace,
             'labels': {'pod-security.kubernetes.io/enforce': 'restricted'}}}))
@@ -118,9 +120,8 @@ def verify(kubectl, worker, mailbox, candidate_binary, review_binary, source_sha
         try:
             fixture_runtime_class.revoke(command, sandbox_grant)
         finally:
-            if uid:
-                cleanup_namespace(command, namespace, uid)
-    return dict(result, reviewerNamespaceRemoved=True, reviewerResourcesConfirmedRemoved=scenario != 'lost-config-reply',
+            removed = cleanup_namespace(command, namespace, uid) if uid else False
+    return dict(result, reviewerNamespaceRemoved=removed, reviewerResourcesConfirmedRemoved=scenario != 'lost-config-reply',
                 unknownResourcePreserved=scenario == 'lost-config-reply',
                 reviewerServiceAccountSeparated=True)
 

@@ -80,6 +80,11 @@ type Verification struct {
 	// loopback (see Service). Omitted when absent, so manifests without
 	// them keep their canonical form, digest and verifier settings.
 	Services []Service `json:"services,omitempty"`
+	// Format is an optional deterministic formatter the runtime runs on a
+	// candidate before verification (see format.go). Omitted when absent,
+	// so manifests without it keep their canonical form, digest and
+	// verifier settings.
+	Format *Format `json:"format,omitempty"`
 }
 
 // Analysis declares static analysis commands (for example go vet ./...) that
@@ -103,14 +108,22 @@ const (
 )
 
 func (a Analysis) validate(workingDir string) error {
-	if len(a.Commands) == 0 || len(a.Commands) > MaxAnalysisCommands ||
-		a.TimeoutSeconds < MinAnalysisTimeoutSeconds || a.TimeoutSeconds > MaxAnalysisTimeoutSeconds ||
-		len(a.Commands)*a.TimeoutSeconds > MaxAnalysisTotalSeconds {
-		return ErrManifest
+	if len(a.Commands) == 0 || len(a.Commands) > MaxAnalysisCommands {
+		return sizeErr("verification.analysis.commands", len(a.Commands), 1, MaxAnalysisCommands)
 	}
-	for _, command := range a.Commands {
-		if !ValidCommand(command, workingDir) {
-			return ErrManifest
+	if a.TimeoutSeconds < MinAnalysisTimeoutSeconds || a.TimeoutSeconds > MaxAnalysisTimeoutSeconds {
+		return outside("verification.analysis.timeoutSeconds", a.TimeoutSeconds, MinAnalysisTimeoutSeconds, MaxAnalysisTimeoutSeconds)
+	}
+	if len(a.Commands)*a.TimeoutSeconds > MaxAnalysisTotalSeconds {
+		return invalid("verification.analysis", "runs %d commands x %d s = %d s, above the %d s total",
+			len(a.Commands), a.TimeoutSeconds, len(a.Commands)*a.TimeoutSeconds, MaxAnalysisTotalSeconds)
+	}
+	if workingDir != "" && cleanPath(workingDir) != nil {
+		return asField("verification.workingDir", cleanPath(workingDir))
+	}
+	for i, command := range a.Commands {
+		if err := commandProblem(fmt.Sprintf("verification.analysis.commands[%d]", i), command); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -143,31 +156,47 @@ func (v Verification) SearchPath() []string {
 	return strings.Split(v.Env["PATH"], ":")
 }
 
-func validEnv(env map[string]string) bool {
+func validEnv(env map[string]string) bool { return envProblem(env) == nil }
+
+// envProblem names the verification.env entry that is refused. A variable is
+// named only when its name is in the reviewed character set; its value never
+// is.
+func envProblem(env map[string]string) error {
 	if len(env) > MaxEnv {
-		return false
+		return sizeErr("verification.env", len(env), 0, MaxEnv)
 	}
-	for name, value := range env {
-		if !envName.MatchString(name) || reservedEnv[name] || strings.HasPrefix(name, "LD_") || value == "" ||
-			len(value) > MaxEnvValueBytes || strings.IndexFunc(value, hiddenRune) >= 0 {
-			return false
+	for _, name := range sortedKeys(env) {
+		value := env[name]
+		if !envName.MatchString(name) {
+			return invalid("verification.env", "has a variable name outside [A-Z][A-Z0-9_]{0,63}")
+		}
+		field := keyField("verification.env", name)
+		switch {
+		case reservedEnv[name] || strings.HasPrefix(name, "LD_"):
+			return invalid(field, "is reserved (HOME, TMPDIR, CI, LC_ALL, TZ and LD_* cannot be set)")
+		case value == "":
+			return invalid(field, "is empty")
+		case len(value) > MaxEnvValueBytes:
+			return invalid(field, "is %d bytes, above %d", len(value), MaxEnvValueBytes)
+		case strings.IndexFunc(value, hiddenRune) >= 0:
+			return invalid(field, "holds a control or format character")
 		}
 	}
 	if path, ok := env["PATH"]; ok {
-		for _, dir := range strings.Split(path, ":") {
+		for i, dir := range strings.Split(path, ":") {
 			if !strings.HasPrefix(dir, "/") || (dir != "/" && cleanPath(dir[1:]) != nil) {
-				return false
+				return invalid("verification.env.PATH", "entry %d is not an absolute, clean directory", i+1)
 			}
 			// Tools come from the toolchain image, never from directories the
 			// repository or the run can write.
 			for _, writable := range []string{"/workspaces", "/tmp", "/runner"} {
 				if dir == writable || strings.HasPrefix(dir, writable+"/") {
-					return false
+					return invalid("verification.env.PATH", "entry %d is under %s, which the run can write", i+1, writable)
 				}
 			}
 		}
 	}
-	return true
+	return nil
 }
 
 // Generation declares reviewed inputs for the generation sandbox. It requires
@@ -201,11 +230,11 @@ var toolchainExcluded = []string{"/workspaces", "/tmp", "/runner", "/proc", "/sy
 // writable and kernel directories.
 func ValidateToolchainRoot(root string) error {
 	if len(root) < 2 || len(root) > MaxToolchainRootBytes || root[0] != '/' || cleanPath(root[1:]) != nil {
-		return ErrManifest
+		return invalid("path", "is not an absolute, clean directory of 2..%d bytes other than /", MaxToolchainRootBytes)
 	}
 	for _, excluded := range toolchainExcluded {
 		if root == excluded || strings.HasPrefix(root, excluded+"/") {
-			return ErrManifest
+			return invalid("path", "is or is under %s", excluded)
 		}
 	}
 	return nil
@@ -213,7 +242,7 @@ func ValidateToolchainRoot(root string) error {
 
 func (g Generation) validate() error {
 	if g.Toolchain == nil {
-		return ErrManifest
+		return invalid("generation.toolchain", "is required")
 	}
 	return g.Toolchain.validate()
 }
@@ -347,28 +376,55 @@ func ValidEnv(env map[string]string) bool { return validEnv(env) }
 // ValidCommand reports whether command and workingDir are a valid
 // Verification.Command and Verification.WorkingDir.
 func ValidCommand(command []string, workingDir string) bool {
-	if len(command) == 0 || len(command) > 32 || (workingDir != "" && cleanPath(workingDir) != nil) {
+	if workingDir != "" && cleanPath(workingDir) != nil {
 		return false
 	}
-	for _, arg := range command {
-		if arg == "" || len(arg) > MaxCommandArgBytes || strings.IndexFunc(arg, hiddenRune) >= 0 {
-			return false
+	return commandProblem("command", command) == nil
+}
+
+// MaxCommandArgs bounds the words of one command.
+const MaxCommandArgs = 32
+
+// commandProblem names the refused word of a command by its position, never
+// by its value.
+func commandProblem(field string, command []string) error {
+	if len(command) == 0 || len(command) > MaxCommandArgs {
+		return sizeErr(field, len(command), 1, MaxCommandArgs)
+	}
+	for i, arg := range command {
+		switch {
+		case arg == "":
+			return invalid(field, "argument %d is empty", i)
+		case len(arg) > MaxCommandArgBytes:
+			return invalid(field, "argument %d is %d bytes, above %d", i, len(arg), MaxCommandArgBytes)
+		case strings.IndexFunc(arg, hiddenRune) >= 0:
+			return invalid(field, "argument %d holds a control or format character", i)
 		}
 	}
-	return true
+	return nil
 }
 
 // ValidImage reports whether image is a pinned verification image reference.
 func ValidImage(image string) bool { return pinnedImage.MatchString(image) }
 
 func (t Toolchain) validate() error {
-	if ValidateToolchainRoot(t.Root) != nil || len(t.Path) == 0 || len(t.Path) > MaxToolchainPath {
-		return ErrManifest
+	if err := ValidateToolchainRoot(t.Root); err != nil {
+		return asField("generation.toolchain.root", err)
+	}
+	if len(t.Path) == 0 || len(t.Path) > MaxToolchainPath {
+		return sizeErr("generation.toolchain.path", len(t.Path), 1, MaxToolchainPath)
 	}
 	seen := map[string]bool{}
-	for _, dir := range t.Path {
-		if len(dir) > MaxToolchainRootBytes || cleanPath(dir) != nil || seen[dir] {
-			return ErrManifest
+	for i, dir := range t.Path {
+		field := fmt.Sprintf("generation.toolchain.path[%d]", i)
+		if len(dir) > MaxToolchainRootBytes {
+			return invalid(field, "is %d bytes, above %d", len(dir), MaxToolchainRootBytes)
+		}
+		if err := cleanPath(dir); err != nil {
+			return asField(field, err)
+		}
+		if seen[dir] {
+			return invalid(field, "repeats an earlier entry")
 		}
 		seen[dir] = true
 	}
@@ -392,7 +448,21 @@ type Publication struct {
 	// without it keep their canonical form and digest. Absent means
 	// DefaultCommitIdentity.
 	CommitIdentity *CommitIdentity `json:"commitIdentity,omitempty"`
+	// OutOfScopeModules optionally lists the repository's other top-level
+	// modules: directories publication never takes (issue #1353). Admission
+	// scope fit refuses an issue whose declarations name only these modules
+	// (scope-out-of-bounds) instead of treating them as unknown names. It
+	// grants and denies no path: publication still reads Allow and Deny
+	// only. Omitted when absent, so manifests without it keep their
+	// canonical form and digest.
+	OutOfScopeModules []string `json:"outOfScopeModules,omitempty"`
 }
+
+// MaxOutOfScopeModules bounds publication.outOfScopeModules.
+const MaxOutOfScopeModules = 64
+
+// MaxOutOfScopeModuleBytes bounds each publication.outOfScopeModules entry.
+const MaxOutOfScopeModuleBytes = 256
 
 // CommitIdentity is the author and committer of every commit a publication
 // creates, and the identity of its Signed-off-by trailer.
@@ -426,9 +496,12 @@ var commitEmail = regexp.MustCompile(`^[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]{1,63}
 func (c CommitIdentity) Validate() error {
 	if len(c.Name) == 0 || len(c.Name) > 100 || !utf8.ValidString(c.Name) || strings.ContainsAny(c.Name, "<>") ||
 		strings.IndexFunc(c.Name, hiddenRune) >= 0 || strings.IndexFunc(c.Name, separatorRune) >= 0 ||
-		gitCrud(c.Name[0]) || gitCrud(c.Name[len(c.Name)-1]) || spaceEnd(c.Name) ||
-		len(c.Email) > 254 || !commitEmail.MatchString(c.Email) {
-		return ErrManifest
+		gitCrud(c.Name[0]) || gitCrud(c.Name[len(c.Name)-1]) || spaceEnd(c.Name) {
+		return invalid("publication.commitIdentity.name", "must be 1..100 bytes of UTF-8 without <, >, control or separator characters, "+
+			"and must not start or end with white space or . , : ; < > \" \\ '")
+	}
+	if len(c.Email) > 254 || !commitEmail.MatchString(c.Email) {
+		return invalid("publication.commitIdentity.email", "is not a plain address of at most 254 bytes (local@domain.tld)")
 	}
 	return nil
 }
@@ -489,24 +562,26 @@ func ParseManifest(raw []byte) (Manifest, error) {
 	// Object keys must be ASCII (escaped or literal): encoding/json folds
 	// Unicode keys (for example U+017F to "s"), which would let a duplicate
 	// key escape the strict decoder. Values may use JSON escapes.
-	if len(raw) == 0 || len(raw) > MaxManifestBytes || asciiKeys(raw) != nil {
-		return Manifest{}, ErrManifest
+	if len(raw) == 0 || len(raw) > MaxManifestBytes {
+		return Manifest{}, invalid("manifest", "is %d bytes; it needs 1..%d", len(raw), MaxManifestBytes)
 	}
-	if len(raw) == 0 || len(raw) > MaxManifestBytes || authority.DecodeStrict(raw, &m) != nil || explicitMerge(raw) != nil {
-		return Manifest{}, ErrManifest
+	if err := asciiKeys(raw); err != nil {
+		return Manifest{}, err
+	}
+	// The decoder's own message may quote input; the refusal names the rule.
+	if authority.DecodeStrict(raw, &m) != nil {
+		return Manifest{}, invalid("manifest", "is not strict ai-sdlc.project/v1 JSON (an unknown field, a duplicate key, a wrong type or trailing data)")
+	}
+	if err := explicitMerge(raw); err != nil {
+		return Manifest{}, err
 	}
 	if err := m.Validate(); err != nil {
-		if errors.Is(err, ErrGenerationEnv) {
-			return Manifest{}, ErrGenerationEnv
-		}
-		if errors.Is(err, ErrGenerationLength) {
-			return Manifest{}, ErrGenerationLength
-		}
-		if errors.Is(err, ErrServiceBudget) {
-			return Manifest{}, ErrServiceBudget
-		}
-		if errors.Is(err, ErrReactorSelection) {
-			// It names the option, a reviewed manifest value.
+		// Every validator returns an ErrManifest that names the field and
+		// the rule (FieldError) or a reviewed sentinel (ErrGenerationEnv,
+		// ErrGenerationLength, ErrServiceBudget, ErrReactorSelection, which
+		// names the option, a reviewed manifest value). Anything else is
+		// collapsed, so no unreviewed message leaves the parser.
+		if errors.Is(err, ErrManifest) {
 			return Manifest{}, err
 		}
 		return Manifest{}, ErrManifest
@@ -519,21 +594,22 @@ func asciiKeys(raw []byte) error {
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.UseNumber()
 	if decoder.Decode(&doc) != nil {
-		return ErrManifest
+		return invalid("manifest", "is not JSON")
 	}
+	nonASCII := invalid("manifest", "has an object key with a non-ASCII character")
 	var walk func(any) error
 	walk = func(v any) error {
 		switch value := v.(type) {
 		case map[string]any:
 			for key, child := range value {
 				if strings.IndexFunc(key, func(r rune) bool { return r > 0x7f }) >= 0 || walk(child) != nil {
-					return ErrManifest
+					return nonASCII
 				}
 			}
 		case []any:
 			for _, child := range value {
 				if walk(child) != nil {
-					return ErrManifest
+					return nonASCII
 				}
 			}
 		}
@@ -549,11 +625,11 @@ func explicitMerge(raw []byte) error {
 		Merge map[string]json.RawMessage `json:"merge"`
 	}
 	if json.Unmarshal(raw, &doc) != nil {
-		return ErrManifest
+		return invalid("merge", "is not a JSON object")
 	}
 	for _, field := range []string{"strictChecks", "resolveThreads", "humanApprovals"} {
 		if _, ok := doc.Merge[field]; !ok {
-			return ErrManifest
+			return invalid("merge."+field, "must be stated explicitly")
 		}
 	}
 	return nil
@@ -577,20 +653,31 @@ func (m Manifest) Canonical() []byte {
 }
 
 func (m Manifest) Validate() error {
-	if m.Version != ManifestVersion || !validRepository(m.Repository) || !branchName.MatchString(m.BaseBranch) ||
-		strings.Contains(m.BaseBranch, "..") || m.BaseBranch == "HEAD" || strings.HasSuffix(m.BaseBranch, ".lock") {
-		return ErrManifest
+	if m.Version != ManifestVersion {
+		return invalid("version", "must be %s", ManifestVersion)
+	}
+	if !validRepository(m.Repository) {
+		return invalid("repository", "must be a lowercase owner/name")
+	}
+	if !branchName.MatchString(m.BaseBranch) || strings.Contains(m.BaseBranch, "..") || m.BaseBranch == "HEAD" ||
+		strings.HasSuffix(m.BaseBranch, ".lock") {
+		return invalid("baseBranch", "is not a valid branch name")
 	}
 	if m.Verification == nil && len(m.Recipes) == 0 {
-		return ErrManifest
+		return invalid("verification", "is required when no recipes are declared")
 	}
 	if m.Verification != nil {
 		if err := m.Verification.validate(); err != nil {
 			return err
 		}
 	}
-	if m.Generation != nil && (m.Verification == nil || m.Generation.validate() != nil) {
-		return ErrManifest
+	if m.Generation != nil && m.Verification == nil {
+		return invalid("generation", "requires verification (the toolchain is copied from verification.image)")
+	}
+	if m.Generation != nil {
+		if err := m.Generation.validate(); err != nil {
+			return err
+		}
 	}
 	if m.Generation != nil {
 		root := m.Generation.Toolchain.Root
@@ -611,19 +698,40 @@ func (m Manifest) Validate() error {
 			return ErrGenerationLength
 		}
 	}
-	if m.Tekton != nil && m.Tekton.validate(m) != nil {
-		return ErrManifest
+	if m.Tekton != nil {
+		if err := m.Tekton.validate(m); err != nil {
+			return err
+		}
 	}
-	if m.Delivery != nil && m.Delivery.validate(m) != nil {
-		return ErrManifest
+	if m.Delivery != nil {
+		if err := m.Delivery.validate(m); err != nil {
+			return err
+		}
 	}
-	if m.Publication.validate() != nil || m.Merge.validate() != nil || len(m.Recipes) > 8 {
-		return ErrManifest
+	if m.Verification != nil && m.Verification.Format != nil {
+		if err := m.Verification.Format.formatScopeProblem(m.Publication); err != nil {
+			return err
+		}
+	}
+	if err := m.Publication.validate(); err != nil {
+		return err
+	}
+	if err := m.Merge.validate(); err != nil {
+		return err
+	}
+	if len(m.Recipes) > 8 {
+		return sizeErr("recipes", len(m.Recipes), 0, 8)
 	}
 	seen := map[string]bool{}
-	for _, r := range m.Recipes {
-		if !recipeName.MatchString(r.Name) || (r.Marker != "required" && r.Marker != "none") || seen[r.Name] {
-			return ErrManifest
+	for i, r := range m.Recipes {
+		field := fmt.Sprintf("recipes[%d]", i)
+		switch {
+		case !recipeName.MatchString(r.Name):
+			return invalid(field+".name", "is not a recipe name such as name/v1")
+		case r.Marker != "required" && r.Marker != "none":
+			return invalid(field+".marker", "must be required or none")
+		case seen[r.Name]:
+			return invalid(field+".name", "repeats an earlier recipe")
 		}
 		seen[r.Name] = true
 	}
@@ -651,28 +759,79 @@ func (v Verification) Validate() error { return v.validate() }
 // from what runs.
 func hiddenRune(r rune) bool { return unicode.IsControl(r) || unicode.Is(unicode.Cf, r) }
 
+// Bounds of Verification.
+const (
+	MinVerificationTimeoutSeconds = 30
+	MaxVerificationTimeoutSeconds = 600
+	MaxVerificationRepeat         = 3
+	MaxTestGlobs                  = 32
+	MaxHarnessGlobs               = 64
+)
+
+// The reviewed quantity forms, named in refusals.
+const (
+	cpuForm  = "must be a CPU quantity 1..8 or 1m..9999m"
+	byteForm = "must be a quantity 1Mi..99999Mi or 1Gi..64Gi"
+)
+
 func (v Verification) validate() error {
-	if !pinnedImage.MatchString(v.Image) || len(v.Command) == 0 || len(v.Command) > 32 ||
-		v.TimeoutSeconds < 30 || v.TimeoutSeconds > 600 || !cpuQuantity.MatchString(v.CPU) ||
-		!byteQuantity.MatchString(v.Memory) || !byteQuantity.MatchString(v.EphemeralStorage) ||
-		v.Network != "none" || !v.Result.ExitCode || v.Repeat < 1 || v.Repeat > 3 ||
-		len(v.TestGlobs) == 0 || len(v.TestGlobs) > 32 || len(v.HarnessGlobs) > 64 || !validEnv(v.Env) ||
-		!validServices(v.Services) {
-		return ErrManifest
+	switch {
+	case !pinnedImage.MatchString(v.Image):
+		return invalid("verification.image", "must be a lowercase registry/repository reference pinned by @sha256 digest")
+	case len(v.Command) == 0 || len(v.Command) > MaxCommandArgs:
+		return sizeErr("verification.command", len(v.Command), 1, MaxCommandArgs)
+	case v.TimeoutSeconds < MinVerificationTimeoutSeconds || v.TimeoutSeconds > MaxVerificationTimeoutSeconds:
+		return outside("verification.timeoutSeconds", v.TimeoutSeconds, MinVerificationTimeoutSeconds, MaxVerificationTimeoutSeconds)
+	case !cpuQuantity.MatchString(v.CPU):
+		return invalid("verification.cpu", cpuForm)
+	case !byteQuantity.MatchString(v.Memory):
+		return invalid("verification.memory", byteForm)
+	case !byteQuantity.MatchString(v.EphemeralStorage):
+		return invalid("verification.ephemeralStorage", byteForm)
+	case v.Network != "none":
+		return invalid("verification.network", "must be none")
+	case !v.Result.ExitCode:
+		return invalid("verification.result.exitCode", "must be true")
+	case v.Repeat < 1 || v.Repeat > MaxVerificationRepeat:
+		return outside("verification.repeat", v.Repeat, 1, MaxVerificationRepeat)
+	case len(v.TestGlobs) == 0 || len(v.TestGlobs) > MaxTestGlobs:
+		return sizeErr("verification.testGlobs", len(v.TestGlobs), 1, MaxTestGlobs)
+	case len(v.HarnessGlobs) > MaxHarnessGlobs:
+		return sizeErr("verification.harnessGlobs", len(v.HarnessGlobs), 0, MaxHarnessGlobs)
 	}
-	for _, g := range v.HarnessGlobs {
-		if validGlob(g) != nil {
-			return ErrManifest
+	if err := envProblem(v.Env); err != nil {
+		return err
+	}
+	if err := servicesProblem(v.Services); err != nil {
+		return err
+	}
+	for i, g := range v.HarnessGlobs {
+		if err := validGlob(g); err != nil {
+			return asField(fmt.Sprintf("verification.harnessGlobs[%d]", i), err)
 		}
 	}
-	if !ValidCommand(v.Command, v.WorkingDir) {
-		return ErrManifest
+	if v.WorkingDir != "" {
+		if err := cleanPath(v.WorkingDir); err != nil {
+			return asField("verification.workingDir", err)
+		}
 	}
-	if v.Analysis != nil && v.Analysis.validate(v.WorkingDir) != nil {
-		return ErrManifest
+	if err := commandProblem("verification.command", v.Command); err != nil {
+		return err
 	}
-	if v.Dependencies != nil && v.Dependencies.validate() != nil {
-		return ErrManifest
+	if v.Analysis != nil {
+		if err := v.Analysis.validate(v.WorkingDir); err != nil {
+			return err
+		}
+	}
+	if v.Dependencies != nil {
+		if err := v.Dependencies.validate(); err != nil {
+			return err
+		}
+	}
+	if v.Format != nil {
+		if err := v.Format.validate(v.WorkingDir); err != nil {
+			return err
+		}
 	}
 	if v.Dependencies != nil {
 		option, unreadable := selectsReactorProjects(v)
@@ -683,17 +842,19 @@ func (v Verification) validate() error {
 			return reactorSelectionError(option)
 		}
 	}
-	if v.Result.JUnitPath != "" && cleanPath(v.Result.JUnitPath) != nil {
-		return ErrManifest
+	if v.Result.JUnitPath != "" {
+		if err := cleanPath(v.Result.JUnitPath); err != nil {
+			return asField("verification.result.junitPath", err)
+		}
 	}
 	// Only manifests with services are bounded here, so every manifest
 	// accepted before services existed stays valid.
 	if len(v.Services) > 0 && v.LongestRunSeconds() > MaxVerificationSeconds {
 		return ErrServiceBudget
 	}
-	for _, g := range v.TestGlobs {
-		if validGlob(g) != nil {
-			return ErrManifest
+	for i, g := range v.TestGlobs {
+		if err := validGlob(g); err != nil {
+			return asField(fmt.Sprintf("verification.testGlobs[%d]", i), err)
 		}
 	}
 	return nil
@@ -703,30 +864,87 @@ func (v Verification) validate() error {
 func (p Publication) Validate() error { return p.validate() }
 
 func (p Publication) validate() error {
-	if len(p.Allow) == 0 || len(p.Allow) > 64 || len(p.Deny) > 64 ||
-		p.MaxChangedFiles < 1 || p.MaxChangedFiles > 200 ||
-		p.MaxChangedBytes < 1 || p.MaxChangedBytes > maxPublishedBytes ||
-		p.MaxFileBytes < 1 || p.MaxFileBytes > p.MaxChangedBytes ||
-		(p.CommitIdentity != nil && p.CommitIdentity.Validate() != nil) {
-		return ErrManifest
+	switch {
+	case len(p.Allow) == 0 || len(p.Allow) > 64:
+		return sizeErr("publication.allow", len(p.Allow), 1, 64)
+	case len(p.Deny) > 64:
+		return sizeErr("publication.deny", len(p.Deny), 0, 64)
+	case p.MaxChangedFiles < 1 || p.MaxChangedFiles > 200:
+		return outside("publication.maxChangedFiles", p.MaxChangedFiles, 1, 200)
+	case p.MaxChangedBytes < 1 || p.MaxChangedBytes > maxPublishedBytes:
+		return outside("publication.maxChangedBytes", p.MaxChangedBytes, 1, maxPublishedBytes)
+	case p.MaxFileBytes < 1 || p.MaxFileBytes > p.MaxChangedBytes:
+		return invalid("publication.maxFileBytes", "%d is outside 1..maxChangedBytes (%d)", p.MaxFileBytes, p.MaxChangedBytes)
 	}
-	for _, g := range append(append([]string{}, p.Allow...), p.Deny...) {
-		if validGlob(g) != nil {
-			return ErrManifest
+	if p.CommitIdentity != nil {
+		if err := p.CommitIdentity.Validate(); err != nil {
+			return err
+		}
+	}
+	if err := validOutOfScopeModules(p.OutOfScopeModules); err != nil {
+		return err
+	}
+	for i, g := range p.Allow {
+		if err := validGlob(g); err != nil {
+			return asField(fmt.Sprintf("publication.allow[%d]", i), err)
+		}
+	}
+	for i, g := range p.Deny {
+		if err := validGlob(g); err != nil {
+			return asField(fmt.Sprintf("publication.deny[%d]", i), err)
 		}
 	}
 	return nil
 }
 
-func (m Merge) validate() error {
-	if m.RulesetID < 1 || len(m.Required) == 0 || len(m.Required) > 16 || m.HumanApprovals < 0 || m.HumanApprovals > 6 {
-		return ErrManifest
+// validOutOfScopeModules accepts at most MaxOutOfScopeModules distinct
+// module directories, each a clean relative path of at most
+// MaxOutOfScopeModuleBytes in the
+// manifest's path character set, without wildcards and not the repository
+// root.
+func validOutOfScopeModules(modules []string) error {
+	if len(modules) > MaxOutOfScopeModules {
+		return sizeErr("publication.outOfScopeModules", len(modules), 0, MaxOutOfScopeModules)
 	}
 	seen := map[string]bool{}
-	for _, c := range m.Required {
-		if c.Context == "" || len(c.Context) > 128 || strings.IndexFunc(c.Context, hiddenRune) >= 0 ||
-			c.AppID < 1 || seen[c.Context] {
-			return ErrManifest
+	for i, m := range modules {
+		field := fmt.Sprintf("publication.outOfScopeModules[%d]", i)
+		if len(m) > MaxOutOfScopeModuleBytes {
+			return invalid(field, "is %d bytes, above %d", len(m), MaxOutOfScopeModuleBytes)
+		}
+		if err := cleanPath(m); err != nil {
+			return asField(field, err)
+		}
+		if strings.ContainsAny(m, "*?") {
+			return invalid(field, "must not hold a wildcard")
+		}
+		if seen[m] {
+			return invalid(field, "repeats an earlier entry")
+		}
+		seen[m] = true
+	}
+	return nil
+}
+
+func (m Merge) validate() error {
+	switch {
+	case m.RulesetID < 1:
+		return invalid("merge.rulesetID", "must be at least 1")
+	case len(m.Required) == 0 || len(m.Required) > 16:
+		return sizeErr("merge.required", len(m.Required), 1, 16)
+	case m.HumanApprovals < 0 || m.HumanApprovals > 6:
+		return outside("merge.humanApprovals", m.HumanApprovals, 0, 6)
+	}
+	seen := map[string]bool{}
+	for i, c := range m.Required {
+		field := fmt.Sprintf("merge.required[%d]", i)
+		switch {
+		case c.Context == "" || len(c.Context) > 128 || strings.IndexFunc(c.Context, hiddenRune) >= 0:
+			return invalid(field+".context", "must be 1..128 bytes without control or format characters")
+		case c.AppID < 1:
+			return invalid(field+".appID", "must be at least 1")
+		case seen[c.Context]:
+			return invalid(field+".context", "repeats an earlier required check")
 		}
 		seen[c.Context] = true
 	}
@@ -763,6 +981,14 @@ const (
 // store and the flow console must know, because they cannot import the rules.
 const AlreadySatisfied = "already-satisfied"
 
+// ModuleMismatch is the verification decision of a candidate that changes
+// only modules other than the one its issue explicitly declares (issue
+// #1353, scopefit.ModuleMismatch), decided before any verification pod
+// runs. Like the publication scope refusals it is repairable once with
+// fixed feedback, which names the declared module. It names the class only,
+// never a path.
+const ModuleMismatch = "module-mismatch"
+
 // CandidateDependenciesUnavailable is the repository-tests infrastructure
 // decision of a candidate whose runs failed only because the offline cache
 // lacks an artifact its dependency version update needs
@@ -770,6 +996,27 @@ const AlreadySatisfied = "already-satisfied"
 // uncertain, never as a refusal; since schema 69 its stop record names it
 // (issue #1092), so the store and the flow console know it too.
 const CandidateDependenciesUnavailable = "candidate-dependencies-unavailable"
+
+// VerificationTimeout and VerificationOutOfMemory are the repository-tests
+// infrastructure decisions of a verification whose baseline, cross or
+// candidate run the runner observed being killed: by the verification
+// timeout (timeoutSeconds), or by the kernel's out-of-memory killer
+// (repositorytests.Decide, decide/v9, issue #1303). Like
+// CandidateDependenciesUnavailable, the verifier stops them as uncertain,
+// never as a refusal; since schema 74 their stop record names them, so the
+// store and the flow console know them too.
+const (
+	VerificationTimeout     = "verification-timeout"
+	VerificationOutOfMemory = "verification-out-of-memory"
+)
+
+// VerificationWindow is the infrastructure decision of a verification whose
+// runs were still going when the signed verification command's window was
+// about to end (issue #1852): the window, not the manifest's run budget
+// (runs-deadline), bounded them. Like VerificationTimeout, the verifier stops
+// it as uncertain, never as a refusal; since schema 108 its stop record
+// names it, so the store and the flow console know it too.
+const VerificationWindow = "verification-window"
 
 // Allows reports whether a publication may change the repository path.
 // Paths must be clean, relative and slash-separated; deny patterns (including
@@ -835,14 +1082,17 @@ func (v Verification) MatchesTest(file string) bool {
 // repository path in the conservative character set.
 func CleanPath(p string) error { return cleanPath(p) }
 
+// errUncleanPath is cleanPath's refusal; asField names the field it was for.
+var errUncleanPath = invalid("path", "is not a clean relative path of 1..1024 bytes in [A-Za-z0-9._@+/-] without ., .. or .git segments")
+
 func cleanPath(p string) error {
 	if p == "" || len(p) > 1024 || !pathChars.MatchString(p) || strings.HasPrefix(p, "/") ||
 		strings.HasSuffix(p, "/") || path.Clean(p) != p {
-		return ErrManifest
+		return errUncleanPath
 	}
 	for _, part := range strings.Split(p, "/") {
 		if part == "" || part == "." || part == ".." || strings.EqualFold(part, ".git") {
-			return ErrManifest
+			return errUncleanPath
 		}
 	}
 	return nil
@@ -853,13 +1103,15 @@ func cleanPath(p string) error {
 // segments. Character classes and brace alternation are refused.
 func validGlob(g string) error {
 	if g == "" || len(g) > 256 || !globChars.MatchString(g) || strings.HasPrefix(g, "/") || strings.HasSuffix(g, "/") {
-		return ErrManifest
+		return invalid("glob", "is not a relative glob of 1..256 bytes in [A-Za-z0-9._@+/*?-]")
 	}
 	previous, doubles := "", 0
 	for _, part := range strings.Split(g, "/") {
-		if part == "" || part == "." || part == ".." || strings.EqualFold(part, ".git") ||
-			(strings.Contains(part, "**") && part != "**") || (part == "**" && previous == "**") {
-			return ErrManifest
+		if part == "" || part == "." || part == ".." || strings.EqualFold(part, ".git") {
+			return invalid("glob", "has an empty, ., .. or .git segment")
+		}
+		if (strings.Contains(part, "**") && part != "**") || (part == "**" && previous == "**") {
+			return invalid("glob", "uses ** other than as a whole segment, or repeats it")
 		}
 		if part == "**" {
 			doubles++
@@ -867,7 +1119,7 @@ func validGlob(g string) error {
 		previous = part
 	}
 	if doubles > 4 {
-		return ErrManifest
+		return invalid("glob", "has %d ** segments, above 4", doubles)
 	}
 	return nil
 }

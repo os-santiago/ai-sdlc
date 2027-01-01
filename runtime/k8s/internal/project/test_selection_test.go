@@ -9,11 +9,13 @@ import (
 
 // The verification commands of the repository's quarkus-super-heroes
 // manifests exclude tests, as an argument or inside a shell script, and
-// TestExclusions derives them without any manifest field (issue #1001).
+// TestExclusions derives them without any manifest field (issue #1001). The
+// UI-tests manifest runs the fork's required CI tests, integration tests
+// included (mvn verify per module), so it excludes none.
 func TestTestExclusionsFromTheExampleManifests(t *testing.T) {
 	for name, want := range map[string][]TestExclusion{
 		"quarkus-super-heroes-rest-villains.project.json": {{Argument: "-Dtest=!UIResourceTests,!*IT", Kind: TestClassExclusion, Patterns: []string{"UIResourceTests", "*IT"}}},
-		"quarkus-super-heroes-ui-tests.project.json":      {{Argument: "-Dtest=!*IT", Kind: TestClassExclusion, Patterns: []string{"*IT"}}},
+		"quarkus-super-heroes-ui-tests.project.json":      nil,
 	} {
 		raw, err := os.ReadFile("../../../../examples/" + name)
 		if err != nil {

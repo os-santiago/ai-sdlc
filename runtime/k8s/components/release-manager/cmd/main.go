@@ -7,6 +7,9 @@ import (
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/authority"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/buildflow"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/building"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/checkretry"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/cifailure"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/cifailureflow"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/delivery"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/deploymentflow"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/execution"
@@ -27,9 +30,12 @@ import (
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/publication"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/publicationflow"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/publicationrecovery"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/readinessfeedback"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/releaseflow"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/releasing"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/reviewflow"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/scopefit"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/stopfeedback"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/store"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/terminalflow"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/terminalwriter"
@@ -43,6 +49,17 @@ import (
 )
 
 func main() {
+	// The upgrade preflight's read-only inspection (issue #1674): any
+	// argument is a subcommand, never the component.
+	if len(os.Args) > 1 {
+		if os.Args[1] != StrandingInspectionCommand {
+			log.Fatal("unknown subcommand")
+		}
+		if e := runStrandingInspection(os.Args[2:], os.Stdout); e != nil {
+			log.Fatal(e)
+		}
+		return
+	}
 	// Large workspace trees: collect before the container limit (internal/memlimit).
 	memlimit.Apply()
 	c, e := bootstrap.Open(context.Background(), "release-manager")
@@ -130,12 +147,19 @@ func main() {
 		if e != nil {
 			return mergeflow.Runtime{}, e
 		}
-		return mergeflow.Runtime{DB: c.DB, Policy: policy, Review: review, Reconciler: mergeReconciler, Observer: observer,
-			Identity: func() (authority.Identity, error) { _, key, e := c.Authority(); return key, e },
-			GatePolicy: func(projectSHA256 string) (mergegate.Policy, error) {
-				return mergegate.LoadInstalledForRepository("/etc/ai-sdlc/merge/policy.json", value.Repository, projectSHA256)
-			},
-			Gates: gates, Writer: writer}, nil
+		infra, e := checkretry.New(value)
+		if e != nil {
+			return mergeflow.Runtime{}, e
+		}
+		gatePolicy := func(projectSHA256 string) (mergegate.Policy, error) {
+			return mergegate.LoadInstalledForRepository("/etc/ai-sdlc/merge/policy.json", value.Repository, projectSHA256)
+		}
+		return mergeflow.Runtime{DB: c.DB, Policy: policy, Review: review, Reconciler: mergeReconciler, Observer: observer, Superseder: writer,
+			Identity:   func() (authority.Identity, error) { _, key, e := c.Authority(); return key, e },
+			GatePolicy: gatePolicy,
+			Gates:      gates, Writer: writer,
+			InfraRetry: gateInfraRetry{gates: gates, client: infra, policy: func() (mergegate.Policy, error) { return gatePolicy(authorizing.ProjectSHA256) }},
+			Infra:      func(o mergeflow.InfraOutcome) { log.Print(infraRetryLine(o)) }}, nil
 	}
 	// External review planning runs only when the installed policy enables
 	// it (the file is absent by default: disabled, nothing read or written).
@@ -175,6 +199,46 @@ func main() {
 	}
 	externalReviewStep := func(ctx context.Context, wait *mergeflow.Wait) {
 		externalReviewGate(ctx, wait, externalReviewPolicy, externalReviewRun)
+	}
+	// CI-failure repair decides only when the installed policy enables it
+	// (the file is absent by default: disabled, nothing read).
+	ciFailurePolicy := func() (cifailure.Config, error) {
+		return loadCIFailurePolicy("/etc/ai-sdlc/merge/ci-failure-repair.json")
+	}
+	// ciFailureRun is the enabled step: credential, the installed merge
+	// policy of the publication's manifest, and the planner.
+	ciFailureRun := func(ctx context.Context, wait mergeflow.Wait) {
+		value, e := credential()
+		if e != nil {
+			metrics.Stop("release-manager", "ci-failure-repair", "credential")
+			log.Print("ci failure repair stopped safely: credential")
+			return
+		}
+		gatePolicy, e1 := mergegate.LoadInstalledForRepository("/etc/ai-sdlc/merge/policy.json", value.Repository, wait.ProjectSHA256)
+		client, e2 := mergegate.New(value)
+		if e1 != nil || e2 != nil {
+			metrics.Stop("release-manager", "ci-failure-repair", "configuration")
+			log.Print("ci failure repair stopped safely: configuration")
+			return
+		}
+		planner := cifailureflow.Planner{Rounds: c.DB, Policy: ciFailurePolicy, Checks: gateFailedChecks{client: client, policy: gatePolicy}}
+		// Recording and handing off a round needs the installation to enable
+		// the signed derivation (AI_SDLC_EXTERNAL_REVIEW); otherwise the
+		// planner stops at plan-ready and records nothing.
+		if bootstrap.ExternalReviewEnabled() {
+			planner.DB, planner.Identity = c.DB, c.Authority
+		}
+		outcome, e := planner.Step(ctx, cifailureflow.Subject{PublicationID: wait.PublicationID, CandidateID: wait.CandidateID, Expected: wait.Expected})
+		if e != nil {
+			metrics.Stop("release-manager", "ci-failure-repair", metrics.Unclassified)
+			log.Print("ci failure repair stopped safely")
+			return
+		}
+		metrics.CIFailureRepair(outcome.State)
+		log.Print(ciFailureLine(wait.PullRequest, outcome))
+	}
+	ciFailureStep := func(ctx context.Context, wait mergeflow.Wait) {
+		ciFailureGate(ctx, wait, ciFailurePolicy, ciFailureRun)
 	}
 	releaseMounts := releaseflow.InstalledMounts(os.Getenv("AI_SDLC_PROVENANCE_VERIFIER_IMAGE"))
 	releaseMounts.Inner, releaseMounts.Identity = c.PolicyPath, c.IdentityPath
@@ -249,15 +313,19 @@ func main() {
 			return
 		}
 		r := publicationflow.Runtime{DB: c.DB, Policy: policy, Review: review, Writer: w, Reconciler: reconciler, Observer: observer, Base: observer, ExternalReview: bootstrap.ExternalReviewEnabled()}
-		// External review repair candidates are republished only while the
-		// installed policy enables the feature; the republisher re-reads it
-		// before its write.
-		if cfg, e := externalReviewPolicy(); e == nil && cfg.Enabled {
+		// External review and CI-failure repair candidates are republished
+		// only while an installed policy enables its feature; the
+		// republisher re-reads both before its write.
+		repairEnabled := func() bool {
+			if cfg, e := externalReviewPolicy(); e == nil && cfg.Enabled {
+				return true
+			}
+			cfg, e := ciFailurePolicy()
+			return e == nil && cfg.Enabled
+		}
+		if repairEnabled() {
 			if forge, e := externalreview.NewWriter(value); e == nil {
-				r.Republisher = publicationflow.ForgeRepublisher{Writer: forge, Enabled: func() bool {
-					current, e := externalReviewPolicy()
-					return e == nil && current.Enabled
-				}}
+				r.Republisher = publicationflow.ForgeRepublisher{Writer: forge, Enabled: repairEnabled}
 			}
 		}
 		state, e := r.PollOnce(ctx)
@@ -281,10 +349,13 @@ func main() {
 	defer stop()
 	// Admission feedback (off by default; docs/operations/admission-feedback.md)
 	// posts the journaled fixed-template comment on an issue admission did not
-	// start, with the publication credential this component already holds.
+	// start, and on an issue whose lane stopped at generation or verification
+	// (stop feedback), with the publication credential this component already
+	// holds.
 	if bootstrap.AdmissionFeedbackEnabled() {
 		stopFeedback := bootstrap.Periodic(15*time.Second, func(ctx context.Context) {
-			if p, _, e := c.Authority(); e != nil || p.Freeze {
+			p, _, e := c.Authority()
+			if e != nil || p.Freeze {
 				return
 			}
 			value, e := credential()
@@ -298,12 +369,40 @@ func main() {
 				log.Print("admission feedback stopped safely: configuration")
 				return
 			}
-			outcome, e := admissionfeedback.Sender{Journal: c.DB, Writer: w, Repository: w.Repository(), Enabled: bootstrap.AdmissionFeedbackEnabled}.Step(ctx)
+			// A needs-split comment lists only the modules and surfaces of
+			// the manifest this load's policy binds (scope fit, #1338).
+			known := func(string) bool { return false }
+			if manifest, ok := project.Bound(w.Repository(), p.ProjectSHA256); ok {
+				if scope, ok := scopefit.FromManifest(manifest); ok {
+					known = scope.Known
+				}
+			}
+			outcome, e := admissionfeedback.Sender{Journal: c.DB, Writer: w, Repository: w.Repository(), Enabled: bootstrap.AdmissionFeedbackEnabled, Known: known}.Step(ctx)
 			if e != nil {
 				metrics.Stop("release-manager", "admission-feedback", metrics.Unclassified)
 				log.Print("admission feedback stopped safely")
 			} else if outcome != "idle" {
 				log.Print("admission feedback: " + outcome)
+			}
+			// Stop feedback (#1327), under the same option and writer: one
+			// fixed-template comment when a lane stops terminally at
+			// generation or verification.
+			outcome, e = stopfeedback.Sender{Journal: c.DB, Writer: w, Repository: w.Repository(), Enabled: bootstrap.AdmissionFeedbackEnabled}.Step(ctx)
+			if e != nil {
+				metrics.Stop("release-manager", "stop-feedback", metrics.Unclassified)
+				log.Print("stop feedback stopped safely")
+			} else if outcome != "idle" {
+				log.Print("stop feedback: " + outcome)
+			}
+			// Readiness feedback (#1339), under the same option and writer:
+			// one fixed-template comment per readiness hold with a
+			// definitive cause.
+			outcome, e = readinessfeedback.Sender{Journal: c.DB, Writer: w, Repository: w.Repository(), Enabled: bootstrap.AdmissionFeedbackEnabled}.Step(ctx)
+			if e != nil {
+				metrics.Stop("release-manager", "readiness-feedback", metrics.Unclassified)
+				log.Print("readiness feedback stopped safely")
+			} else if outcome != "idle" {
+				log.Print("readiness feedback: " + outcome)
 			}
 		})
 		defer stopFeedback()
@@ -341,11 +440,13 @@ func main() {
 				return nil
 			}
 			r.Rotation = rotation
+			r.RequiredCheckFailed = ciFailureStep
 			var wait, stopped *mergeflow.Wait
 			r.Waiting = func(w mergeflow.Wait) { wait = &w }
 			r.Stopped = func(w mergeflow.Wait) { stopped = &w }
 			state, e := r.PollOnce(ctx)
 			countDelivery(state)
+			strandingStep(ctx, c.DB, r)
 			sampleMergeQuarantine(ctx, c.DB, policy)
 			sampleMergeWait(rotation.Waits())
 			if e != nil {
@@ -359,7 +460,7 @@ func main() {
 					metrics.MergeAttemptsExhausted()
 				}
 				log.Print(mergeStopLine(state, e))
-			} else if state == mergeflow.StateRequiredCheckFailed {
+			} else if state == mergeflow.StateRequiredCheckFailed || state == mergeflow.StateNonRequiredCheckInfraFailure || state == mergeflow.StateNonRequiredCheckFailed {
 				log.Print(mergeStateLine(state, stopped))
 			} else if state != "" {
 				log.Print(mergeStateLine(state, wait))
@@ -457,6 +558,11 @@ func releaseReadiness(ctx context.Context, db *store.DB, checks ...func(context.
 // then; a publication-fence stop whose seal failed, or an effect-intent stop
 // whose commit landed, stays uncertain. When that not-sent request was the
 // publication's last allowed attempt, the line adds "attempts=exhausted".
+// A gate that could not observe or refused the pull request names the check
+// (mergeflow.DiagnosticGate, issue #1505), for example
+// "merge-observation-unavailable pull_request=7 gate=head-parent-mismatch" or
+// "merge-stopped stage=gate-unavailable gate=checks-changed". Every value is a
+// fixed constant or a number.
 func mergeStopLine(state string, e error) string {
 	line := "merge reconciliation stopped safely: " + state
 	if state == "merge-stopped" {
@@ -464,6 +570,13 @@ func mergeStopLine(state string, e error) string {
 		if mergeflow.AttemptsExhausted(e) {
 			line += " attempts=exhausted"
 		}
+	}
+	var observation mergeflow.ObservationError
+	if errors.As(e, &observation) && observation.PullRequest > 0 && observation.PullRequest <= 2147483647 {
+		line += " pull_request=" + strconv.Itoa(observation.PullRequest)
+	}
+	if gate := mergeflow.DiagnosticGate(e); gate != "" {
+		line += " gate=" + gate
 	}
 	return line
 }
@@ -493,6 +606,12 @@ func mergeStateLine(state string, wait *mergeflow.Wait) string {
 	case wait.UnresolvedThreads > 0:
 		line += " unresolved_threads=" + strconv.Itoa(wait.UnresolvedThreads)
 	}
+	if wait.Infra.State != "" {
+		// The classification that decided the stop or the wait (issues
+		// #1589 and #1502), with the same bounded fields as its own line.
+		state, fields := infraFields(wait.Infra)
+		line += " infra=" + state + fields
+	}
 	return line
 }
 
@@ -512,6 +631,162 @@ func loadExternalReviewPolicy(path string) (externalreview.Config, error) {
 		return externalreview.Config{}, e
 	}
 	return externalreview.ParseConfig(raw)
+}
+
+// loadCIFailurePolicy reads the installed CI-failure repair policy. An
+// absent file is the default policy (disabled); any other problem refuses.
+func loadCIFailurePolicy(path string) (cifailure.Config, error) {
+	f, e := os.Open(path)
+	if errors.Is(e, os.ErrNotExist) {
+		return cifailure.Default(), nil
+	}
+	if e != nil {
+		return cifailure.Config{}, e
+	}
+	defer f.Close()
+	raw, e := io.ReadAll(io.LimitReader(f, 1025))
+	if e != nil {
+		return cifailure.Config{}, e
+	}
+	return cifailure.ParseConfig(raw)
+}
+
+// ciFailureGate runs the enabled step only for an installed, enabled
+// policy. A disabled policy reads nothing and counts the decision
+// "disabled"; an invalid policy stops safely. Either way the merge
+// controller then records the stop as before.
+func ciFailureGate(ctx context.Context, wait mergeflow.Wait, policy func() (cifailure.Config, error), run func(context.Context, mergeflow.Wait)) {
+	cfg, e := policy()
+	if e != nil {
+		metrics.Stop("release-manager", "ci-failure-repair", "policy")
+		log.Print("ci failure repair stopped safely: policy")
+		return
+	}
+	if !cfg.Enabled {
+		metrics.CIFailureRepair("disabled")
+		return
+	}
+	run(ctx, wait)
+}
+
+// gateFailedChecks reads the failed required checks under the installed
+// merge policy (mergegate.Client.FailedChecks).
+type gateFailedChecks struct {
+	client *mergegate.Client
+	policy mergegate.Policy
+}
+
+func (g gateFailedChecks) FailedChecks(ctx context.Context, e mergegate.Expected) ([]cifailure.RawCheck, error) {
+	return g.client.FailedChecks(ctx, e, g.policy)
+}
+
+// gateInfraRetry classifies the failed required checks of a head for the
+// infrastructure retry (issue #1358): the gate's read-only listing of the
+// failed required runs under the installed merge policy, then their job
+// logs and the re-run through checkretry.
+type gateInfraRetry struct {
+	gates  *mergegate.Client
+	client *checkretry.Client
+	policy func() (mergegate.Policy, error)
+}
+
+func (g gateInfraRetry) Classify(ctx context.Context, e mergegate.Expected) (checkretry.Classification, error) {
+	p, err := g.policy()
+	if err != nil {
+		return checkretry.Classification{}, checkretry.ErrUnavailable
+	}
+	runs, checks, err := g.gates.FailedRuns(ctx, e, p)
+	if err != nil {
+		return checkretry.Classification{}, checkretry.ErrUnavailable
+	}
+	return classified(ctx, g.client, e, runs, checks)
+}
+
+// ClassifyNonRequired classifies the failed checks that are not required of
+// a head held only by them under strictChecks (issue #1502): the gate's
+// read-only listing (mergegate.Client.FailedNonRequiredRuns), then their job
+// logs through checkretry, exactly as Classify does for required checks.
+func (g gateInfraRetry) ClassifyNonRequired(ctx context.Context, e mergegate.Expected) (checkretry.Classification, error) {
+	p, err := g.policy()
+	if err != nil {
+		return checkretry.Classification{}, checkretry.ErrUnavailable
+	}
+	runs, checks, err := g.gates.FailedNonRequiredRuns(ctx, e, p)
+	if err != nil {
+		return checkretry.Classification{}, checkretry.ErrUnavailable
+	}
+	return classified(ctx, g.client, e, runs, checks)
+}
+
+// classified classifies listed failed runs and binds the result, also one
+// returned with an error, to the checks digest of the snapshot they were
+// listed from, so the merge controller decides on it only with that
+// snapshot's observation (issue #1589).
+func classified(ctx context.Context, client *checkretry.Client, e mergegate.Expected, runs []mergegate.FailedRun, checks string) (checkretry.Classification, error) {
+	cls, err := client.Classify(ctx, e, runs)
+	cls.ChecksSHA256 = checks
+	return cls, err
+}
+
+func (g gateInfraRetry) Rerun(ctx context.Context, c checkretry.Classification) error {
+	return g.client.Rerun(ctx, c)
+}
+
+// infraRetryLine is the bounded log line of one infrastructure
+// classification, for example "merge infrastructure retry: rerun-requested
+// pull_request=98 signature=registry-rate-limit". Every value is a fixed
+// constant (the state, a signature ID of the shipped table, a cause) or a
+// number; anything else is "unknown". It never carries log text.
+func infraRetryLine(o mergeflow.InfraOutcome) string {
+	state, fields := infraFields(o)
+	return "merge infrastructure retry: " + state + " pull_request=" + strconv.Itoa(o.PullRequest) + fields
+}
+
+// infraFields are the bounded fields of one infrastructure classification:
+// the state, then the signature and the cause, each a fixed value of its
+// closed set or "unknown", and "checks=non-required" for the classification
+// of checks that are not required (issue #1502).
+func infraFields(o mergeflow.InfraOutcome) (string, string) {
+	state, signature, cause := "unknown", "unknown", "unknown"
+	for _, s := range mergeflow.InfraStates {
+		if s == o.State {
+			state = s
+		}
+	}
+	for _, s := range append([]string{""}, checkretry.DefaultTable().IDs()...) {
+		if s == o.Signature {
+			signature = s
+		}
+	}
+	for _, s := range mergeflow.InfraCauses {
+		if s == o.Cause {
+			cause = s
+		}
+	}
+	fields := ""
+	if signature != "" {
+		fields += " signature=" + signature
+	}
+	if cause != "" {
+		fields += " cause=" + cause
+	}
+	if o.NonRequired {
+		fields += " checks=non-required"
+	}
+	return state, fields
+}
+
+// ciFailureLine is the bounded log line of one CI-failure repair decision:
+// a fixed state and counts only, never check or annotation text.
+func ciFailureLine(pullRequest int, o cifailureflow.Outcome) string {
+	state := "unknown"
+	for _, s := range cifailureflow.States {
+		if s == o.State {
+			state = s
+		}
+	}
+	return "ci failure repair: " + state + " pull_request=" + strconv.Itoa(pullRequest) + " checks=" + strconv.Itoa(o.Checks) +
+		" annotations=" + strconv.Itoa(o.Annotations) + " summaries=" + strconv.Itoa(o.Summaries) + " truncated=" + strconv.FormatBool(o.Truncated)
 }
 
 // mergeTick is one merge loop poll: the journal sweep first, whatever the
@@ -624,6 +899,12 @@ func deliveryOutcome(state string) string {
 		return "merge-stopped"
 	case mergeflow.StateRequiredCheckFailed:
 		return "required-check-failed"
+	case mergeflow.StateInfraRetry:
+		return "required-check-infra-retry"
+	case mergeflow.StateNonRequiredCheckInfraFailure:
+		return "non-required-check-infra-failure"
+	case mergeflow.StateNonRequiredCheckFailed:
+		return "non-required-check-failed"
 	}
 	return ""
 }
@@ -639,4 +920,35 @@ func sampleMergeQuarantine(ctx context.Context, db *store.DB, policy func() (aut
 		return
 	}
 	metrics.Quarantined("merge", blocked)
+}
+
+// strandingStep records the publications an upgrade stranded (issue #1508):
+// one bounded line and metric per newly stranded publication, and one line
+// per supersession outcome. It never stops the merge loop.
+func strandingStep(ctx context.Context, db *store.DB, r mergeflow.Runtime) {
+	state, e := r.Strandings(ctx, db, r.Superseder, func(s store.MergeStranding) {
+		metrics.MergeStranded(s.Reason)
+		log.Print(mergeflow.StrandingLine(s))
+	})
+	if e != nil {
+		metrics.Stop("release-manager", "merge-stranding", metrics.Unclassified)
+		log.Print("merge stranding reconciliation stopped safely")
+		return
+	}
+	if state != mergeflow.StrandingIdle {
+		log.Print("merge reconciliation: " + state)
+	}
+	// The merge writer also deletes the publication branch of a retried pull
+	// request it closed (issues #1587, #1360): one per poll, never stopping
+	// the merge loop.
+	deleter, _ := r.Superseder.(mergeflow.BranchDeleter)
+	state, e = r.RetiredBranches(ctx, db, deleter)
+	if e != nil {
+		metrics.Stop("release-manager", "merge-retired-branch", metrics.Unclassified)
+		log.Print("merge retired branch reconciliation stopped safely")
+		return
+	}
+	if state != mergeflow.RetiredBranchIdle {
+		log.Print("merge reconciliation: " + state)
+	}
 }

@@ -105,8 +105,35 @@ def _save(path, value):
             os.unlink(name)
 
 
-def reconcile(state, repository=floor.REPOSITORY):
-    """The local installer owns this lock and receipt; neither enters a workspace."""
+SCOPED_RECEIPTS = 'merge-protection'
+
+
+def receipt_path(state, repository, create=False):
+    """The receipt of repository's native protection in state.
+
+    The first repository an installation protects keeps the original
+    merge-protection.json. An audited repository rotation (`repository
+    rotate`, #1643) protects another repository with its own receipt,
+    merge-protection/<owner>__<name>.json, which only the rotation creates
+    (create=True); once it exists, a later installer run for that repository
+    reads it. Without one, a run for a repository other than the original's
+    still meets the original receipt and is refused (the scope changed)."""
+    state = Path(state)
+    legacy = state / 'merge-protection.json'
+    current = read_receipt(legacy)
+    if current is None or current.get('repository') == repository:
+        return legacy
+    scoped = state / SCOPED_RECEIPTS / (repository.replace('/', '__') + '.json')
+    if create or os.path.lexists(scoped):
+        return scoped
+    return legacy
+
+
+def reconcile(state, repository=floor.REPOSITORY, scoped=False):
+    """The local installer owns this lock and receipt; neither enters a workspace.
+
+    scoped (the rotation only) lets a repository other than the original's
+    get its own receipt (receipt_path)."""
     configuration(repository)  # Reject unsupported scope before filesystem effects.
     state = Path(state)
     if not state.is_absolute():
@@ -132,7 +159,18 @@ def reconcile(state, repository=floor.REPOSITORY):
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise ValueError('Native protection installation already running') from None
-        return _reconcile(state / 'merge-protection.json', repository)
+        path = receipt_path(state, repository, create=scoped)
+        if path.parent != state:
+            path.parent.mkdir(mode=0o700, exist_ok=True)
+            metadata = path.parent.lstat()
+            if not stat.S_ISDIR(metadata.st_mode) or metadata.st_uid != os.getuid() or metadata.st_mode & 0o077:
+                raise ValueError('Native protection receipts must be an owned private directory')
+            parent_fd = os.open(state, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                os.fsync(parent_fd)
+            finally:
+                os.close(parent_fd)
+        return _reconcile(path, repository)
     finally:
         os.close(fd)
 

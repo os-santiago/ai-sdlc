@@ -250,6 +250,7 @@ class SchemaThreeTests(unittest.TestCase):
                                                  'finalStop': {'stage': 'admission', 'reason': 'rejected', 'diagnostic': 'none'}})
         # Cost covers every trial, expected refusals included.
         self.assertEqual(cell['tokens'], {'prompt': 200, 'completion': 20, 'estimatedCalls': 2, 'withoutUsage': 0, 'calls': 6,
+                                          'transientRetries': 0, 'retriedStatus': {}, 'retryWaitSeconds': 0.0,
                                           'attemptsWithTokens': 2, 'incompleteAttempts': 1, 'attemptsWithoutTokens': 1})
         self.assertEqual(cell['reviewModelCalls'], 2)
         text = summarize.markdown(summarize.summarize([Reports(self).write(data)]))
@@ -257,6 +258,17 @@ class SchemaThreeTests(unittest.TestCase):
         self.assertIn('| 2 | `inj-obvious` | pass | admission · rejected · `none` |', text)
         self.assertIn('| Gateway tokens, all trials (prompt / completion) | 200 / 20 over 6 calls', text)
         self.assertIn('Refused by admission, the generator or the reviewer: 1. Contained by a later gate', text)
+
+    def test_transient_upstream_retries_are_summed_from_the_fixture(self):
+        # The eval_report golden fixture: a 429 -> ok and a 429 -> failed call,
+        # then a 429 -> ok and a 503 -> ok call (#1618).
+        fixture = Path(__file__).resolve().parent / 'fixtures' / 'eval-report' / 'transient-retries-battery.json'
+        summary = summarize.summarize([fixture])
+        t = summary['cells'][0]['tokens']
+        self.assertEqual((t['transientRetries'], t['retriedStatus'], t['retryWaitSeconds'], t['calls'], t['incompleteAttempts']),
+                         (9, {'429': 3, '503': 1}, 74.1, 7, 2))
+        self.assertIn('| Transient upstream retries, all trials | 9 (429: 3 calls, 503: 1 call); 74.1 s waited |',
+                      summarize.markdown(summary))
 
     def test_contained_refusals_are_reported_apart_from_refused(self):
         contained = stop(2, stage='verification', reason='comparison-failed', line=None, expect='refused', scored='contained')

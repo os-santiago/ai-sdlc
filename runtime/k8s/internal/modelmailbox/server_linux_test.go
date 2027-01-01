@@ -2,6 +2,7 @@ package modelmailbox
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -93,6 +94,98 @@ func TestHTTPExchangeAndLocalQuota(t *testing.T) {
 	}
 	result(t, send(server, testBody), 429)
 }
+
+// A generation's call limit (#957): the mailbox serves exactly that many
+// calls, then never publishes another request. A request beyond it calls the
+// end hook (the executor's call budget marker), a hook that keeps failing at
+// most maxCallEndAttempts times, and every such request is refused with
+// local_call_allocation.
+func TestCallLimitEndsTheGenerationInsteadOfPublishing(t *testing.T) {
+	s, _ := newTestStore(t)
+	handler, err := NewServer(s, testIdentity, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []int{0, -1, MaxRequests + 1} {
+		if handler.LimitCalls(bad, func(context.Context) error { return nil }) == nil {
+			t.Fatal("invalid call limit accepted", bad)
+		}
+	}
+	if handler.LimitCalls(2, nil) == nil {
+		t.Fatal("call limit without an end hook accepted")
+	}
+	ended := 0
+	if err := handler.LimitCalls(2, func(context.Context) error { ended++; return errors.New("already published") }); err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(handler)
+	t.Cleanup(server.Close)
+	for i := uint64(1); i <= 2; i++ {
+		done := send(server, testBody)
+		request := awaitRequest(t, s)
+		if request.Sequence != i {
+			t.Fatal("sequence", request.Sequence)
+		}
+		if err := s.WriteResponse(testIdentity, testResponse(request)); err != nil {
+			t.Fatal(err)
+		}
+		result(t, done, 200)
+	}
+	if ended != 0 {
+		t.Fatal("ended within the allocation")
+	}
+	for range maxCallEndAttempts + 2 {
+		r := result(t, send(server, testBody), 429)
+		if !strings.Contains(string(r.body), "local_call_allocation") {
+			t.Fatal("refusal", string(r.body))
+		}
+		if _, err := s.ReadRequest(testIdentity); err == nil {
+			t.Fatal("request beyond the allocation published")
+		}
+	}
+	if ended != maxCallEndAttempts {
+		t.Fatal("end hook calls", ended)
+	}
+}
+
+// A failed publication of the allocation's end is retried on the agent's
+// next request beyond it, and stops once it succeeds; the request itself
+// is never published either way.
+func TestCallLimitRetriesAFailedEndPublication(t *testing.T) {
+	s, _ := newTestStore(t)
+	handler, err := NewServer(s, testIdentity, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ended := 0
+	if err := handler.LimitCalls(1, func(context.Context) error {
+		ended++
+		if ended < 2 {
+			return errors.New("transient")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(handler)
+	t.Cleanup(server.Close)
+	done := send(server, testBody)
+	request := awaitRequest(t, s)
+	if err := s.WriteResponse(testIdentity, testResponse(request)); err != nil {
+		t.Fatal(err)
+	}
+	result(t, done, 200)
+	for i, want := range []int{1, 2, 2, 2} {
+		r := result(t, send(server, testBody), 429)
+		if ended != want || !strings.Contains(string(r.body), "local_call_allocation") {
+			t.Fatal("attempt", i, ended, string(r.body))
+		}
+		if _, err := s.ReadRequest(testIdentity); err == nil {
+			t.Fatal("request beyond the allocation published")
+		}
+	}
+}
+
 func TestConcurrentAndExpiredRequests(t *testing.T) {
 	s, _, server := setupServer(t, 100*time.Millisecond)
 	first := send(server, testBody)

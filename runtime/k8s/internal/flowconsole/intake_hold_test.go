@@ -142,3 +142,96 @@ func TestRenewedHoldKeepsItsEventID(t *testing.T) {
 		t.Fatal("a renewed hold changed its event id", a.ID, b.ID)
 	}
 }
+
+// A lane hold reads as admitted and waiting for the lane only when admission
+// accepted the held revision itself (issue #1384), matched in the database
+// by the exact revision and generation the admission row names
+// ("revision:generation"), never by the order or timing of the decisions:
+//   - #81 was edited while held (generation 2 at -10m) and admission decided
+//     generation 1 only at -5m (its first delivery was delayed): stale;
+//   - #82's generation 2 was accepted at the same instant as generation 1;
+//   - #83's generation 2 is refused, its generation 1 accepted later;
+//   - #84's hold was released when the lane ended: the dispatch revision the
+//     intake then recorded is not admission-only, even though its issue body
+//     quotes the marker, so the released wait still reads the held
+//     revision's acceptance.
+//
+// A console provisioned before the helper's grant reads plain holds and says
+// the journal is partial.
+func TestJournalMatchesTheHeldRevisionsAdmission(t *testing.T) {
+	f := newJournalFixture(t)
+	ctx := context.Background()
+	revision := func(issue, generation int, admissionOnly bool, observed float64) string {
+		payload := `{"issue":{"body":"quotes \"admissionOnly\":true"}}`
+		if admissionOnly {
+			payload = `{"issue":{"body":"held"},"admissionOnly":true}`
+		}
+		return fmt.Sprintf(`INSERT INTO intake_revisions(repository,issue_number,revision,generation,config_digest,event_id,payload,observed_at) VALUES('%s',%d,'%s',%d,'%s','%s',convert_to('%s','UTF8'),%s)`,
+			f.repository, issue, digest(f.repository, issue, generation, "revision"), generation, digest(1), digest(f.repository, issue, generation), payload, f.at(observed))
+	}
+	admission := func(issue, generation int, decision string, at float64) string {
+		return fmt.Sprintf(`INSERT INTO admissions(repository,issue_number,issue_revision,decision,risk,policy_version,correlation_id,created_at,updated_at) VALUES('%s',%d,'%s:%d','%s','low','v1','c',%s,%s)`,
+			f.repository, issue, digest(f.repository, issue, generation, "revision"), generation, decision, f.at(at), f.at(at))
+	}
+	hold := func(issue int, released string) string {
+		if released == "" {
+			return fmt.Sprintf(`INSERT INTO intake_lane_holds(repository,issue_number,blocking_issue,held_since,observed_at) VALUES('%s',%d,80,%s,%s)`, f.repository, issue, f.at(-30), f.at(-1))
+		}
+		return fmt.Sprintf(`INSERT INTO intake_lane_holds(repository,issue_number,blocking_issue,held_since,observed_at,released_at) VALUES('%s',%d,80,%s,%s,%s)`, f.repository, issue, f.at(-30), released, released)
+	}
+	f.seed(t,
+		revision(81, 1, true, -30), revision(81, 2, true, -10), admission(81, 1, "accepted", -5), hold(81, ""),
+		revision(82, 1, true, -30), revision(82, 2, true, -10), admission(82, 1, "accepted", -5), admission(82, 2, "accepted", -5), hold(82, ""),
+		revision(83, 1, true, -30), revision(83, 2, true, -10), admission(83, 2, "needs-clarification", -8), admission(83, 1, "accepted", -5), hold(83, ""),
+		revision(84, 1, true, -30), admission(84, 1, "accepted", -29), revision(84, 2, false, -3), admission(84, 2, "accepted", -2), hold(84, f.at(-3)))
+	byIssue := func() map[int]flowevent.Event {
+		out := map[int]flowevent.Event{}
+		for _, e := range f.derive(t)["intake"] {
+			if intakeHold(e) {
+				out[e.Issue] = e
+			}
+		}
+		return out
+	}
+	holds := byIssue()
+	for issue, want := range map[int]string{81: store.LaneHoldReason, 82: DiagnosticAdmittedWaitingForLane, 83: store.LaneHoldReason, 84: DiagnosticAdmittedWaitingForLane} {
+		e := holds[issue]
+		decision := ""
+		if want == DiagnosticAdmittedWaitingForLane {
+			decision = "accepted"
+		}
+		if e.Diagnostic != want || e.Attributes["decision"] != decision {
+			t.Fatalf("hold of #%d: %+v", issue, e)
+		}
+	}
+	if holds[84].Kind != flowevent.KindCompleted || holds[82].Kind != flowevent.KindWaiting {
+		t.Fatalf("hold kinds %+v %+v", holds[82], holds[84])
+	}
+	j, err := store.ReadFlowJournal(ctx, f.console, f.now.Add(-24*time.Hour), 5000)
+	if err != nil || j.Partial {
+		t.Fatal("complete journal", err, j.Partial)
+	}
+	if doc := Factory(Derive(j, DeriveOptions{}), Status{Source: "fixture"}, f.now); doc.Funnel.Total.WaitingForLane < 1 {
+		t.Fatalf("funnel %+v", doc.Funnel.Total)
+	}
+	// The helper returns only the decision: the revision it matches by is
+	// never readable by the console.
+	if _, err := f.console.Pool.ExecContext(ctx, `SELECT issue_revision FROM admissions LIMIT 1`); err == nil {
+		t.Fatal("console read the admission revision")
+	}
+	// Roles provisioned before the helper's grant: plain holds, partial.
+	if _, err := f.admin.Pool.ExecContext(ctx, `REVOKE EXECUTE ON FUNCTION public.flow_console_held_decision(text,integer) FROM `+store.FlowConsoleRole); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = f.admin.Pool.ExecContext(context.Background(), `GRANT EXECUTE ON FUNCTION public.flow_console_held_decision(text,integer) TO `+store.FlowConsoleRole)
+	})
+	if j, err = store.ReadFlowJournal(ctx, f.console, f.now.Add(-24*time.Hour), 5000); err != nil || !j.Partial {
+		t.Fatal("journal read without the helper", err, j.Partial)
+	}
+	for _, e := range byIssue() {
+		if e.Diagnostic != store.LaneHoldReason || e.Attributes["decision"] != "" {
+			t.Fatalf("hold without the helper %+v", e)
+		}
+	}
+}

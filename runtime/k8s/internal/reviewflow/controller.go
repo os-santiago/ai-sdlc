@@ -22,9 +22,39 @@ import (
 type ControllerError struct {
 	Stage          string
 	CleanupPending bool
+	// Refusal and FirstRefusal name, for a model-response-policy stop, the
+	// response policy rules that refused the reviewer's answer and, when a
+	// re-ask was sent, its first answer (modelbroker.ReviewDelivery). A
+	// model-request-too-large stop names the refused answer whose re-ask
+	// could not be sent (issue #1860). Closed set values only, never model
+	// text; "" for every other stop.
+	Refusal, FirstRefusal string
+	// ArgumentCheck and FirstArgumentCheck name the read tool argument checks
+	// of a tool-arguments Refusal and FirstRefusal
+	// (modelbroker.ReviewArgumentChecks, issue #1860); "" otherwise.
+	ArgumentCheck, FirstArgumentCheck string
 }
 
 func (e ControllerError) Error() string { return "independent review stopped at " + e.Stage }
+
+// modelStopError is the stop of the model stage: a model-response-policy
+// stop keeps the rules that refused the answer (refused, the failed
+// delivery), for the stop line only (StopDetail); the broker already
+// recorded the rule as the review's stop reason. A model-request-too-large
+// stop keeps them too: a tool-arguments re-ask too large to send leaves the
+// refusal it was to repair (issue #1860). Every other stage keeps none.
+func modelStopError(stage string, refused modelbroker.ReviewDelivery) ControllerError {
+	if stage == "model-response-policy" || stage == "model-request-too-large" {
+		return ControllerError{Stage: stage, Refusal: refused.Refusal, FirstRefusal: refused.FirstRefusal, ArgumentCheck: refused.ArgumentCheck, FirstArgumentCheck: refused.FirstArgumentCheck}
+	}
+	return ControllerError{Stage: stage}
+}
+
+// cleanupPendingError is the stop of a run whose cleanup did not complete:
+// the primary stage, with the refusal rules of the stop it replaces.
+func cleanupPendingError(primary string, stopped ControllerError) ControllerError {
+	return ControllerError{Stage: primary, CleanupPending: true, Refusal: stopped.Refusal, FirstRefusal: stopped.FirstRefusal, ArgumentCheck: stopped.ArgumentCheck, FirstArgumentCheck: stopped.FirstArgumentCheck}
+}
 
 type Proof struct {
 	Version               string `json:"version"`
@@ -174,7 +204,7 @@ func run(ctx context.Context, db *store.DB, policy verificationflow.PolicyLoader
 				if errors.As(err, &diagnostic) {
 					primary = diagnostic.Stage
 				}
-				err = ControllerError{Stage: primary, CleanupPending: true}
+				err = cleanupPendingError(primary, diagnostic)
 			}
 		}
 		if err != nil {
@@ -230,10 +260,12 @@ func run(ctx context.Context, db *store.DB, policy verificationflow.PolicyLoader
 	}
 	dispatcher := modelbroker.ReviewDispatcher{DB: db, Provider: provider, Mailbox: session, Authority: auth, ConfigurationDigest: p.run.ConfigurationDigest, Changes: p.changes}
 	stage = "model"
+	var refused modelbroker.ReviewDelivery
 	e = drive(ctx, session, fence, func(request modelmailbox.Envelope) error {
 		outcome, e := dispatcher.DeliverReview(ctx, claim, p.binding.Profile, request)
 		if e != nil {
 			stage = "model-" + outcome.FailureStage
+			refused = outcome
 		}
 		return e
 	})
@@ -242,7 +274,7 @@ func run(ctx context.Context, db *store.DB, policy verificationflow.PolicyLoader
 		if errors.As(e, &detail) {
 			stage = "model-" + detail.Stage
 		}
-		return proof, ControllerError{Stage: stage}
+		return proof, modelStopError(stage, refused)
 	}
 	stage = "export"
 	var summary podtransport.Review
@@ -283,10 +315,11 @@ func run(ctx context.Context, db *store.DB, policy verificationflow.PolicyLoader
 		return proof, ControllerError{Stage: stage}
 	}
 	if result.Verdict != "approve" {
-		if db.RejectReviewWithFeedback(ctx, claim, result) != nil {
-			return proof, ControllerError{Stage: "rejection-commit"}
-		}
-		return proof, ControllerError{Stage: "request-changes"}
+		return proof, reject(ctx, db, claim, result, p.criteria)
+	}
+	stage = "approval-criterion-conflict"
+	if approvalConflicts(result) {
+		return proof, ControllerError{Stage: stage}
 	}
 	stage = "item-verdicts"
 	items, e := itemReview(p.items, result)
@@ -302,6 +335,48 @@ func run(ctx context.Context, db *store.DB, policy verificationflow.PolicyLoader
 	}
 	return proof, nil
 }
+
+// approvalConflicts reports an approval that also marks a criterion
+// conflict, the exact marker right before its verdict line
+// (reviewresult.MarksCriterionConflict): it
+// contradicts itself and stops uncertain, without a proof. A marker
+// mentioned any other way, such as a "## Criterion-conflict" heading
+// followed by "None.", does not stop a sound approval.
+func approvalConflicts(result reviewresult.Result) bool {
+	return result.Verdict == "approve" && reviewresult.MarksCriterionConflict(result.FinalMessage)
+}
+
+// rejecter records a bound request for changes and its enumerated findings
+// (*store.DB).
+type rejecter interface {
+	RejectReviewWithFindings(context.Context, store.ReviewClaim, reviewresult.Result, []reviewresult.Finding) error
+	RejectReviewCriterionConflictWithFindings(context.Context, store.ReviewClaim, reviewresult.Result, []reviewresult.Finding) error
+}
+
+// reject records a request for changes and returns the stop it ends the run
+// with. A request for changes that marks a criterion conflict (issue #1022)
+// is the controller's criterion-conflict verdict: its feedback is retained
+// as for any rejection, but the run stops with its own reason, which no
+// review repair reads, so the work stops without spending a repair. Any
+// other request for changes stops as request-changes and keeps the repair
+// path. A failed commit stops as rejection-commit either way. Both record
+// the request's enumerated findings with it (reviewresult.Findings over the
+// number of acceptance criteria the review was given, issue #1504): only closed values,
+// never the reviewer's text, which stays in the private feedback.
+func reject(ctx context.Context, db rejecter, claim store.ReviewClaim, result reviewresult.Result, criteria int) error {
+	findings := reviewresult.Findings(result, criteria)
+	if result.CriterionConflict() {
+		if db.RejectReviewCriterionConflictWithFindings(ctx, claim, result, findings) != nil {
+			return ControllerError{Stage: "rejection-commit"}
+		}
+		return ControllerError{Stage: reviewresult.CriterionConflict}
+	}
+	if db.RejectReviewWithFindings(ctx, claim, result, findings) != nil {
+		return ControllerError{Stage: "rejection-commit"}
+	}
+	return ControllerError{Stage: "request-changes"}
+}
+
 func sameRun(a, b store.ReviewRun) bool {
 	if !a.ExpiresAt.Equal(b.ExpiresAt) {
 		return false

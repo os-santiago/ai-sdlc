@@ -253,7 +253,10 @@ widens those checks and keeps every existing row, so it is a relaxation
 migration that a configuration upgrade applies.
 
 With `--generation-steps 64` and a repair reserve, the first attempt gets 48
-calls (47 SCC steps) and a repair at least 16 (see
+calls (with all 64 SCC steps, ended by the model mailbox at its 48th call
+when its steps last that long,
+[#957](https://github.com/os-santiago/ai-sdlc/issues/957)) and a repair at
+least 16 (see
 [review repair](review-repair.md#repair-reserve)). At 48 steps the split was
 36 / 12: on a medium Java change (quarkus-super-heroes issue 27) the first
 attempt ended on its step budget (35 of 35 steps, 18 of them reads) and so
@@ -468,12 +471,22 @@ Tools are off by default. Enable them at installation:
   least one tool on `maven-build-test`. npm tools are not offered yet. The
   repository must be among the `--tekton-ci-repository` caches (the default).
   Anything else is refused before any cluster change.
+  One exception: a repository rotation's installer run (`repository rotate`,
+  #1689) repeats the installed budget for a target whose manifest declares
+  no tools. The budget stays installed, and that repository's generations are
+  offered no tool.
 - Which tools and targets exist comes from the manifest, never from the
   installation: each `tekton.tools` entry on `maven-build-test` becomes one
   tool whose targets are the declared `tekton.modules`.
 - The installer also renders the execution controller's Role
-  `ai-sdlc-generator-tools` in `ai-sdlc-ci` (create, get and patch
-  PipelineRuns; create, patch, delete and list candidate ConfigMaps). With
+  `ai-sdlc-generator-tools` in `ai-sdlc-ci` (create, get, patch and list
+  PipelineRuns; create, patch, delete and list candidate ConfigMaps). List
+  lets the repository readiness runner read the CI cache fill of the
+  claimed revision (its runs, finished ones included) to wait for it instead
+  of recording `cache-incomplete`, and to re-check once it completes
+  (#1487, #1511). It
+  covers every PipelineRun in `ai-sdlc-ci`, because a label selector cannot
+  narrow a grant. It includes no watch and no Secret access. With
   generator tools it installs Tekton CI before the runtime chart, so the
   admission policies that bound that Role exist before the grant: runs are
   only the catalog pipelines with build-test under `ai-sdlc-offline`,
@@ -514,7 +527,10 @@ Tools are off by default. Enable them at installation:
 
 - **Minimal generator space.** A generation with tools also gets a bounded
   context pack in its assignment: the files, classes and functions the issue
-  names, their nearby tests and their modules' test files, selected
+  names, their nearby tests, the corresponding files of sibling modules the
+  issue names, and a module map (build files, source roots and file listings
+  with sizes of the modules involved, analog file pairs and the repository's
+  other modules), selected
   deterministically from the verified workspace within the manifest's
   publication scope. A repair generation's pack starts from the files its
   review items or feedback name and the files its parent changed. Its model
@@ -537,30 +553,56 @@ Tools are off by default. Enable them at installation:
   program. This changes the SCC configuration of every generation, with or
   without tools.
 
-Manifest example for quarkus-super-heroes, added to its project manifest:
+Manifest example for quarkus-super-heroes, added to its project manifest
+(the plain Maven image variant, as in
+[`examples/quarkus-super-heroes-rest-villains.project.json`](../../examples/quarkus-super-heroes-rest-villains.project.json)):
 
 ```json
 "tekton": {
   "modules": {
     "rest-villains": {"services": ["postgres"],
-                      "mavenArgs": ["-Dtest=!UIResourceTests,!*IT", "-Dsurefire.failIfNoSpecifiedTests=false", "-DskipITs=true"]},
-    "rest-heroes":   {"services": ["postgres"],
                       "mavenArgs": ["-Dtest=!UIResourceTests,!*IT", "-Dsurefire.failIfNoSpecifiedTests=false", "-DskipITs=true"]}
   },
   "tools": [{"name": "build_test", "pipeline": "maven-build-test"}]
 }
 ```
 
-The generator then sees `mcp__ai-sdlc__build_test` with the target enum
-`rest-heroes` and `rest-villains`. These modules exclude `UIResourceTests`
-because they run in the plain Maven image; with `"browser": true` and
-`-Dtest=!*IT` instead they run the UI tests in the `-browser` pipeline
-([enable browser UI tests](tekton-ci.md#enable-browser-ui-tests)), and each
-result adds `"browser": true`. `-DskipITs=true` keeps a tool call to the
-unit tests, so it fits the per-call window; the independent verification still
-runs the manifest's full `verification` command. Each tool run is one module in
+The generator then sees `mcp__ai-sdlc__build_test` with the target enum of
+the declared modules. **A module's `mavenArgs` select the tests that
+verification runs** (#1303), so a tool call fails on what verification
+would refuse before the generation ends, instead of after it, when the
+refusal spends the work item's single repair:
+
+- The plain example's verification runs `mvn test` with
+  `-Dtest=!UIResourceTests,!*IT` (its Maven image has no browser), so its
+  module selects the same unit tests and skips Failsafe (`-DskipITs=true`):
+  the catalog task runs `verify`, which would otherwise run the integration
+  tests that verification does not.
+- The UI-tests example
+  ([`examples/quarkus-super-heroes-ui-tests.project.json`](../../examples/quarkus-super-heroes-ui-tests.project.json))
+  verifies with `mvn verify`, integration tests included, as the fork's
+  required check does. Its modules set `"browser": true` and pass the
+  catalog's reviewed switches, `-Dtest=!*IT
+  -Dsurefire.failIfNoSpecifiedTests=false
+  -Dfailsafe.failIfNoSpecifiedTests=false`, with no `-DskipITs`: `-Dtest`
+  selects Surefire's tests only, and Failsafe, which reads `it.test`, still
+  runs every `*IT` class (rest-villains 140 Surefire and 25 Failsafe tests,
+  rest-heroes 129 and 25), so the UI tests run in the `-browser` pipeline
+  ([enable browser UI tests](tekton-ci.md#enable-browser-ui-tests)) and each
+  result adds `"browser": true`.
+
+The trade-off is time. Running the integration tests made the two-module
+verification 34% longer on a local runc host (220 s against 164 s, about 28 s
+more per module), and a tool call runs one module. A unit-only module took
+4 to 5 minutes on Kata over network storage, so with integration tests a
+call can approach the 600-second tool window that `./install.sh openshift
+up` defaults to on Kata (`generationToolSeconds`, at most 900). A call that
+outlives its window returns a timeout to the generator (`tool_deadline`) and
+spends no repair; if that happens, raise `generationToolSeconds`, rather than
+skip the integration tests again. Verification remains authoritative either
+way: it runs the manifest's full `verification` command. Each tool run is one module in
 its own pod, so the catalog's single `postgres` sidecar on port 5432 serves
-both modules: the task sets `QUARKUS_DATASOURCE_JDBC_URL` and
+every module: the task sets `QUARKUS_DATASOURCE_JDBC_URL` and
 `QUARKUS_DATASOURCE_REACTIVE_URL` to it (database and user `ci`, no password).
 The two-database layout of the `verification` section (rest-heroes on 5433)
 is needed only because verification runs both modules in one pod. The catalog

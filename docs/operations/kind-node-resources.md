@@ -128,6 +128,12 @@ It finds a shortfall when:
   exceeds its free space. Paths on one filesystem share its free space.
 - **Unreadable memory:** without a readable `/proc/meminfo` (a non-Linux
   host), the memory is reported as `not observed`.
+- **Unreadable disk:** for a new cluster, a storage path that cannot be
+  read — for example a rootful container storage root
+  (`/var/lib/containers/storage`) seen by a non-root user — is reported as
+  `diskUnreadable` and counts as a shortfall, like missing free space. Only
+  a path that does not exist yet falls back to the nearest existing
+  ancestor.
 
 A CPU estimate above the host's CPUs is always only a warning. Too few CPUs
 slow the work down but kill nothing.
@@ -206,6 +212,17 @@ podman 5.8.9 on cgroup v2: after `podman update --pids-limit 8192 --memory 6g
 `/sys/fs/cgroup/{pids.max,memory.max,cpu.max}` still showed 8192, 6 GiB and
 4 CPUs. A kind node is not restarted with the host, so after a host reboot the
 next `./install.sh local` reconciles the limits anyway.
+
+Podman 4.9 can still report the creation limit in `podman inspect` after
+an update (#1370). The installer accepts stale Podman metadata only when
+the live inner `pids.max` matches the target. The warning shows the target,
+live value and inspect value. A mismatch in the live value stops the install.
+
+For new Podman clusters the installer sets `pids_limit` in a temporary
+`containers.conf` selected by `CONTAINERS_CONF_OVERRIDE` only during
+`kind create cluster`. It removes the file even if creation fails. If you
+already set this variable, the installer preserves it and warns you to set
+`pids_limit` under `[containers]` in your override.
 
 ## Dependent bounds
 

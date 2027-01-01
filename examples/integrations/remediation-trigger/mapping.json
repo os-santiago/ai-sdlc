@@ -1,0 +1,16 @@
+{
+ "schema": "ai-sdlc.remediation-trigger-mapping/v1",
+ "comment": "Reviewed mapping from Ortelius release names to the GitHub repository, module and project manifest that build them. The trigger refuses every release not listed here; it never derives a repository from a release name. Paths are relative to this file (one ConfigMap directory in the cluster).",
+ "environments": ["production", "staging"],
+ "minSeverity": "medium",
+ "org": "",
+ "policy": "lightwell-policy.json",
+ "components": [
+  {
+   "release": "os-santiago/otel-example-quarkus",
+   "repository": "os-santiago/otel-example-quarkus",
+   "module": ".",
+   "projectManifest": "otel-example-quarkus.project.json"
+  }
+ ]
+}

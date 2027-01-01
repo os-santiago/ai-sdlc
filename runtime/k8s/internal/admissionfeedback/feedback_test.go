@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 
@@ -24,14 +25,43 @@ func allCodes() []string {
 // Every code renders its fix; the comment is bounded, opens with the marker,
 // carries no issue text and is the same bytes for the same set in any order.
 func TestBodyRendersOnlyFixedTemplates(t *testing.T) {
-	var codes []string
+	// The closed set is larger than one journal row's bound (MaxCodes), so
+	// it renders in two sets: every blocking code, then one blocking code
+	// with every advisory code.
+	var blocking, advisory []string
 	for _, c := range allCodes() {
-		if c != string(Ineligible) {
-			codes = append(codes, c)
+		switch {
+		case c == string(Ineligible):
+		case Advisory(c):
+			advisory = append(advisory, c)
+		default:
+			blocking = append(blocking, c)
 		}
 	}
+	if len(advisory) != 5 || len(blocking) > MaxCodes {
+		t.Fatalf("blocking %v advisory %v", blocking, advisory)
+	}
+	for _, codes := range [][]string{blocking, append([]string{blocking[0]}, advisory...)} {
+		renderAll(t, codes)
+	}
+	one, err := Body("needs-clarification", []string{string(AcceptanceCriteriaMissing)})
+	if err != nil || !strings.Contains(one, "## Acceptance criteria") || strings.Contains(one, string(IssueTooShort)) || strings.Contains(one, "Also worth fixing") {
+		t.Fatal(one, err)
+	}
+}
+
+func renderAll(t *testing.T, codes []string) {
+	t.Helper()
 	for _, decision := range []string{"needs-clarification", "requires-decomposition", "rejected"} {
-		body, err := Body(decision, codes)
+		// The longest surface list a NeedsSplit comment can carry.
+		var surfaces []string
+		for i := range MaxSurfaces {
+			surfaces = append(surfaces, strings.Repeat(string(rune('a'+i)), 100)+"/"+strings.Repeat("s", 59))
+		}
+		body, err := BodyWithSurfaces(decision, codes, surfaces)
+		if plain, _ := Body(decision, codes); slices.Contains(codes, string(NeedsSplit)) && len(plain)+len(surfaces)*200 < MaxBody && body == plain {
+			t.Fatal("surfaces dropped below the bound")
+		}
 		if err != nil || len(body) > MaxBody || !strings.HasPrefix(body, Marker+"\n") || !strings.Contains(body, "`"+decision+"`") || !strings.Contains(body, DocsURL) {
 			t.Fatal(decision, len(body), err)
 		}
@@ -48,9 +78,35 @@ func TestBodyRendersOnlyFixedTemplates(t *testing.T) {
 			t.Fatal("rendering depends on order or duplicates")
 		}
 	}
-	one, err := Body("needs-clarification", []string{string(AcceptanceCriteriaMissing)})
-	if err != nil || !strings.Contains(one, "## Acceptance criteria") || strings.Contains(one, string(IssueTooShort)) {
-		t.Fatal(one, err)
+}
+
+// Advisory readiness codes are listed after every blocking code, under
+// their own lead, and never make a comment on their own.
+func TestBodyListsAdvisoriesApart(t *testing.T) {
+	body, err := Body("needs-clarification", []string{string(ModuleNotNamed), string(CriteriaNotObservable), string(CriterionNotObservable)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fix, also := strings.Index(body, "To fix it:"), strings.Index(body, "Also worth fixing in the same edit (these alone do not stop work):")
+	blocking := strings.Index(body, "- `criteria-not-observable`: ")
+	module, criterion := strings.Index(body, "- `module-not-named`: "), strings.Index(body, "- `criterion-not-observable`: ")
+	if fix < 0 || also < 0 || !(fix < blocking && blocking < also && also < criterion && criterion < module) {
+		t.Fatal(body)
+	}
+	for _, advisory := range [][]string{{string(ModuleNotNamed)}, {string(CriteriaCountHigh), string(CriterionNotObservable)}} {
+		if body, err := Body("needs-clarification", advisory); err == nil || body != "" {
+			t.Fatal("an advisory-only comment rendered", advisory)
+		}
+	}
+	for _, c := range []Code{CriteriaNotObservable, CriteriaContradictory} {
+		if Advisory(string(c)) || !Valid(string(c)) {
+			t.Fatal("blocking readiness code", c)
+		}
+	}
+	for _, c := range []Code{CriterionNotObservable, ModuleNotNamed, CriteriaCountHigh} {
+		if !Advisory(string(c)) || !Valid(string(c)) {
+			t.Fatal("advisory readiness code", c)
+		}
 	}
 }
 

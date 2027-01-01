@@ -29,7 +29,24 @@ publication, production promotion or the E2E demonstration.
 Conclusive signature/profile/current-generation mismatches retire the queued
 request without taking a claim, allowing the next valid request to progress.
 Unavailable observations, canceled reads, and failed configuration loads defer
-instead. This distinction is exercised with two signed queued requests, including
+instead. So does issue evidence that is unchanged but stale repository-wide:
+the repository's intake poll watermark is older than the evidence window
+because intake scans are failing (see
+[`snapshot-stale`](executor-failure-diagnostics.md#bounded-wait-for-stale-evidence)).
+At preflight and at the claim the worker then logs
+`source-preflight-snapshot-stale` and claims the request once a complete intake
+scan refreshes the evidence, until the request's own expiry. Before #1286 a
+generation queued while intake scans failed was retired as `authority-revoked`.
+Its issue's newest intake revision stayed eligible and planned with no work,
+so the issue was stuck until an operator re-labeled it.
+
+Only repository-wide staleness is retained. When the intake watermark is fresh
+(scans complete) but one issue's own observation is older than the window
+(the issue is held behind another issue's lane, deleted or transferred), no
+complete scan is known to refresh it. The request is then refused and retired
+as `authority-revoked`, as before #1286, because queued generations are taken
+oldest first across the installation and a retained request would hold the
+queue head until it expires. This distinction is exercised with two signed queued requests, including
 an obsolete generation followed by current work and a database permission outage.
 
 ## Verification and review reads

@@ -3,7 +3,9 @@ package reviewflow
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log"
 	"strings"
 	"unicode/utf8"
 
@@ -11,6 +13,7 @@ import (
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/executor"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/modelbroker"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/modelmailbox"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/repositorytests"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/verificationflow"
 )
 
@@ -20,8 +23,12 @@ import (
 // the same loopback gateway and credential the review controller uses, with
 // the reviewer profile's model and call window:
 //
-//	Do the new tests exercise the issue's acceptance criteria against the
-//	existing code?
+//	Does the candidate's change to the test files add tests or assertions
+//	that, run against the existing code, prove the issue's acceptance
+//	criteria hold?
+//
+// A test file that already existed is shown at the base and on the
+// candidate (issue #1337), so the reviewer judges what was added.
 //
 // The answer is read as exactly one "ANSWER: YES" or "ANSWER: NO" line, and
 // only as the reply's last non-empty line, as the answer rule requires. YES
@@ -29,7 +36,7 @@ import (
 // an unavailable gateway, a failed call, no such line at the end, an answer
 // line earlier in the reply, or more than one) is uncertain. The model's
 // text is never logged, stored or passed on: only the outcome leaves this
-// function, and the verifier uses it only to disagree
+// function, and since issue #1337 the verifier uses it only to confirm
 // (verificationflow.AlreadySatisfiedConfirmer).
 //
 // The one call is outside the model ledger's reservation and call cap,
@@ -42,9 +49,12 @@ type AlreadySatisfiedReviewer struct {
 	Load Loader
 }
 
-// Bounds of the question's data. The issue body and each file are cut at a
-// UTF-8 boundary with a visible marker; files beyond the total are named but
-// not shown. The whole request stays well within the gateway's request bound.
+// Bounds of the question's data. The title, criteria and issue body are cut
+// at a UTF-8 boundary with a visible marker. The test files are never cut:
+// each rendered file is bounded by maxQuestionFile and all of them by
+// maxQuestionFiles, and a question over either is not asked
+// (renderTestFiles, ErrQuestionIncomplete). The whole request stays well
+// within the gateway's request bound.
 const (
 	maxQuestionBody     = 16 * 1024
 	maxQuestionFile     = 24 * 1024
@@ -65,11 +75,26 @@ const alreadySatisfiedSystem = "You are the independent reviewer of an automated
 
 // alreadySatisfiedQuestionText is the fixed question and the context the
 // verifier established.
-const alreadySatisfiedQuestionText = "Fixed question: do the new tests below exercise the issue's acceptance criteria against the existing code?\n\n" +
-	"What verification established: the candidate change modifies only the test files shown below. The repository's own test suite passes on the unchanged code and on the candidate, " +
-	"and every test the candidate adds also passes on the unchanged code. If the tests really check what the acceptance criteria ask for, the requested behaviour already exists. " +
-	"Answer NO if the tests are trivially true, test something other than the acceptance criteria, check only part of them, would pass whatever the code does, " +
-	"or if you cannot tell from the data. Answer YES only if their passing on the unchanged code shows that the requested behaviour already exists."
+const alreadySatisfiedQuestionText = "Fixed question: does the candidate's change to the test files below add tests or assertions that, run against the existing code, prove the issue's acceptance criteria hold?\n\n"
+
+// alreadySatisfiedEstablished is the fixed sentence saying what
+// verification established, chosen by the decision's evidence kind (issue
+// #1337): only modified-file evidence shows that the modified files' tests
+// ran and passed on the unchanged code.
+var alreadySatisfiedEstablished = map[string]string{
+	repositorytests.EvidenceNewTests: "What verification established: the candidate change modifies only the test files shown below. The repository's own test suite passes on the unchanged code and on the candidate, " +
+		"and at least one test the candidate adds passes on the unchanged code, as does every test it adds. ",
+	repositorytests.EvidenceModifiedFiles: "What verification established: the candidate change modifies only the test files shown below and adds no new test. The repository's own test suite passes on the unchanged code and on the candidate, " +
+		"and the tests of every test file it modifies ran and passed on the unchanged code. The test report cannot show whether an added line ran: check it yourself. ",
+}
+
+// alreadySatisfiedGuidance is the fixed rest of the question.
+const alreadySatisfiedGuidance = "An added file is shown as lines starting with \"+\"; a file that already existed is shown as a unified diff against the unchanged code, " +
+	"with added lines starting with \"+\", removed lines with \"-\" and unchanged context with a space. Judge only what the candidate added. " +
+	"Answer NO if the added tests or assertions are trivially true, test something other than the acceptance criteria, check only part of them, would pass whatever the code does, " +
+	"would not run as tests (a method the test framework does not run, a commented-out assertion, an assertion inside a catch-all, after an early return or in a helper nothing calls), " +
+	"assert nothing (only comments or blank lines were added), or if you cannot tell from the data. " +
+	"Answer YES only if their passing on the unchanged code shows that the requested behaviour already exists."
 
 // alreadySatisfiedAnswerRule closes the user message.
 const alreadySatisfiedAnswerRule = "Give a short justification, then end your answer with exactly one line, either\nANSWER: YES\nor\nANSWER: NO"
@@ -89,6 +114,12 @@ func (r AlreadySatisfiedReviewer) Confirm(ctx context.Context, q verificationflo
 		return verificationflow.ReviewUncertain
 	}
 	request, e := alreadySatisfiedRequest(profile, q)
+	if errors.Is(e, ErrQuestionIncomplete) {
+		// Not every changed line fits the question: the reviewer is not
+		// asked (issue #1337).
+		log.Printf("already-satisfied review not asked: question incomplete repository=%s issue=%d", q.Repository, q.IssueNumber)
+		return verificationflow.ReviewUncertain
+	}
 	if e != nil {
 		return verificationflow.ReviewUncertain
 	}
@@ -105,8 +136,18 @@ func (r AlreadySatisfiedReviewer) Confirm(ctx context.Context, q verificationflo
 // the fixed system prompt, and one user message with the fixed question, the
 // untrusted issue and test file blocks, and the answer rule.
 func alreadySatisfiedRequest(profile executor.Profile, q verificationflow.AlreadySatisfiedQuestion) ([]byte, error) {
+	established, known := alreadySatisfiedEstablished[q.Evidence]
+	if !known {
+		return nil, ErrReview
+	}
+	files, e := renderTestFiles(q.Tests)
+	if e != nil {
+		return nil, e
+	}
 	var b strings.Builder
 	b.WriteString(alreadySatisfiedQuestionText)
+	b.WriteString(established)
+	b.WriteString(alreadySatisfiedGuidance)
 	b.WriteString("\n\n<untrusted-issue>\n")
 	fmt.Fprintf(&b, "Repository: %s\nIssue: #%d\nTitle: %s\n", neutralize(q.Repository), q.IssueNumber, neutralize(cut(q.Title, 1024)))
 	if len(q.AcceptanceCriteria) > 0 {
@@ -125,21 +166,7 @@ func alreadySatisfiedRequest(profile executor.Profile, q verificationflow.Alread
 	b.WriteString("Body:\n")
 	b.WriteString(neutralize(cut(q.Body, maxQuestionBody)))
 	b.WriteString("\n</untrusted-issue>\n\n<untrusted-test-files>\n")
-	size := 0
-	var omitted []string
-	for _, f := range q.Tests {
-		content := cut(string(f.Content), maxQuestionFile)
-		if !utf8.ValidString(content) || size+len(content) > maxQuestionFiles {
-			omitted = append(omitted, f.Path)
-			continue
-		}
-		fmt.Fprintf(&b, "=== %s ===\n%s\n", neutralize(f.Path), neutralize(content))
-		size += len(content)
-	}
-	if len(omitted) > 0 {
-		names, _ := json.Marshal(omitted)
-		fmt.Fprintf(&b, "Not shown (size bound or not text): %s\n", neutralize(string(names)))
-	}
+	b.WriteString(files)
 	b.WriteString("</untrusted-test-files>\n\n")
 	b.WriteString(alreadySatisfiedAnswerRule)
 	tokens := profile.MaxTokens

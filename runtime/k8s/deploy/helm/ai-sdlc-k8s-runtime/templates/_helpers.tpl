@@ -1,20 +1,34 @@
-{{/* A paused installation requires explicit frozen authority. PostgreSQL and
-the schema migrator remain available; every delivery Deployment uses this. */}}
+{{/* A paused or unbound installation requires explicit frozen authority.
+PostgreSQL, the schema migrator and the flow console remain available; every
+delivery Deployment uses this, as does the delivery controller when unbound.
+runtime.unbound (issue #1757) is the disconnect-only end state: the last
+policy stays in place, frozen, and no repository is served. */}}
 {{- define "ai-sdlc-k8s-runtime.replicas" -}}
-{{- if .Values.runtime.paused -}}
+{{- if or .Values.runtime.paused .Values.runtime.unbound -}}
+{{- $state := ternary "paused" "unbound" (.Values.runtime.paused | default false) -}}
 {{- $inner := .Values.authority.policyJSON | fromJson -}}
 {{- if ne (toJson $inner.freeze) "true" -}}
-{{- fail "paused installation requires explicit frozen inner authority" -}}
+{{- fail (printf "%s installation requires explicit frozen inner authority" $state) -}}
 {{- end -}}
 {{- if .Values.build.enabled -}}
 {{- $outer := .Values.build.outerPolicyJSON | fromJson -}}
 {{- if ne (toJson $outer.freeze) "true" -}}
-{{- fail "paused installation requires explicit frozen outer authority" -}}
+{{- fail (printf "%s installation requires explicit frozen outer authority" $state) -}}
 {{- end -}}
 {{- end -}}
 0
 {{- else -}}
 1
+{{- end -}}
+{{- end -}}
+
+{{/* The repository the installation serves, for the flow console: the
+authority policy's repository, or "" when the installation is unbound (or
+has no policy). */}}
+{{- define "ai-sdlc-k8s-runtime.boundRepository" -}}
+{{- if not .Values.runtime.unbound -}}
+{{- $policy := .Values.authority.policyJSON | default "{}" | fromJson -}}
+{{- $policy.repository | default "" -}}
 {{- end -}}
 {{- end -}}
 
@@ -259,6 +273,21 @@ dependencyCache renders "true" when project.manifestJSON declares a
 verification.dependencies object, else nothing. The verification controller
 then may read (only read) the sealed dependency cache claims.
 */}}
+{{/*
+The format step (issue #1512): "true" in verification mode when the installed
+project manifest declares verification.format and candidate.formatStep is not
+false. Only then does the execution controller get its Role in
+ai-sdlc-verifiers and the variable that enables format pods.
+*/}}
+{{- define "ai-sdlc-k8s-runtime.formatStep" -}}
+{{- if and (eq .Values.runtime.mode "verification") (ne (toString .Values.candidate.formatStep) "false") -}}
+{{- with .Values.project.manifestJSON -}}
+{{- $m := fromJson . -}}
+{{- if and (kindIs "map" (get $m "verification")) (kindIs "map" (get (get $m "verification") "format")) -}}true{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "ai-sdlc-k8s-runtime.dependencyCache" -}}
 {{- with .Values.project.manifestJSON -}}
 {{- $m := fromJson . -}}
@@ -279,4 +308,30 @@ cluster's default class). Call with (list $ .ownStorageClass).
 {{- define "ai-sdlc-k8s-runtime.storageClass" -}}
 {{- $root := index . 0 -}}
 {{- index . 1 | default ($root.Values.storage).storageClass | default "" -}}
+{{- end -}}
+
+{{/*
+modelUpstreamEgress renders the model gateways' egress rule to their upstream,
+the same for the worker (execution.yaml) and verifier (verification.yaml)
+pods in every installation mode: one rule to modelGateway.upstream.cidr and
+every modelGateway.upstream.cidrs entry (an HTTPS name behind load-balanced
+DNS, #1603) on modelGateway.upstream.port. An HTTPS upstream with neither
+uses the public TCP 443 rule; plain HTTP requires an address. Nothing for the
+agent-cli adapter.
+*/}}
+{{- define "ai-sdlc-k8s-runtime.modelUpstreamEgress" -}}
+{{- $gateway := .Values.modelGateway -}}
+{{- $upstream := $gateway.upstream -}}
+{{- if ne $gateway.adapter "agent-cli" -}}
+{{- $cidrs := list -}}
+{{- with $upstream.cidr -}}{{- $cidrs = append $cidrs . -}}{{- end -}}
+{{- range ($upstream.cidrs | default list) -}}{{- if not (has . $cidrs) -}}{{- $cidrs = append $cidrs . -}}{{- end -}}{{- end -}}
+{{- if and (not $cidrs) (not (hasPrefix "https://" $upstream.url)) -}}
+{{- fail "modelGateway.upstream.cidr is required" -}}
+{{- end -}}
+{{- if $cidrs -}}
+- to: [{{ range $i, $cidr := $cidrs }}{{ if $i }}, {{ end }}{ipBlock: {cidr: {{ $cidr | quote }}}}{{ end }}]
+  ports: [{protocol: TCP, port: {{ required "modelGateway.upstream.port is required" $upstream.port }}}]
+{{- end -}}
+{{- end -}}
 {{- end -}}

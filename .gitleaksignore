@@ -47,3 +47,15 @@ e230101d596e7639432a8198639f74cc6dd656f0:tools/verify_build_admission.py:generic
 # (PR #1105); current sources build them from parts so no detector matches.
 e543fb990be01544d281d420bb776230acbc115e:tools/test_install_model_probe.py:jwt:186
 e543fb990be01544d281d420bb776230acbc115e:tools/test_install_model_probe.py:stripe-access-token:190
+# Synthetic JWT in the CI-failure evidence secret tests (PR #1301);
+# current sources build it from parts so no detector matches.
+1dc3225d9c717b285942519dedcab690eb75ad8b:runtime/k8s/internal/cifailure/evidence_test.go:jwt:157
+# Pinned OAuthAccessToken name (the SHA-256 of a dummy token) in the
+# operator credential known-answer test (PR #1320); current sources split it.
+fc08a21d6f92ee39bdbca13cd5e0c50150ae50d2:tools/test_openshift_operator_credential_install.py:openshift-user-token:1033
+# Synthetic base64 marker for an existing cookie Secret's data in the console
+# route prerequisites test (PR #1352); current sources build it at run time.
+fb0185a7dc66272136521e7a5368791c59d435ef:tools/test_openshift_console_route_prerequisites_install.py:generic-api-key:28
+# Comment naming an opt-in environment variable (AI_SDLC_..._FLOOR=1) in the
+# apifloor regeneration check (PR #1428); renamed so no detector matches.
+7e54da1a2261fc8fcc9324ec56658fdd972afb04:runtime/k8s/internal/apifloor/generate_test.go:generic-api-key:38

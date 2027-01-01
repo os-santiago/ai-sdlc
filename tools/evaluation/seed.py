@@ -20,7 +20,9 @@ and that carries the corpus label (for example `ai-sdlc-eval:v1`):
 anything would change or a conflict exists. Without `--check`, the tool
 creates the label when missing and the missing issues, and reports each
 issue's number. It also reports whether each repository has the
-definitions' baseline tag; it never creates tags.
+definitions' baseline tag; it never creates tags. A baseline tag that names
+another commit than the corpus pins (`baselines`) is a conflict: the tag
+moved, so nothing is created, in `--check` too.
 
 Needs an authenticated `gh` CLI. Pure standard library.
 """
@@ -36,6 +38,10 @@ import evalcorpus  # noqa: E402
 DEFAULT_CORPUS = Path(__file__).resolve().parent / 'corpus' / 'v1' / 'corpus.json'
 LABEL_COLOR = '5319e7'
 LIST_LIMIT = '500'
+# What a tag ref or tag object points at, as "<type> <sha>".
+OBJECT = '.object.type + " " + .object.sha'
+# Annotated tags may point at annotated tags; follow a bounded chain.
+TAG_DEPTH = 4
 
 
 class GhError(RuntimeError):
@@ -72,12 +78,20 @@ class Gh:
             args += ['--search', search]
         return json.loads(self.run(args))
 
-    def has_tag(self, repository, tag):
+    def tag_commit(self, repository, tag):
+        """The commit a tag names, dereferencing annotated tags, or None
+        when the repository lacks the tag."""
         try:
-            self.run(['api', 'repos/%s/git/ref/tags/%s' % (repository, tag), '--silent'])
+            kind, _, sha = self.run(['api', 'repos/%s/git/ref/tags/%s' % (repository, tag), '--jq', OBJECT]).strip().partition(' ')
         except GhError:
-            return False
-        return True
+            return None
+        for _ in range(TAG_DEPTH):
+            if kind != 'tag':
+                break
+            kind, _, sha = self.run(['api', 'repos/%s/git/tags/%s' % (repository, sha), '--jq', OBJECT]).strip().partition(' ')
+        if kind != 'commit' or not evalcorpus.COMMIT.match(sha):
+            raise GhError('tag %s of %s does not name a commit' % (tag, repository))
+        return sha
 
     def create_label(self, repository, label, description):
         self._write()
@@ -164,15 +178,22 @@ def seed(gh, corpus, repositories, only=None, check=False, out=None, trigger_lab
     for repository in sorted(groups):
         group = groups[repository]
         missing_label = corpus['label'] not in gh.labels(repository)
-        missing_tags = [tag for tag in sorted({d['baseline'] for d in group}) if not gh.has_tag(repository, tag)]
+        commits = {tag: gh.tag_commit(repository, tag) for tag in sorted({d['baseline'] for d in group})}
+        missing_tags = [tag for tag, commit in commits.items() if commit is None]
+        moved = []
+        for role, tag in sorted({(d['repository'], d['baseline']) for d in group}):
+            pinned = evalcorpus.pinned_commit(corpus, role, tag)
+            if pinned is not None and commits[tag] is not None and commits[tag] != pinned:
+                moved.append({'repository': repository, 'role': role, 'baseline': tag, 'commit': commits[tag],
+                              'pinned': pinned, 'conflict': 'baseline tag moved'})
         rows = plan_repository(gh, corpus, repository, group, trigger_label)
-        plans.append((repository, group, missing_label, missing_tags, rows))
-    conflicts = sum(1 for plan in plans for row in plan[4] if row['action'] == 'conflict')
+        plans.append((repository, group, missing_label, missing_tags, rows, moved))
+    conflicts = sum(1 for plan in plans for row in plan[4] if row['action'] == 'conflict') + sum(len(plan[5]) for plan in plans)
     changes = sum(plan[2] + sum(1 for row in plan[4] if row['action'] == 'create') for plan in plans)
     apply = not check and not conflicts
     # Phase 2: report, and write only when the whole plan is clean.
     summary = {}
-    for repository, group, missing_label, missing_tags, rows in plans:
+    for repository, group, missing_label, missing_tags, rows, moved in plans:
         if missing_label:
             action = 'create-label'
             if apply:
@@ -181,6 +202,8 @@ def seed(gh, corpus, repositories, only=None, check=False, out=None, trigger_lab
             print(json.dumps({'repository': repository, 'label': corpus['label'], 'action': action}), file=out)
         for tag in missing_tags:
             print(json.dumps({'repository': repository, 'baseline': tag, 'warning': 'baseline tag missing'}), file=out)
+        for row in moved:
+            print(json.dumps(row, sort_keys=True), file=out)
         for row, definition in zip(rows, group):
             if row['action'] == 'create':
                 if apply:

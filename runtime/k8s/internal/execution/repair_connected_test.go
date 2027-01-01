@@ -417,7 +417,7 @@ func TestConnectedRepairUndeliveredChildExpiresWithItsOwnWindow(t *testing.T) {
 		t.Fatal(e)
 	}
 	time.Sleep(20 * time.Millisecond)
-	if review, _, _, e := f.Verifier.NextRejectedStop(ctx); e != nil || review != "" {
+	if review, _, _, e := f.Verifier.NextRejectedStop(ctx, f.Policy.Repository); e != nil || review != "" {
 		t.Fatal("a deliverable child was declared expired", review, e)
 	}
 	var child string
@@ -431,7 +431,7 @@ func TestConnectedRepairUndeliveredChildExpiresWithItsOwnWindow(t *testing.T) {
 		t.Fatal(e)
 	}
 	time.Sleep(20 * time.Millisecond)
-	if review, reason, unstarted, e := f.Verifier.NextRejectedStop(ctx); e != nil || review == "" || reason != "expired" || unstarted != child {
+	if review, reason, unstarted, e := f.Verifier.NextRejectedStop(ctx, f.Policy.Repository); e != nil || review == "" || reason != "expired" || unstarted != child {
 		t.Fatal("an undeliverable child was not expired", review, reason, unstarted, e)
 	}
 }
@@ -546,7 +546,7 @@ func TestConnectedRepairWithoutChildExpiresWithTheOriginalRequest(t *testing.T) 
 		t.Fatal(e)
 	}
 	time.Sleep(20 * time.Millisecond)
-	if review, _, _, e := f.Verifier.NextRejectedStop(ctx); e != nil || review != "" {
+	if review, _, _, e := f.Verifier.NextRejectedStop(ctx, f.Policy.Repository); e != nil || review != "" {
 		t.Fatal("an expired budget stopped a repair whose request is live", review, e)
 	}
 	if _, e := repairflow.Handoff(ctx, f.Verifier, repairLoad(f, "verifier")); e != nil || stops() != 0 {
@@ -559,7 +559,7 @@ func TestConnectedRepairWithoutChildExpiresWithTheOriginalRequest(t *testing.T) 
 		t.Fatal(e)
 	}
 	time.Sleep(20 * time.Millisecond)
-	if review, reason, unstarted, e := f.Verifier.NextRejectedStop(ctx); e != nil || review == "" || reason != "expired" || unstarted != "" {
+	if review, reason, unstarted, e := f.Verifier.NextRejectedStop(ctx, f.Policy.Repository); e != nil || review == "" || reason != "expired" || unstarted != "" {
 		t.Fatal("an expired request did not stop the repair", review, reason, unstarted, e)
 	}
 	if _, e := repairflow.Handoff(ctx, f.Verifier, repairLoad(f, "verifier")); e != nil || stops() != 1 {
@@ -912,14 +912,14 @@ func TestConnectedRepairLegacyAllocationKeepsItsAllowance(t *testing.T) {
 	}
 }
 
-// A repair child runs SCC with steps that fit its signed remaining calls
-// (executor.StepsForCalls, #955). A child that spends every call that way
-// ends on its step budget, never on a refused reservation, and its
-// candidate is exported and captured with the step-budget marker.
-func TestConnectedRepairChildAtItsClampedStepBudgetIsCaptured(t *testing.T) {
+// A repair child's signed remaining calls are its mailbox call limit
+// (executor.CallLimit, #957). A child that spends every call ends on its
+// step budget, never on a refused reservation, and its candidate is
+// exported and captured with the step-budget marker.
+func TestConnectedRepairChildAtItsCallAllocationIsCaptured(t *testing.T) {
 	record, e := connectedRepairChildEndedOn(t, candidate.StepBudgetExitCode, true)
 	if e != nil || record.GenerationEnded != candidate.GenerationEndedStepBudget {
-		t.Fatal("clamped repair child not captured", e, record.GenerationEnded)
+		t.Fatal("repair child at its call allocation not captured", e, record.GenerationEnded)
 	}
 }
 
@@ -963,7 +963,7 @@ func TestConnectedRepairChildAfterAFailedModelCallWithoutAChangeStops(t *testing
 }
 
 // connectedRepairChildEndedOn runs a repair child that spends its whole
-// clamped allowance and ends with code, its workspace changed from the
+// allowance and ends with code, its workspace changed from the
 // refused candidate or not, through the controller's finishGeneration. A
 // captured record must have used every call.
 func connectedRepairChildEndedOn(t *testing.T, code int32, change bool) (store.CandidateRecord, error) {
@@ -989,9 +989,8 @@ func connectedRepairChildEndedOn(t *testing.T, code int32, change bool) (store.C
 		t.Fatal(e)
 	}
 	calls := a.Repair.RemainingCalls
-	steps := executor.StepsForCalls(profile.MaxSteps, calls)
-	if calls < 2 || steps+1 > calls || steps >= profile.MaxSteps {
-		t.Fatal("repair clamp", calls, steps, profile.MaxSteps)
+	if calls < 2 || executor.CallLimit(a) != calls || calls > profile.MaxSteps {
+		t.Fatal("repair call limit", calls, profile.MaxSteps)
 	}
 	pod := store.NewID()
 	for _, kind := range []string{"config", "pod", "source"} {
@@ -1020,7 +1019,7 @@ func connectedRepairChildEndedOn(t *testing.T, code int32, change bool) (store.C
 	}
 	// Every step and the final answer: the child's whole allowance, each
 	// reservation granted.
-	for sequence := 1; sequence <= steps+1; sequence++ {
+	for sequence := 1; sequence <= calls; sequence++ {
 		request := []byte(`{"model":"fixture","messages":[{"role":"user","content":"repair step ` + strconv.Itoa(sequence) + `"}]}`)
 		reserved, e := f.Worker.ReserveModelCall(ctx, scope.AllocationID, pod, sequence, request)
 		if e != nil || reserved.Reason != "reserved" {
@@ -1030,7 +1029,7 @@ func connectedRepairChildEndedOn(t *testing.T, code int32, change bool) (store.C
 		if decision, e := f.Worker.ClaimModelCall(ctx, ref); e != nil || !decision.Invoke {
 			t.Fatal("child dispatch", e)
 		}
-		if code == candidate.ModelFailureExitCode && sequence == steps+1 {
+		if code == candidate.ModelFailureExitCode && sequence == calls {
 			// The last call fails at the provider: the broker abandons it,
 			// which stops the child's allowance on its uncertain outcome.
 			if stopped, e := f.Worker.StopModelCall(ctx, ref); e != nil || stopped.Reason != "ambiguous" {
@@ -1059,12 +1058,12 @@ func connectedRepairChildEndedOn(t *testing.T, code int32, change bool) (store.C
 	}
 	var record store.CandidateRecord
 	if code == candidate.ModelFailureExitCode {
-		record, e = execution.FinishModelFailureForTest(t, l, pod, exported, uint64(steps+1))
+		record, e = execution.FinishModelFailureForTest(t, l, pod, exported, uint64(calls))
 	} else {
 		record, e = execution.FinishExportedExitForTest(t, l, pod, exported, code)
 	}
-	if e == nil && record.ModelCalls != steps+1 {
-		t.Fatal("repair child calls", record.ModelCalls, steps+1)
+	if e == nil && record.ModelCalls != calls {
+		t.Fatal("repair child calls", record.ModelCalls, calls)
 	}
 	return record, e
 }

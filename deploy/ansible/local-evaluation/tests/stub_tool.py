@@ -138,7 +138,12 @@ def production_kubectl(s, rest):
             sys.exit(1)
         print(s['token'])
     elif rest[:2] == ['get', 'deployment']:
-        print(s.get('deployments', {}).get(rest[2], ''), end='')
+        if rest[-1] == 'jsonpath={.spec.template.spec.volumes[?(@.name=="data")]}':
+            volume = s.get('databaseVolumes', {}).get(rest[2])
+            if volume:
+                print(json.dumps(volume))
+        else:
+            print(s.get('deployments', {}).get(rest[2], ''), end='')
     elif rest[:2] == ['get', 'route.route.openshift.io']:
         # The Route as a router admitted it (status.ingress[], Admitted),
         # with the host the scenario names; unadmitted without one.
@@ -294,7 +299,9 @@ def htpasswd(s):
 
 def python3(s):
     if ARGS[:1] == ['tools/tekton_ci_run.py']:
-        module = option('--module')
+        # maven-image names the image with --image (its module directory
+        # with --module); the other pipelines name the module with --module.
+        module = option('--image') or option('--module')
         builds = s.setdefault('imageBuilds', [])
         builds.append(ARGS)
         save(s)
@@ -322,6 +329,9 @@ def python3(s):
 
 
 def main():
+    if TOOL == 'oc':
+        log()
+        sys.exit('unexpected oc call')
     if TOOL == 'rm':
         log()
         os.execv(real('rm'), ['rm'] + ARGS)

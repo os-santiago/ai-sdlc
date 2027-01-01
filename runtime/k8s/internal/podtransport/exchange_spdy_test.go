@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -63,8 +64,11 @@ type fallbackServer struct {
 	// websocketNoSubprotocol upgrades the WebSocket without any subprotocol.
 	websocketNoSubprotocol bool
 	// skipStdin answers without reading stdin, as a helper that exits early.
-	skipStdin           bool
-	wsCalls, spdyCalls  atomic.Int32
+	skipStdin          bool
+	wsCalls, spdyCalls atomic.Int32
+	// served tracks the SPDY exec handlers, which outlive the request once
+	// the connection is hijacked: the test waits for them before it ends.
+	served              sync.WaitGroup
 	observe             func(*core.Pod, int32)
 	gets                atomic.Int32
 	websocketStatusCode int
@@ -145,9 +149,14 @@ func (f *fallbackServer) session(t *testing.T, b Binding, pod core.Pod) *Session
 			runtimeRefusal(w)
 			return
 		}
+		f.served.Add(1)
+		defer f.served.Done()
 		serveSPDY(t, w, r, f.spdy, f.skipStdin)
 	}))
 	t.Cleanup(server.Close)
+	// Cleanups run last-in first-out: every exec handler has returned, and
+	// so has reported, before the test completes.
+	t.Cleanup(f.served.Wait)
 	ca := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw})
 	client, err := NewClient(Config{APIServer: server.URL, CA: ca, BearerToken: strings.Repeat("x", 32)})
 	if err != nil {
@@ -161,17 +170,31 @@ func (f *fallbackServer) session(t *testing.T, b Binding, pod core.Pod) *Session
 }
 
 // serveSPDY plays the kubelet's V4 exec server: it accepts the streams the
-// query asks for, reads stdin to EOF, lets answer write the outputs and then
-// closes every stream and the connection.
+// query asks for, waits until each one's reply is sent, reads stdin to EOF,
+// lets answer write the outputs and then closes every stream and the
+// connection. Like the kubelet, it answers only once every reply is on the
+// wire: the handler hands a stream over before its reply is written, so an
+// answer that drops the connection could otherwise leave the client waiting
+// for a reply that never comes, until the exchange's deadline (#1746).
+//
+// It closes the connection only after the client has: the client closes it
+// once it has read every stream to its end, so a cleanly finished exchange
+// is never mistaken for a dropped connection, whatever the scheduling. A
+// client that gave up (its deadline) is not a server failure, so nothing is
+// reported once the connection has ended.
 func serveSPDY(t *testing.T, w http.ResponseWriter, r *http.Request, answer func(*spdyExchange), skipStdin bool) {
 	if _, err := httpstream.Handshake(r, w, []string{protocol.StreamProtocolV4Name}); err != nil {
 		t.Errorf("protocol: %v", err)
 		return
 	}
-	streams := make(chan httpstream.Stream, 4)
+	type accepted struct {
+		stream    httpstream.Stream
+		replySent <-chan struct{}
+	}
+	streams := make(chan accepted, 4)
 	capture := &hijackCapture{ResponseWriter: w}
-	conn := spdyserver.NewResponseUpgrader().UpgradeResponse(capture, r, func(s httpstream.Stream, _ <-chan struct{}) error {
-		streams <- s
+	conn := spdyserver.NewResponseUpgrader().UpgradeResponse(capture, r, func(s httpstream.Stream, replySent <-chan struct{}) error {
+		streams <- accepted{s, replySent}
 		return nil
 	})
 	if conn == nil {
@@ -179,15 +202,29 @@ func serveSPDY(t *testing.T, w http.ResponseWriter, r *http.Request, answer func
 		return
 	}
 	defer conn.Close()
+	// gone closes once the connection has ended. The server's streams end
+	// only after it, so a failure caused by a departed client is never
+	// reported.
+	gone := conn.CloseChan()
+	report := func(format string, args ...any) {
+		select {
+		case <-gone:
+		default:
+			t.Errorf(format, args...)
+		}
+	}
 	want := 3
 	if r.URL.Query().Get("stdin") == "true" {
 		want = 4
 	}
 	exchange := &spdyExchange{r: r, conn: conn, netConn: capture.conn}
 	var stdin httpstream.Stream
+	var replies []<-chan struct{}
 	for range want {
 		select {
-		case s := <-streams:
+		case a := <-streams:
+			s := a.stream
+			replies = append(replies, a.replySent)
 			switch s.Headers().Get(core.StreamType) {
 			case core.StreamTypeError:
 				exchange.status = s
@@ -198,18 +235,30 @@ func serveSPDY(t *testing.T, w http.ResponseWriter, r *http.Request, answer func
 			case core.StreamTypeStdin:
 				stdin = s
 			default:
-				t.Error("unexpected stream")
+				report("unexpected stream")
 				return
 			}
+		case <-gone:
+			return
 		case <-time.After(2 * time.Second):
-			t.Error("streams not created")
+			report("streams not created")
+			return
+		}
+	}
+	for _, sent := range replies {
+		select {
+		case <-sent:
+		case <-gone:
+			return
+		case <-time.After(2 * time.Second):
+			report("stream replies not sent")
 			return
 		}
 	}
 	if stdin != nil && !skipStdin {
 		raw, err := io.ReadAll(io.LimitReader(stdin, workspacebundle.MaxWireBytes+1))
 		if err != nil {
-			t.Errorf("stdin: %v", err)
+			report("stdin: %v", err)
 			return
 		}
 		exchange.stdin = raw
@@ -218,9 +267,18 @@ func serveSPDY(t *testing.T, w http.ResponseWriter, r *http.Request, answer func
 	exchange.stdout.Close()
 	exchange.stderr.Close()
 	exchange.status.Close()
-	// Give the client the closing frames before the connection ends, as the
-	// kubelet's own handler returns only after its streams are done.
-	time.Sleep(20 * time.Millisecond)
+	if stdin != nil && skipStdin {
+		// The helper is gone without reading stdin. Stdin data frames nobody
+		// reads block spdystream's frame pipeline, and with it the read loop
+		// that would see the client close; the reset drops them, as the
+		// helper's exit does, after the status is on the wire.
+		stdin.Reset()
+	}
+	select {
+	case <-gone:
+	case <-time.After(5 * time.Second):
+		report("the client kept the connection after every stream ended")
+	}
 }
 
 // hijackCapture keeps the connection the SPDY upgrader hijacks.
@@ -436,6 +494,9 @@ func TestSPDYFallbackHappensOnlyOnceAndOnlyForARefusedUpgrade(t *testing.T) {
 		permission      bool
 		upgradeRefusal  bool
 		refusedRecorded bool
+		// transient: a throttled or unavailable API server is an interrupted
+		// exchange (transportError "exec"), never a plain transport fault.
+		transient bool
 	}{
 		"websocket-capable": {server: &fallbackServer{
 			websocket: func(_ *http.Request, conn *websocket.Conn) {
@@ -453,16 +514,28 @@ func TestSPDYFallbackHappensOnlyOnceAndOnlyForARefusedUpgrade(t *testing.T) {
 		"websocket-dropped-after-upgrade": {server: &fallbackServer{
 			websocket: func(_ *http.Request, conn *websocket.Conn) { conn.NetConn().Close() },
 			spdy:      statusExit,
-		}, ws: 1},
+		}, ws: 1, transient: true},
 		"websocket-forbidden-status": {server: &fallbackServer{websocketStatusCode: 403, spdy: statusExit}, ws: 1, permission: true},
 		"websocket-not-found-status": {server: &fallbackServer{websocketStatusCode: 404, spdy: statusExit}, ws: 1},
-		"websocket-unavailable":      {server: &fallbackServer{websocketStatusCode: 503, spdy: statusExit}, ws: 1},
+		"websocket-unavailable":      {server: &fallbackServer{websocketStatusCode: 503, spdy: statusExit}, ws: 1, transient: true},
 		"spdy-dropped-after-upgrade": {server: &fallbackServer{spdy: func(e *spdyExchange) {
 			e.stdout.Write([]byte("partial"))
 			e.stdout.Reset()
 		}}, ws: 1, spdy: 1, refusedRecorded: true},
 		"spdy-refused":   {server: &fallbackServer{}, ws: 1, spdy: 1, upgradeRefusal: true},
 		"spdy-forbidden": {server: &fallbackServer{spdyStatus: func(w http.ResponseWriter) { unavailableExec(w, 403, "Forbidden") }}, ws: 1, spdy: 1, permission: true},
+		// k8s.io/streaming (1.36+) no longer decodes a refused upgrade's
+		// Status; the exchange does (#1382). A Status other than Forbidden is
+		// not a permission refusal, and a 403 without a Status is a refused
+		// upgrade, as before.
+		"spdy-not-found-status": {server: &fallbackServer{spdyStatus: func(w http.ResponseWriter) { unavailableExec(w, 404, "NotFound") }}, ws: 1, spdy: 1},
+		"spdy-unavailable":      {server: &fallbackServer{spdyStatus: func(w http.ResponseWriter) { unavailableExec(w, 503, "ServiceUnavailable") }}, ws: 1, spdy: 1, transient: true},
+		"spdy-throttled":        {server: &fallbackServer{spdyStatus: func(w http.ResponseWriter) { unavailableExec(w, 429, "TooManyRequests") }}, ws: 1, spdy: 1, transient: true},
+		"spdy-forbidden-plain": {server: &fallbackServer{spdyStatus: func(w http.ResponseWriter) {
+			w.Header().Set("Content-Type", "text/plain")
+			w.WriteHeader(http.StatusForbidden)
+			w.Write([]byte("forbidden"))
+		}}, ws: 1, spdy: 1, upgradeRefusal: true},
 	}
 	for kind, c := range cases {
 		t.Run(kind, func(t *testing.T) {
@@ -479,6 +552,10 @@ func TestSPDYFallbackHappensOnlyOnceAndOnlyForARefusedUpgrade(t *testing.T) {
 			}
 			if c.permission != errors.Is(err, ErrPermission) {
 				t.Fatalf("permission refusal %v", err)
+			}
+			var failed transportError
+			if transient := errors.As(err, &failed) && failed.cause == "exec"; c.transient != transient {
+				t.Fatalf("transient %v: got %v", c.transient, err)
 			}
 			if c.upgradeRefusal != (helperStep(err) == "helper-upgrade") {
 				t.Fatalf("got %v, step %q", err, helperStep(err))

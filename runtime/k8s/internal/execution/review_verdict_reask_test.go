@@ -26,6 +26,7 @@ type reaskAnswer struct {
 	content, tool, model, finish string
 	toolText                     string // text alongside a tool call
 	calls                        int    // tool calls in a tool answer (default 1)
+	args                         string // arguments of every tool call (default a read of src/a<i>.js)
 }
 
 type reaskHarness struct {
@@ -41,6 +42,8 @@ type reaskHarness struct {
 	responses [][]byte
 	replies   []modelmailbox.Envelope
 	deny      atomic.Bool // refuse every later authority check
+	// onServe, when set, runs before provider answer n (1-based) is served.
+	onServe func(n int)
 }
 
 // newReaskHarness serves a read_file tool turn first, then answers in order.
@@ -65,7 +68,11 @@ func newReaskHarness(t *testing.T, reask bool, steps int, answers []reaskAnswer,
 		h.mu.Lock()
 		h.bodies = append(h.bodies, raw)
 		n := len(h.bodies)
+		onServe := h.onServe
 		h.mu.Unlock()
+		if onServe != nil {
+			onServe(n)
+		}
 		a := reaskAnswer{tool: "read_file"}
 		if n > 1 && n-2 < len(answers) {
 			a = answers[n-2]
@@ -82,7 +89,11 @@ func newReaskHarness(t *testing.T, reask bool, steps int, answers []reaskAnswer,
 			}
 			var calls []any
 			for i := 0; i < max(1, a.calls); i++ {
-				calls = append(calls, map[string]any{"id": fmt.Sprintf("call-%d-%d", n, i), "type": "function", "function": map[string]string{"name": a.tool, "arguments": fmt.Sprintf(`{"path":"src/a%d.js"}`, i)}})
+				args := fmt.Sprintf(`{"path":"src/a%d.js"}`, i)
+				if a.args != "" {
+					args = a.args
+				}
+				calls = append(calls, map[string]any{"id": fmt.Sprintf("call-%d-%d", n, i), "type": "function", "function": map[string]string{"name": a.tool, "arguments": args}})
 			}
 			message["tool_calls"] = calls
 			finish = "tool_calls"
@@ -308,7 +319,11 @@ func TestReviewVerdictReaskRechecksAuthority(t *testing.T) {
 	if err == nil || result.FailureStage != "reask-authorization" || len(bodies) != 2 || bytes != len(bodies[0])+len(bodies[1]) || len(replies) != 1 {
 		t.Fatal("re-ask without authority", result, err, len(bodies), bytes)
 	}
-	h.stopped(t)
+	// Stopped at the re-ask's authority, not at the response policy: the
+	// refused first answer's rule is not the reason (issue #1856).
+	if reason := h.reason(t); reason != "uncertain" {
+		t.Fatal("stop reason", reason)
+	}
 }
 
 // ReserveReviewReask itself: only the started call with its own token and

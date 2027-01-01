@@ -10,7 +10,33 @@ package store
 var intakePrivileges = append([]string{
 	`GRANT SELECT ON intake_backoff_resets TO aisdlc_intake`,
 	`GRANT INSERT(id,repository,config_digest,actor,note,failures_before,next_poll_before) ON intake_backoff_resets TO aisdlc_intake`,
-}, intakeLanePrivileges...)
+}, append(append(intakeLanePrivileges, intakeReadinessPrivileges...), intakeDispositionPrivileges...)...)
+
+// intakeDispositionPrivileges serve the dependency disposition gate
+// (migration 0102, issue #1732 stage 3): the intake reads disposition rows
+// (never the summary, the lease token, the nonce or the PipelineRun),
+// requests one (pending), renews, releases or supersedes one and settles a
+// not_affected verdict, and records the comment intent. It cannot write a
+// verdict, a reason, a summary, a nonce or a claim: only the worker's update
+// policy and grants admit those (dispositionWorkerPrivileges).
+var intakeDispositionPrivileges = []string{
+	`GRANT SELECT(repository,issue_number,content_revision,request,body_sha256,base_revision,authority_revision,state,verdict,reason,release_reason,lease_until,requested_at,expires_at,observed_at,finished_at) ON dependency_dispositions TO aisdlc_intake`,
+	`GRANT INSERT(repository,issue_number,content_revision,request,body_sha256,base_revision,authority_revision,expires_at) ON dependency_dispositions TO aisdlc_intake`,
+	`GRANT UPDATE(state,release_reason,lease_token,lease_until,base_revision,observed_at,finished_at) ON dependency_dispositions TO aisdlc_intake`,
+	`GRANT INSERT(repository,issue_number,body_sha256,base_revision,template,content_revision,request) ON disposition_feedback TO aisdlc_intake`,
+}
+
+// intakeReadinessPrivileges serve the repository readiness gate (migration
+// 0078, docs/operations/repository-readiness.md): the intake reads readiness
+// records, requests one (pending, no attempt) and returns one to pending for
+// an operator re-check or marks an older unclaimed request superseded. It
+// cannot write a result, a lease, the run list or the flaky tests: only the
+// worker's update policy and grants admit those (readinessWorkerPrivileges).
+var intakeReadinessPrivileges = []string{
+	`GRANT SELECT(repository,base_revision,state,cause,attempts,auto_rechecks,effective_result,first_requested_at,lease_until,flaky_tests,failing_tests,requested_at,started_at,finished_at,next_attempt_at) ON repository_readiness TO aisdlc_intake`,
+	`GRANT INSERT(repository,base_revision) ON repository_readiness TO aisdlc_intake`,
+	`GRANT UPDATE(state,cause,attempts,auto_rechecks,next_attempt_at,requested_at,started_at,finished_at,recheck_actor,recheck_note,rechecked_at) ON repository_readiness TO aisdlc_intake`,
+}
 
 // intakeLanePrivileges serve one lane per repository (migration 0072,
 // docs/operations/repository-lanes.md): the intake records and releases its
@@ -26,9 +52,9 @@ var intakePrivileges = append([]string{
 // helper that returns that one bit (migration 0072); the intake reads no
 // other producer's outbox row.
 var intakeLanePrivileges = []string{
-	`GRANT SELECT(repository,issue_number,blocking_issue,reason,held_since,observed_at,released_at) ON intake_lane_holds TO aisdlc_intake`,
-	`GRANT INSERT(repository,issue_number,blocking_issue) ON intake_lane_holds TO aisdlc_intake`,
-	`GRANT UPDATE(blocking_issue,held_since,observed_at,released_at) ON intake_lane_holds TO aisdlc_intake`,
+	`GRANT SELECT(repository,issue_number,blocking_issue,reason,cause,base_revision,checking_since,cause_since,held_since,observed_at,released_at) ON intake_lane_holds TO aisdlc_intake`,
+	`GRANT INSERT(repository,issue_number,blocking_issue,reason,cause,base_revision,checking_since,cause_since) ON intake_lane_holds TO aisdlc_intake`,
+	`GRANT UPDATE(blocking_issue,reason,cause,base_revision,checking_since,cause_since,held_since,observed_at,released_at) ON intake_lane_holds TO aisdlc_intake`,
 	`GRANT SELECT(id,repository) ON plans TO aisdlc_intake`,
 	`GRANT SELECT(plan_id,uuid,issue_numbers,status,updated_at) ON work_items TO aisdlc_intake`,
 	`GRANT SELECT(repository,issue_number,generation) ON planning_heads TO aisdlc_intake`,
@@ -52,4 +78,8 @@ var intakeLanePrivileges = []string{
 	`GRANT SELECT(verification_id,work_item_uuid,outcome,created_at) ON verification_repair_handoffs TO aisdlc_intake`,
 	`GRANT SELECT(work_item_uuid,parent_review_id,parent_verification_id,child_request_id,expires_at,created_at) ON execution_repairs TO aisdlc_intake`,
 	`GRANT EXECUTE ON FUNCTION public.intake_plan_admission_exhausted(text) TO aisdlc_intake`,
+	// Stranded publications (migration 0084, issue #1508): which
+	// publication the release manager found stranded or superseded, and
+	// when it finished; never its pull request, branch or reason.
+	`GRANT SELECT(publication_id,repository,issue_number,generation,state) ON merge_strandings TO aisdlc_intake`,
 }

@@ -29,6 +29,9 @@ const (
 	RunnerFailureAnalysisCopy     = "analysis-copy"
 	RunnerFailureAnalysisError    = "analysis-error"
 	RunnerFailureResultWrite      = "result-write"
+	// The format run (repository-tests format, issue #1512).
+	RunnerFailureFormatCopy  = "format-copy"
+	RunnerFailureFormatError = "format-error"
 
 	// Finer reasons of a Runner refusal (RefusalReason), reported instead
 	// of run-error or analysis-error when the runner knows them.
@@ -69,7 +72,7 @@ var runnerFailureCodes = map[string][]string{
 		RunnerFailureAnalysisError, RunnerFailureResultWrite, RunnerFailureSetup, RunnerFailureWorkingDir, RunnerFailureLeftoverProcess,
 		RunnerFailureReportPath, RunnerFailureReportUnreadable, RunnerFailureReportNotRegular, RunnerFailureReportTooLarge,
 		RunnerFailureReportParse, RunnerFailureReportTooManyTests, RunnerFailureReportNameTooLong, RunnerFailureReportNameIllegal,
-		RunnerFailureReportTooDeep, RunnerFailureReportTagTooLarge},
+		RunnerFailureReportTooDeep, RunnerFailureReportTagTooLarge, RunnerFailureFormatCopy, RunnerFailureFormatError},
 	InstallRunnerContainer: {RunnerFailureUsage, RunnerFailureInstallSource, RunnerFailureInstallDestination, RunnerFailureInstallCopy},
 }
 

@@ -826,17 +826,22 @@ loads application classes), and annotation processors built in the reactor.
 It runs outside the sandbox (the sandbox runtime class has no network), with
 egress to the manager only, write access to the shared cache, and, for an
 external manager with a reader credential, that credential in its
-environment. The trust boundary is the POM itself, **when the manifest
+environment. The trust boundary is the build definition itself, **when the manifest
 protects it**: with `verification.dependencies` (whose `keyGlobs` cover the
-POMs) or POMs in `harnessGlobs`, the only change a candidate can make to a
-POM is a release version bump of a dependency the base already declares,
+POMs) or entries in `harnessGlobs`, the only change a candidate can make to
+a POM is a release version bump of a dependency the base already declares,
 after verification and review; any other build change is refused as
-`harness-changed`. A manifest that declares neither gives the verifier no
-such guard: a candidate could then change plugins in a POM, and the refresh
-would run them. The refresh's own default globs (below) only decide when to
-refresh; they add no protection to verification. The installer therefore
-refuses the refresh for a manifest that does not protect its POMs, and a
-controller the setting reaches anyway claims nothing
+`harness-changed`. Maven also reads `extensions.xml`, `maven.config` and
+`jvm.config` from the repository root's `.mvn` directory, so the same
+guard must cover `.mvn/**` at the root: the refresh exports
+`MAVEN_BASEDIR` as the checkout root, so a module's own `.mvn` is never read and only the root copy is load-bearing.
+A manifest that declares neither guard gives the verifier no such
+protection: a candidate could then change plugins in a POM or add `.mvn`
+hooks, and the refresh would run them. The refresh's own default globs
+(below) only decide when to refresh; they add no protection to
+verification. The installer therefore refuses the refresh for a manifest
+that does not protect its POMs and root `.mvn`, and a controller the
+setting reaches anyway claims nothing
 (`delivery-refresh-unprotected`, before the readiness check, so it reads
 nothing from the cluster): merges stay queued until the manifest or the
 setting is fixed. The
@@ -1248,7 +1253,12 @@ hostNetwork or a label are denied. A test compares the field lists with the
 json fields of `corev1.PodSpec`, `corev1.Container` and
 `appsv1.DeploymentSpec` (only `containers`, `image` and `template` are
 handled separately), so a `k8s.io/api` update that adds a field fails CI
-until the list is extended.
+until the list is extended. A field that leaves `k8s.io/api` but that a
+supported API server still serves stays compared as a retired field:
+`workloadRef`, an alpha 1.35 field that 1.36 replaced with `schedulingGroup`.
+The fields `schedulingGroup` (1.36) and `evictionResponders` (1.37) are compared like
+every other field, so the controller can neither set, change nor remove
+them (#1382).
 
 **NetworkPolicy.** No ingress. Egress to:
 
@@ -1262,7 +1272,10 @@ The registry's own policy (production role) admits the controller's pods.
 
 **Credentials.** The controller mounts no Secret: no identity, no push
 credential, no forge credential. Pulls from the registry are anonymous. The
-push credential stays mounted only in the `oci-image-append` push step.
+push credential stays mounted only in the `oci-image-append` push and attach
+steps. The image pipeline also returns the image's SBOM referrer, its SHA-256
+and component count ([Delivery SBOM](tekton-ci.md#delivery-sbom)); the
+controller does not read these results yet.
 
 ## Limits
 

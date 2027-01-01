@@ -17,7 +17,8 @@ type OverlayArtifact struct {
 	ArtifactID string
 	Version    string
 	// Packaging is "pom" for a managed bill-of-materials import, whose
-	// version is a POM, and "jar" otherwise.
+	// version is a POM, and "jar" otherwise (also for the plugin of a
+	// platform version move, whose artifact is a jar).
 	Packaging string
 }
 

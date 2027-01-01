@@ -1,6 +1,7 @@
 package project
 
 import (
+	"encoding/json"
 	"errors"
 	"os"
 	"slices"
@@ -179,13 +180,13 @@ func TestQuarkusServicesExampleParses(t *testing.T) {
 }
 
 // With services, the candidate run must fit the signed command's lifetime:
-// 480 s of overhead + 180 s readiness + 2 x 600 s is 1860 s and is refused
+// 600 s of overhead + 180 s readiness + 2 x 540 s is 1860 s and is refused
 // with a named error; manifests without services are not bounded here.
 func TestServicesMustFitTheVerificationCommandLifetime(t *testing.T) {
 	s := postgresService()
 	s.ReadySeconds = MaxServiceReadySeconds
 	m := withServices(s)
-	m.Verification.TimeoutSeconds, m.Verification.Repeat = 600, 2
+	m.Verification.TimeoutSeconds, m.Verification.Repeat = 540, 2
 	if got := m.Verification.LongestRunSeconds(); got != 1860 {
 		t.Fatal("longest run", got)
 	}
@@ -196,7 +197,7 @@ func TestServicesMustFitTheVerificationCommandLifetime(t *testing.T) {
 	if _, err := ParseManifest(m.Canonical()); !errors.Is(err, ErrServiceBudget) || !strings.Contains(err.Error(), "1800 s") {
 		t.Fatal("the parser must report the budget", err)
 	}
-	m.Verification.Services[0].ReadySeconds = 120 // 480 + 120 + 1200 = 1800
+	m.Verification.Services[0].ReadySeconds = 120 // 600 + 120 + 1080 = 1800
 	if err := m.Validate(); err != nil {
 		t.Fatal("a manifest exactly at the budget was refused", err)
 	}
@@ -213,8 +214,11 @@ func TestServicesMustFitTheVerificationCommandLifetime(t *testing.T) {
 
 // The quarkus UI-tests example is the reference for Playwright tests in
 // verification (issue #965): the browsers come from the pinned image, never a
-// download, and only the integration tests stay excluded. Its Tekton modules
-// opt into the browser pipelines (#992), so build_test runs the UI tests too.
+// download. It runs the tests of the fork's required CI check, integration
+// tests included: mvn verify for each module, no test excluded, and the
+// Failsafe reports merged into the JUnit report next to Surefire's (#82).
+// Its Tekton modules opt into the browser pipelines (#992), so build_test
+// runs the UI tests too.
 func TestQuarkusUITestsExampleParses(t *testing.T) {
 	raw, err := os.ReadFile("../../../../examples/quarkus-super-heroes-ui-tests.project.json")
 	if err != nil {
@@ -228,16 +232,80 @@ func TestQuarkusUITestsExampleParses(t *testing.T) {
 	script := strings.Join(v.Command, " ")
 	if !strings.HasPrefix(v.Image, "quay.io/os-santiago/ai-sdlc@sha256:") ||
 		v.Env["PLAYWRIGHT_BROWSERS_PATH"] != "/ms-playwright" || v.Env["PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD"] != "1" ||
-		strings.Contains(script, "UIResourceTests") || strings.Count(script, "'-Dtest=!*IT'") != 2 ||
+		strings.Contains(script, "UIResourceTests") || strings.Contains(script, "-Dtest") || strings.Contains(script, "skipITs") ||
+		strings.Count(script, "/pom.xml verify;") != 2 || strings.Contains(script, " test;") ||
+		strings.Count(script, "/target/failsafe-reports/TEST-*.xml") != 2 || strings.Count(script, "/target/surefire-reports/TEST-*.xml") != 2 ||
 		v.Network != "none" || v.Dependencies == nil || len(v.Services) != 2 || v.Result.JUnitPath == "" {
 		t.Fatalf("unexpected UI-tests example: %+v", v)
 	}
 	if m.Tekton == nil || len(m.Tekton.Modules) != 2 {
 		t.Fatal("the example must declare its Tekton modules", m.Tekton)
 	}
+	// build_test runs what verification runs (#1303 item 5): verification
+	// runs `mvn verify` with the integration tests, so the generator's tool
+	// runs them too, with the switches the reviewed Tekton catalog measured
+	// for the module, and never skips them.
+	catalog := readCatalogModules(t)
 	for name, module := range m.Tekton.Modules {
 		if !module.Browser || !slices.Contains(module.MavenArgs, "-Dtest=!*IT") || strings.Contains(strings.Join(module.MavenArgs, " "), "UIResource") {
 			t.Fatal(name, "the module must run its UI tests in the browser pipeline, as verification does", module.MavenArgs)
 		}
+		if strings.Contains(strings.Join(module.MavenArgs, " "), "skipITs") || !slices.Equal(module.MavenArgs, catalog[name].MavenArgs) ||
+			module.Browser != catalog[name].Browser {
+			t.Fatal(name, "build_test must run the integration tests verification runs, as the catalog does", module.MavenArgs, catalog[name])
+		}
+	}
+}
+
+// readCatalogModules reads the reviewed Tekton catalog entry of
+// quarkus-super-heroes (deploy/tekton-ci/projects).
+func readCatalogModules(t *testing.T) map[string]struct {
+	MavenArgs []string `json:"mavenArgs"`
+	Browser   bool     `json:"browser"`
+} {
+	t.Helper()
+	raw, err := os.ReadFile("../../deploy/tekton-ci/projects/quarkus-super-heroes.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var catalog struct {
+		Modules map[string]struct {
+			MavenArgs []string `json:"mavenArgs"`
+			Browser   bool     `json:"browser"`
+		} `json:"modules"`
+	}
+	if err := json.Unmarshal(raw, &catalog); err != nil {
+		t.Fatal(err)
+	}
+	return catalog.Modules
+}
+
+// The plain rest-villains example verifies with `mvn test` (Surefire only:
+// its Maven image has no browser for UIResourceIT), so its build_test module
+// selects the same unit tests and skips Failsafe: the tool runs what
+// verification runs (#1303 item 5).
+func TestQuarkusRestVillainsExampleToolMatchesVerification(t *testing.T) {
+	raw, err := os.ReadFile("../../../../examples/quarkus-super-heroes-rest-villains.project.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := ParseManifest(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	command := m.Verification.Command
+	module, ok := m.Tekton.Modules["rest-villains"]
+	if !ok || !slices.Contains(command, "test") || slices.Contains(command, "verify") {
+		t.Fatalf("unexpected rest-villains example: %v %+v", command, m.Tekton)
+	}
+	for _, arg := range command {
+		if strings.HasPrefix(arg, "-Dtest=") || strings.HasPrefix(arg, "-Dsurefire.") {
+			if !slices.Contains(module.MavenArgs, arg) {
+				t.Fatal("build_test must select the tests verification selects", arg, module.MavenArgs)
+			}
+		}
+	}
+	if !slices.Contains(module.MavenArgs, "-DskipITs=true") {
+		t.Fatal("verification runs no integration test, so build_test must not either", module.MavenArgs)
 	}
 }

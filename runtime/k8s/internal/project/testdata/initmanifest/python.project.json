@@ -9,14 +9,10 @@
       "-I",
       "-B",
       "-m",
-      "unittest",
-      "discover",
-      "-s",
-      ".",
-      "-t",
-      ".",
+      "pytest",
       "-p",
-      "test_*.py"
+      "no:cacheprovider",
+      "--junitxml=ai-sdlc-junit.xml"
     ],
     "timeoutSeconds": 120,
     "cpu": "500m",
@@ -24,11 +20,13 @@
     "ephemeralStorage": "1Gi",
     "network": "none",
     "result": {
-      "exitCode": true
+      "exitCode": true,
+      "junitPath": "ai-sdlc-junit.xml"
     },
     "repeat": 2,
     "testGlobs": [
-      "**/test_*.py"
+      "**/test_*.py",
+      "**/*_test.py"
     ],
     "harnessGlobs": [
       "pyproject.toml",

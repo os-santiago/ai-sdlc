@@ -13,14 +13,13 @@ import (
 // Run starts a repair or external review child with RepairGenerationSeconds:
 // the generation ends CaptureSeconds before the command expires, never at
 // min(maxSeconds, remaining), which would leave no time to export a child
-// whose expiry was cut. Other generations keep their profile, apart from the
-// step clamp to their call allocation.
+// whose expiry was cut. Other generations keep their profile.
 func TestGenerationProfileCutsRepairChildrenBeforeCapture(t *testing.T) {
 	now := time.UnixMilli(1_800_000_000_000)
 	p := profileFixture()
 	p.MaxSeconds, p.MaxRepairs = 900, 1
 	at := func(d time.Duration) int64 { return now.Add(d).UnixMilli() }
-	review := Assignment{Repair: repairAssignment()}
+	review := Assignment{Attempt: 2, Repair: repairAssignment()}
 	external := Assignment{ExternalReview: &externalreview.Assignment{}}
 	for _, c := range []struct {
 		name    string
@@ -41,20 +40,16 @@ func TestGenerationProfileCutsRepairChildrenBeforeCapture(t *testing.T) {
 		if ok != c.ok || (ok && got.MaxSeconds != c.seconds) {
 			t.Fatal(c.name, got.MaxSeconds, ok)
 		}
-		// A repair child's steps fit its signed remaining calls (#955);
-		// an external review round keeps the profile's steps.
-		steps := p.MaxSteps
-		if c.a.Repair != nil {
-			steps = StepsForCalls(p.MaxSteps, c.a.Repair.RemainingCalls)
-		}
-		if ok && (got.MaxSteps != steps || got.Model != p.Model) {
+		// Every generation keeps the profile's steps: a repair child's
+		// signed remaining calls are the mailbox's call limit (#957).
+		if ok && (got.MaxSteps != p.MaxSteps || got.Model != p.Model) {
 			t.Fatal("profile changed beyond its time and steps", c.name, got.MaxSteps)
 		}
 	}
 	// A repair the profile does not authorize is refused before any cut.
 	unauthorized := p
 	unauthorized.MaxRepairs = 0
-	if _, ok := generationProfile(Assignment{Repair: repairAssignment(), ExpiresAt: at(30 * time.Minute)}, unauthorized, now); ok {
+	if _, ok := generationProfile(Assignment{Attempt: 2, Repair: repairAssignment(), ExpiresAt: at(30 * time.Minute)}, unauthorized, now); ok {
 		t.Fatal("unauthorized repair started")
 	}
 }
