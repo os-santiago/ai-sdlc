@@ -53,7 +53,12 @@ func (db *DB) WithBuildController(ctx context.Context, work func(context.Context
 			case <-active.Done():
 				return
 			case <-ticker.C:
-				probe, stop := context.WithTimeout(active, 2*time.Second)
+				// Not derived from active: the deferred cancel must never
+				// interrupt a probe in flight, which closes the session and
+				// fails the unlock after committed work (#1239). The
+				// deferred <-done waits for it instead, so the unlock never
+				// shares the session with a probe.
+				probe, stop := context.WithTimeout(context.Background(), 2*time.Second)
 				var owned bool
 				e := conn.QueryRowContext(probe, `SELECT EXISTS(SELECT 1 FROM pg_locks WHERE locktype='advisory' AND pid=pg_backend_pid() AND classid=$1::oid AND objid=$2::oid AND objsubid=1 AND mode='ExclusiveLock' AND granted)`, lockID>>32, lockID&0xffffffff).Scan(&owned)
 				stop()

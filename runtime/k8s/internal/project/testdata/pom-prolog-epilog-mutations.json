@@ -1,0 +1,269 @@
+{
+  "comment": "Insertions into the prolog (after the XML declaration) and the epilog (after the root end tag) of a POM, each with xml.etree.ElementTree's verdict on the result (elementTree: well-formed). parsePOM may refuse more, but never accepts a document ElementTree refuses (pomoverride_test.go TestPOMEnvelopeAgreesWithElementTree); tools/test_vuln_override.py PomEnvelopeTests re-checks every recorded verdict with ElementTree.",
+  "cases": [
+    {
+      "label": "prolog: whitespace",
+      "where": "prolog",
+      "insert": "\n \t\r\n",
+      "elementTree": true
+    },
+    {
+      "label": "prolog: nothing",
+      "where": "prolog",
+      "insert": "",
+      "elementTree": true
+    },
+    {
+      "label": "prolog: cdata space",
+      "where": "prolog",
+      "insert": "<![CDATA[ ]]>",
+      "elementTree": false
+    },
+    {
+      "label": "prolog: cdata empty",
+      "where": "prolog",
+      "insert": "<![CDATA[]]>",
+      "elementTree": false
+    },
+    {
+      "label": "prolog: cdata text",
+      "where": "prolog",
+      "insert": "<![CDATA[x]]>",
+      "elementTree": false
+    },
+    {
+      "label": "prolog: decimal character reference space",
+      "where": "prolog",
+      "insert": "&#32;",
+      "elementTree": false
+    },
+    {
+      "label": "prolog: hex character reference space",
+      "where": "prolog",
+      "insert": "&#x20;",
+      "elementTree": false
+    },
+    {
+      "label": "prolog: character reference newline",
+      "where": "prolog",
+      "insert": "&#10;",
+      "elementTree": false
+    },
+    {
+      "label": "prolog: character reference tab",
+      "where": "prolog",
+      "insert": "&#9;",
+      "elementTree": false
+    },
+    {
+      "label": "prolog: predefined entity reference",
+      "where": "prolog",
+      "insert": "&amp;",
+      "elementTree": false
+    },
+    {
+      "label": "prolog: undeclared entity reference",
+      "where": "prolog",
+      "insert": "&nbsp;",
+      "elementTree": false
+    },
+    {
+      "label": "prolog: text",
+      "where": "prolog",
+      "insert": "x",
+      "elementTree": false
+    },
+    {
+      "label": "prolog: non-breaking space",
+      "where": "prolog",
+      "insert": "\u00a0",
+      "elementTree": false
+    },
+    {
+      "label": "prolog: form feed",
+      "where": "prolog",
+      "insert": "\f",
+      "elementTree": false
+    },
+    {
+      "label": "prolog: processing instruction",
+      "where": "prolog",
+      "insert": "<?pi data?>",
+      "elementTree": true
+    },
+    {
+      "label": "prolog: second xml declaration",
+      "where": "prolog",
+      "insert": "<?xml version=\"1.0\"?>",
+      "elementTree": false
+    },
+    {
+      "label": "prolog: comment",
+      "where": "prolog",
+      "insert": "<!-- note -->",
+      "elementTree": true
+    },
+    {
+      "label": "prolog: comment with double hyphen",
+      "where": "prolog",
+      "insert": "<!-- a -- b -->",
+      "elementTree": false
+    },
+    {
+      "label": "prolog: doctype",
+      "where": "prolog",
+      "insert": "<!DOCTYPE project>",
+      "elementTree": true
+    },
+    {
+      "label": "prolog: doctype with entity",
+      "where": "prolog",
+      "insert": "<!DOCTYPE project [<!ENTITY e \"x\">]>",
+      "elementTree": true
+    },
+    {
+      "label": "prolog: second root",
+      "where": "prolog",
+      "insert": "<project/>",
+      "elementTree": false
+    },
+    {
+      "label": "prolog: end tag",
+      "where": "prolog",
+      "insert": "</project>",
+      "elementTree": false
+    },
+    {
+      "label": "epilog: whitespace",
+      "where": "epilog",
+      "insert": "\n \t\r\n",
+      "elementTree": true
+    },
+    {
+      "label": "epilog: nothing",
+      "where": "epilog",
+      "insert": "",
+      "elementTree": true
+    },
+    {
+      "label": "epilog: cdata space",
+      "where": "epilog",
+      "insert": "<![CDATA[ ]]>",
+      "elementTree": false
+    },
+    {
+      "label": "epilog: cdata empty",
+      "where": "epilog",
+      "insert": "<![CDATA[]]>",
+      "elementTree": false
+    },
+    {
+      "label": "epilog: cdata text",
+      "where": "epilog",
+      "insert": "<![CDATA[x]]>",
+      "elementTree": false
+    },
+    {
+      "label": "epilog: decimal character reference space",
+      "where": "epilog",
+      "insert": "&#32;",
+      "elementTree": false
+    },
+    {
+      "label": "epilog: hex character reference space",
+      "where": "epilog",
+      "insert": "&#x20;",
+      "elementTree": false
+    },
+    {
+      "label": "epilog: character reference newline",
+      "where": "epilog",
+      "insert": "&#10;",
+      "elementTree": false
+    },
+    {
+      "label": "epilog: character reference tab",
+      "where": "epilog",
+      "insert": "&#9;",
+      "elementTree": false
+    },
+    {
+      "label": "epilog: predefined entity reference",
+      "where": "epilog",
+      "insert": "&amp;",
+      "elementTree": false
+    },
+    {
+      "label": "epilog: undeclared entity reference",
+      "where": "epilog",
+      "insert": "&nbsp;",
+      "elementTree": false
+    },
+    {
+      "label": "epilog: text",
+      "where": "epilog",
+      "insert": "x",
+      "elementTree": false
+    },
+    {
+      "label": "epilog: non-breaking space",
+      "where": "epilog",
+      "insert": "\u00a0",
+      "elementTree": false
+    },
+    {
+      "label": "epilog: form feed",
+      "where": "epilog",
+      "insert": "\f",
+      "elementTree": false
+    },
+    {
+      "label": "epilog: processing instruction",
+      "where": "epilog",
+      "insert": "<?pi data?>",
+      "elementTree": true
+    },
+    {
+      "label": "epilog: second xml declaration",
+      "where": "epilog",
+      "insert": "<?xml version=\"1.0\"?>",
+      "elementTree": false
+    },
+    {
+      "label": "epilog: comment",
+      "where": "epilog",
+      "insert": "<!-- note -->",
+      "elementTree": true
+    },
+    {
+      "label": "epilog: comment with double hyphen",
+      "where": "epilog",
+      "insert": "<!-- a -- b -->",
+      "elementTree": false
+    },
+    {
+      "label": "epilog: doctype",
+      "where": "epilog",
+      "insert": "<!DOCTYPE project>",
+      "elementTree": false
+    },
+    {
+      "label": "epilog: doctype with entity",
+      "where": "epilog",
+      "insert": "<!DOCTYPE project [<!ENTITY e \"x\">]>",
+      "elementTree": false
+    },
+    {
+      "label": "epilog: second root",
+      "where": "epilog",
+      "insert": "<project/>",
+      "elementTree": false
+    },
+    {
+      "label": "epilog: end tag",
+      "where": "epilog",
+      "insert": "</project>",
+      "elementTree": false
+    }
+  ]
+}

@@ -8,6 +8,7 @@ import (
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/delivery"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/publication"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/store"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/verification"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/verificationflow"
 	"time"
 )
@@ -33,11 +34,12 @@ func Handoff(ctx context.Context, db *store.DB, policy verificationflow.PolicyLo
 	id, e := db.NextPublicationHandoff(ctx, store.PublicationSelection{
 		AuthorityRevision: selectedPolicy.Revision(), IntakeConfiguration: intake.Digest(),
 		ExecutionProfile: profile, ReviewProfile: expected.Profile, ReviewConfiguration: expected.Configuration,
+		RecipeRevision: verification.CurrentRecipeRevision(selectedPolicy.Repository),
 	})
 	if e != nil || id == "" {
 		return false, e
 	}
-	v, _, _, e := verificationflow.CurrentProof(ctx, db, policy, id)
+	v, candidate, _, e := verificationflow.CurrentProof(ctx, db, policy, id)
 	if e != nil {
 		return false, e
 	}
@@ -47,6 +49,12 @@ func Handoff(ctx context.Context, db *store.DB, policy verificationflow.PolicyLo
 	}
 	c, e := matchProofs(v, passed, expected)
 	if e != nil {
+		return false, e
+	}
+	// An external review repair candidate carries its round reference into
+	// the publication command, so the release manager republishes it to the
+	// round's pull request instead of opening a new one.
+	if c.ExternalReview, e = candidateReference(candidate, passed.Proof); e != nil {
 		return false, e
 	}
 	raw, _ := json.Marshal(c)

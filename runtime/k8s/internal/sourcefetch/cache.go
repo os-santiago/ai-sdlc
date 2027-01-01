@@ -1,9 +1,11 @@
 package sourcefetch
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strconv"
 	"time"
@@ -23,13 +25,50 @@ func (e AvailabilityError) Error() string { return "public source temporarily un
 func (e AvailabilityError) Unwrap() error { return ErrSource }
 func RateLimited(err error) bool          { var e AvailabilityError; return errors.As(err, &e) && e.rateLimited }
 
+// Unavailable reports a forge availability failure that says nothing about
+// the requested source: a rate limit (primary or secondary) or a 5xx answer.
+// A caller that bounds its retries must not count it as evidence that the
+// pinned source cannot be read.
+func Unavailable(err error) bool {
+	var e AvailabilityError
+	return errors.As(err, &e) && (e.rateLimited || e.serverError)
+}
+
+// responseError classifies a failed API response. With a credential, HTTP 401
+// and a 403 that is not a rate limit mean the forge refused the credential: a
+// named, non-retried stop, never a fallback to an anonymous read.
+func (c *Client) responseError(response *http.Response) error {
+	err := httpSourceError(response)
+	if c.token != "" && !RateLimited(err) && (response.StatusCode == http.StatusUnauthorized || response.StatusCode == http.StatusForbidden) {
+		return errCredentialRejected
+	}
+	return err
+}
+
 // errNetwork marks a request that failed before any HTTP response.
 var errNetwork = fmt.Errorf("source request did not complete: %w", ErrSource)
+
+// maxErrorBodyBytes bounds the error body read to recognize a secondary
+// rate limit. The body is only searched for one fixed phrase: it is never
+// logged, returned or stored.
+const maxErrorBodyBytes = 4096
+
+func secondaryRateLimit(response *http.Response) bool {
+	if response.Body == nil {
+		return false
+	}
+	raw, _ := io.ReadAll(io.LimitReader(response.Body, maxErrorBodyBytes))
+	return bytes.Contains(bytes.ToLower(raw), []byte("secondary rate limit"))
+}
 
 func httpSourceError(response *http.Response) error {
 	now := time.Now()
 	retry := now.Add(10 * time.Second)
-	limited := response.StatusCode == 429 || response.StatusCode == 403 && response.Header.Get("X-RateLimit-Remaining") == "0"
+	// GitHub reports both its primary limit (remaining quota 0) and its
+	// secondary limit (a Retry-After, or only the phrase in the message) as
+	// 403 or 429.
+	limited := response.StatusCode == 429 || response.StatusCode == 403 &&
+		(response.Header.Get("X-RateLimit-Remaining") == "0" || response.Header.Get("Retry-After") != "" || secondaryRateLimit(response))
 	if limited {
 		retry = now.Add(time.Minute)
 		if seconds, e := strconv.ParseInt(response.Header.Get("Retry-After"), 10, 64); e == nil && seconds >= 5 && seconds <= 3600 {
@@ -46,13 +85,14 @@ func httpSourceError(response *http.Response) error {
 }
 
 // Cache owns at most one verified immutable source bundle (bounded by the bundle
-// codec). It stores no credential and confers no claim. Copies prevent a caller
-// from modifying a later result. Availability backoff suppresses repeated reads;
+// codec). It stores no credential and confers no claim. Deep copies prevent a
+// caller from modifying a later result; the cache holds the decoded tree once,
+// not a wire encoding plus a decoded copy per read. Availability backoff suppresses repeated reads;
 // restarting never resumes or replays an execution/model attempt.
 type Cache struct {
 	gate                        chan struct{}
 	repository, sha             string
-	raw                         []byte
+	bundle                      *workspacebundle.Bundle
 	failedRepository, failedSHA string
 	failure                     error
 	retryAt                     time.Time
@@ -87,13 +127,19 @@ func (c *Cache) Fetch(ctx context.Context, repository, sha string) (workspacebun
 	if ctx.Err() != nil {
 		return workspacebundle.Bundle{}, ErrSource
 	}
-	if c.repository == repository && c.sha == sha && c.raw != nil {
-		return workspacebundle.Decode(c.raw)
+	if c.repository == repository && c.sha == sha && c.bundle != nil {
+		return cloneBundle(*c.bundle), nil
 	}
 	if time.Now().Before(c.retryAt) && (RateLimited(c.failure) || c.failedRepository == repository && c.failedSHA == sha) {
 		return workspacebundle.Bundle{}, c.failure
 	}
 	bundle, e := c.fetch(ctx, repository, sha)
+	if e != nil && (CredentialInvalid(e) || CredentialRejected(e)) {
+		// A credential failure is never cached: an invalid file made no
+		// forge request, and a rejection costs one authenticated request per
+		// read. Caching either would outlive a rotated Secret.
+		return workspacebundle.Bundle{}, e
+	}
 	if e != nil {
 		c.failedRepository, c.failedSHA, c.failure = repository, sha, e
 		c.retryAt = time.Now().Add(10 * time.Second)
@@ -106,12 +152,31 @@ func (c *Cache) Fetch(ctx context.Context, repository, sha string) (workspacebun
 	if ctx.Err() != nil || bundle.SourceSHA != sha || bundle.Validate() != nil {
 		return workspacebundle.Bundle{}, ErrSource
 	}
-	raw, e := workspacebundle.Encode(bundle)
-	if e != nil {
+	// A tree within the content bound can still encode over the wire bound
+	// (JSON escapes some path characters sixfold); every consumer encodes it.
+	if _, e := workspacebundle.EncodedSize(bundle); e != nil {
 		return workspacebundle.Bundle{}, ErrSource
 	}
-	c.repository, c.sha, c.raw = repository, sha, raw
+	kept := cloneBundle(bundle)
+	c.repository, c.sha, c.bundle = repository, sha, &kept
 	c.failure = nil
 	c.retryAt = time.Time{}
-	return workspacebundle.Decode(c.raw)
+	return bundle, nil
+}
+
+// cloneBundle copies every file's bytes into one allocation, so a copy costs
+// the content size once and shares nothing with its source.
+func cloneBundle(b workspacebundle.Bundle) workspacebundle.Bundle {
+	total := 0
+	for _, f := range b.Files {
+		total += len(f.Data)
+	}
+	storage := make([]byte, 0, total)
+	files := make([]workspacebundle.File, len(b.Files))
+	for i, f := range b.Files {
+		start := len(storage)
+		storage = append(storage, f.Data...)
+		files[i] = workspacebundle.File{Path: f.Path, Mode: f.Mode, Data: storage[start:len(storage):len(storage)]}
+	}
+	return workspacebundle.Bundle{Version: b.Version, SourceSHA: b.SourceSHA, Files: files}
 }

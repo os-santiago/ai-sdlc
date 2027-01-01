@@ -48,6 +48,9 @@ func StopEffect(load func() (authority.Policy, error)) delivery.Effect {
 		if e != nil {
 			return nil, repair.ErrRepair
 		}
+		if repair.CommandVersion(raw) == repair.VerificationStopVersion {
+			return verificationStopEffect(ctx, tx, p, load, receipt, raw)
+		}
 		s, e := repair.VerifyStop(p, receipt, raw)
 		if e != nil {
 			return nil, e

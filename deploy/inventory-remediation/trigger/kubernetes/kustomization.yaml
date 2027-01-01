@@ -1,0 +1,6 @@
+# kind and vanilla Kubernetes: the shared base as is (the example's fixed non-root identity
+# 65532 and DNS egress on 53/5353).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../base

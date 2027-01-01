@@ -1,0 +1,65 @@
+2026-12-21T03:43:44.7392758Z ##[group]Run actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae
+2026-12-21T03:43:44.7393029Z with:
+2026-12-21T03:43:44.7393180Z   path: ~/.m2
+2026-12-21T03:43:44.7393446Z   key: Linux-m2-2d9596caf080e0ee290c3b0be02806bdff6b074569f9a24afa4500cda2f6595b
+2026-12-21T03:43:44.7393764Z   restore-keys: Linux-m2
+2026-12-21T03:43:44.7393995Z   enableCrossOsArchive: false
+2026-12-21T03:43:44.7394183Z   fail-on-cache-miss: false
+2026-12-21T03:43:44.7394360Z   lookup-only: false
+2026-12-21T03:43:44.7394521Z   save-always: false
+2026-12-21T03:43:44.7394672Z env:
+2026-12-21T03:43:44.7394893Z   JAVA_HOME: /opt/hostedtoolcache/Java_Temurin-Hotspot_jdk/21.0.13-2/x64
+2026-12-21T03:43:44.7395237Z   JAVA_HOME_21_X64: /opt/hostedtoolcache/Java_Temurin-Hotspot_jdk/21.0.13-2/x64
+2026-12-21T03:43:44.7395505Z ##[endgroup]
+2026-12-21T03:43:44.8792791Z Cache hit for: Linux-m2-2d9596caf080e0ee290c3b0be02806bdff6b074569f9a24afa4500cda2f6595b
+2026-12-21T03:43:45.9436715Z Received 268435456 of 274083937 (97.9%), 255.5 MBs/sec
+2026-12-21T03:43:45.9836289Z Received 274083937 of 274083937 (100.0%), 250.9 MBs/sec
+2026-12-21T03:43:45.9837822Z Cache Size: ~261 MB (274083937 B)
+2026-12-21T03:43:45.9943627Z [command]/usr/bin/tar -xf /home/runner/work/_temp/0cd6618d-83c7-456f-b80d-fcb9550e6267/cache.tzst -P -C /home/runner/work/otel-example-quarkus/otel-example-quarkus --use-compress-program unzstd
+2026-12-21T03:43:46.3417855Z Cache restored successfully
+2026-12-21T03:43:46.3558293Z Cache restored from key: Linux-m2-2d9596caf080e0ee290c3b0be02806bdff6b074569f9a24afa4500cda2f6595b
+2026-12-21T03:43:46.3663056Z ##[group]Run mvn clean test
+2026-12-21T03:43:46.3663345Z [36;1mmvn clean test[0m
+2026-12-21T03:43:46.6123398Z shell: /usr/bin/bash -e {0}
+2026-12-21T03:43:46.6123611Z env:
+2026-12-21T03:43:46.6123849Z   JAVA_HOME: /opt/hostedtoolcache/Java_Temurin-Hotspot_jdk/21.0.13-2/x64
+2026-12-21T03:43:46.6124252Z   JAVA_HOME_21_X64: /opt/hostedtoolcache/Java_Temurin-Hotspot_jdk/21.0.13-2/x64
+2026-12-21T03:43:46.6124551Z ##[endgroup]
+2026-12-21T03:43:51.5043507Z [INFO] Scanning for projects...
+2026-12-21T03:43:52.4037562Z [INFO] 
+2026-12-21T03:43:52.4064300Z [INFO] ---------------< br.com.arquivolivre:otel-quarkus-crud >----------------
+2026-12-21T03:43:52.4090721Z [INFO] Building OpenTelemetry Quarkus CRUD API 1.0.0
+2026-12-21T03:43:52.4110568Z [INFO]   from pom.xml
+2026-12-21T03:43:52.4140530Z [INFO] --------------------------------[ jar ]---------------------------------
+2026-12-21T03:43:53.1262481Z Downloading from central: https://repo.maven.apache.org/maven2/org/apache/maven/plugins/maven-clean-plugin/3.2.0/maven-clean-plugin-3.2.0.pom
+2026-12-21T03:44:23.7106709Z [INFO] ------------------------------------------------------------------------
+2026-12-21T03:44:23.7107306Z [INFO] BUILD FAILURE
+2026-12-21T03:44:23.7108119Z [INFO] ------------------------------------------------------------------------
+2026-12-21T03:44:23.7116036Z [INFO] Total time:  32.238 s
+2026-12-21T03:44:23.7116581Z [INFO] Finished at: 2026-12-21T03:44:23Z
+2026-12-21T03:44:23.7117057Z [INFO] ------------------------------------------------------------------------
+2026-12-21T03:44:23.7160155Z [ERROR] Plugin org.apache.maven.plugins:maven-clean-plugin:3.2.0 or one of its dependencies could not be resolved:
+2026-12-21T03:44:23.7161991Z [ERROR] 	The following artifacts could not be resolved: org.apache.maven.plugins:maven-clean-plugin:pom:3.2.0 (absent): Could not transfer artifact org.apache.maven.plugins:maven-clean-plugin:pom:3.2.0 from/to central (https://repo.maven.apache.org/maven2): status code: 429, reason phrase: Too Many Requests (429)
+2026-12-21T03:44:23.7163435Z [ERROR] -> [Help 1]
+2026-12-21T03:44:23.7163823Z [ERROR] 
+2026-12-21T03:44:23.7164229Z [ERROR] To see the full stack trace of the errors, re-run Maven with the -e switch.
+2026-12-21T03:44:23.7164755Z [ERROR] Re-run Maven using the -X switch to enable full debug logging.
+2026-12-21T03:44:23.7165410Z [ERROR] 
+2026-12-21T03:44:23.7165918Z [ERROR] For more information about the errors and possible solutions, please read the following articles:
+2026-12-21T03:44:23.7166659Z [ERROR] [Help 1] http://cwiki.apache.org/confluence/display/MAVEN/PluginResolutionException
+2026-12-21T03:44:23.7285195Z ##[error]Process completed with exit code 1.
+2026-12-21T03:44:23.7324266Z ##[group]Run python3 -c '
+2026-12-21T03:44:23.7324499Z [36;1mpython3 -c '[0m
+2026-12-21T03:44:23.7324762Z [36;1mimport glob, os, xml.etree.ElementTree as ET[0m
+2026-12-21T03:44:23.7325002Z [36;1mt = f = e = s = 0[0m
+2026-12-21T03:44:23.7325241Z [36;1mfor p in glob.glob("target/surefire-reports/TEST-*.xml"):[0m
+2026-12-21T03:44:23.7325506Z [36;1m    r = ET.parse(p).getroot()[0m
+2026-12-21T03:44:23.7325865Z [36;1m    t += int(r.get("tests", 0)); f += int(r.get("failures", 0)); e += int(r.get("errors", 0)); s += int(r.get("skipped", 0))[0m
+2026-12-21T03:44:23.7326270Z [36;1mwith open(os.environ["GITHUB_STEP_SUMMARY"], "a") as out:[0m
+2026-12-21T03:44:23.7326650Z [36;1m    out.write(f"## Maven Tests\n\n- Tests: {t}\n- Failures: {f}\n- Errors: {e}\n- Skipped: {s}\n")[0m
+2026-12-21T03:44:23.7326955Z [36;1m'[0m
+2026-12-21T03:44:23.7352969Z shell: /usr/bin/bash -e {0}
+2026-12-21T03:44:23.7353168Z env:
+2026-12-21T03:44:23.7353443Z   JAVA_HOME: /opt/hostedtoolcache/Java_Temurin-Hotspot_jdk/21.0.13-2/x64
+2026-12-21T03:44:23.7353796Z   JAVA_HOME_21_X64: /opt/hostedtoolcache/Java_Temurin-Hotspot_jdk/21.0.13-2/x64
+2026-12-21T03:44:23.7354072Z ##[endgroup]

@@ -1,0 +1,10 @@
+# BuildKit configuration for CI builders (issue #1175).
+#
+# Base images in the component Containerfiles are docker.io references pinned
+# by @sha256 digest. BuildKit pulls them itself, outside the Docker daemon's
+# registry-mirrors, so the same public pull-through mirror is configured here.
+# BuildKit falls back to Docker Hub when the mirror lacks the content, and the
+# digest pin means the mirror can only serve the same bytes or fail.
+# Checked by tools/check_docker_hub_refs.py.
+[registry."docker.io"]
+  mirrors = ["mirror.gcr.io"]

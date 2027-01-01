@@ -1,0 +1,77 @@
+{
+  "version": "ai-sdlc.project/v1",
+  "repository": "example/pnpm",
+  "baseBranch": "main",
+  "verification": {
+    "image": "docker.io/library/node@sha256:116b800c3754b440ee0aa3ed2f20f5bf3d99a554bfd9adeea09ea8017f6e85f5",
+    "timeoutSeconds": 300,
+    "cpu": "1",
+    "memory": "1Gi",
+    "ephemeralStorage": "2Gi",
+    "network": "none",
+    "result": {
+      "exitCode": true
+    },
+    "repeat": 2,
+    "testGlobs": [
+      "**/*.test.*",
+      "**/*.spec.*",
+      "**/__tests__/**",
+      "test/**",
+      "tests/**"
+    ],
+    "harnessGlobs": [
+      "package.json",
+      "**/package.json",
+      "package-lock.json",
+      "npm-shrinkwrap.json",
+      "pnpm-lock.yaml",
+      "pnpm-workspace.yaml",
+      "yarn.lock",
+      ".yarnrc",
+      ".yarnrc.yml",
+      ".npmrc",
+      ".nvmrc",
+      "tsconfig*.json",
+      "**/tsconfig*.json",
+      "jest.config.*",
+      "vitest.config.*",
+      "vite.config.*",
+      "babel.config.*",
+      ".babelrc*",
+      ".mocharc*",
+      "karma.conf.*",
+      "playwright.config.*",
+      "cypress.config.*",
+      "**/__fixtures__/**",
+      "**/__snapshots__/**",
+      "**/testdata/**",
+      "**/test/fixtures/**"
+    ],
+    "command": [
+      "sh",
+      "-c",
+      "pnpm install --offline --frozen-lockfile --ignore-scripts && pnpm test"
+    ]
+  },
+  "publication": {
+    "allow": [
+      "lib/**"
+    ],
+    "maxChangedFiles": 8,
+    "maxChangedBytes": 65536,
+    "maxFileBytes": 32768
+  },
+  "merge": {
+    "rulesetID": 1,
+    "required": [
+      {
+        "context": "test",
+        "appID": 15368
+      }
+    ],
+    "strictChecks": true,
+    "resolveThreads": true,
+    "humanApprovals": 0
+  }
+}

@@ -30,7 +30,14 @@ const MaxReadyBytes = 1024
 // controller's import and ready steps. A ready step that times out leaves the
 // pod unusable (a half-published marker is never accepted, and a second ready
 // is refused); the controller must fail the run, not retry it.
-const ReadySeconds = 120
+//
+// The three runs' pods start together and their runners wait concurrently,
+// but the controller imports them one after another (baseline, tests,
+// candidate), so the last run's window must hold all three imports and
+// their ready steps. 240 s holds three imports of about 69 s each (about
+// 100 MiB at the 1.5 MiB/s seen over SPDY exec into a Kata sandbox); at
+// 120 s the third import of a 45 MiB tree had 13 s left (#1740).
+const ReadySeconds = 240
 
 var ErrReady = errors.New("invalid repository tests ready marker")
 
@@ -161,11 +168,10 @@ func VerifyTree(parent, sourceSHA, treeSHA256 string) error {
 	if unix.Fstatat(root, ".git", &st, unix.AT_SYMLINK_NOFOLLOW) != unix.ENOENT || unix.Fstatat(fd, "git", &st, unix.AT_SYMLINK_NOFOLLOW) != unix.ENOENT {
 		return ErrReady
 	}
-	b, e := workspacebundle.Export(parent, sourceSHA)
-	if e != nil {
-		return ErrReady
-	}
-	if digest, e := b.TreeDigest(); e != nil || digest != treeSHA256 {
+	// Hashes one file at a time: the transfer sidecar's memory does not grow
+	// with the repository.
+	summary, e := workspacebundle.ExportSummary(parent, sourceSHA)
+	if e != nil || summary.TreeDigest != treeSHA256 {
 		return ErrReady
 	}
 	return nil

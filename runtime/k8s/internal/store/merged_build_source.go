@@ -36,6 +36,11 @@ func (db *DB) ReadMergedBuildSource(ctx context.Context, id string) (MergedBuild
 	if err != nil {
 		return MergedBuildSource{}, err
 	}
+	return mergedBuildSource(r)
+}
+
+// mergedBuildSource projects a record already verified by readMergedRecord.
+func mergedBuildSource(r MergedRecord) (MergedBuildSource, error) {
 	var c merging.Command
 	var effect MergeEvidence
 	if authority.DecodeStrict(r.Payload, &c) != nil || authority.DecodeStrict(r.Effect, &effect) != nil {

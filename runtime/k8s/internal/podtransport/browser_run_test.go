@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -102,9 +103,10 @@ func TestBrowserTransportOriginalIdentityAndFailClosedCleanup(t *testing.T) {
 			profile.EgressPolicyUID = consoleUID(25)
 			profile.ConsoleIngressPolicyUID = consoleUID(26)
 			profile.CASHA256 = authority.Digest([]byte(f.target.TLSCA))
-			var pod *core.Pod
-			var result browsercheck.Result
-			creates, deletes := 0, 0
+			var mu sync.Mutex
+			var current *core.Pod
+			var logs browsercheck.Result
+			var createCalls, deleteCalls atomic.Int32
 			var scopeChanged atomic.Bool
 			base := "/api/v1/namespaces/" + browsercheck.Namespace
 			policiesBase := "/apis/networking.k8s.io/v1/namespaces/"
@@ -144,8 +146,8 @@ func TestBrowserTransportOriginalIdentityAndFailClosedCleanup(t *testing.T) {
 					_, _, ingress := browserPolicies()
 					obj = network.NetworkPolicy{ObjectMeta: meta.ObjectMeta{Name: "ai-sdlc-browser-console", Namespace: "ai-sdlc-production", UID: types.UID(profile.ConsoleIngressPolicyUID)}, Spec: ingress}
 				case r.URL.Path == base+"/pods" && r.Method == http.MethodPost:
-					creates++
-					pod = &core.Pod{}
+					createCalls.Add(1)
+					pod := &core.Pod{}
 					if json.NewDecoder(r.Body).Decode(pod) != nil {
 						w.WriteHeader(400)
 						return
@@ -155,7 +157,7 @@ func TestBrowserTransportOriginalIdentityAndFailClosedCleanup(t *testing.T) {
 					pod.Spec.DNSPolicy = core.DNSNone
 					pod.Spec.NodeName = "fixture-node"
 					now := time.Now()
-					result = browsercheck.Result{Version: browsercheck.ResultVersion, Status: "passed", RequestID: request.RequestID, RequestSHA256: request.Digest(), TargetSHA256: request.TargetSHA256, SnapshotSHA256: request.SnapshotSHA256, ImageDigest: request.ImageDigest, Expectation: request.Expectation, StartedAt: now.UnixMilli(), FinishedAt: now.UnixMilli(), Observations: []browsercheck.Observation{{Viewport: "desktop", ResponseSHA256: strings.Repeat("a", 64)}, {Viewport: "mobile", ResponseSHA256: strings.Repeat("b", 64)}}, NormalTLS: true, NetworkScopePreserved: true}
+					result := browsercheck.Result{Version: browsercheck.ResultVersion, Status: "passed", RequestID: request.RequestID, RequestSHA256: request.Digest(), TargetSHA256: request.TargetSHA256, SnapshotSHA256: request.SnapshotSHA256, ImageDigest: request.ImageDigest, Expectation: request.Expectation, StartedAt: now.UnixMilli(), FinishedAt: now.UnixMilli(), Observations: []browsercheck.Observation{{Viewport: "desktop", ResponseSHA256: strings.Repeat("a", 64)}, {Viewport: "mobile", ResponseSHA256: strings.Repeat("b", 64)}}, NormalTLS: true, NetworkScopePreserved: true}
 					identity := "containerd://" + strings.Repeat("f", 64)
 					pod.Status = core.PodStatus{Phase: core.PodSucceeded, ContainerStatuses: []core.ContainerStatus{{Name: "browser", ImageID: "quay.io/os-santiago/ai-sdlc@" + profile.RuntimeDigest, ContainerID: identity, State: core.ContainerState{Terminated: &core.ContainerStateTerminated{ContainerID: identity, StartedAt: meta.NewTime(now), FinishedAt: meta.NewTime(now)}}}}}
 					if mode == "wrong-image" {
@@ -170,6 +172,9 @@ func TestBrowserTransportOriginalIdentityAndFailClosedCleanup(t *testing.T) {
 					if mode == "nonzero-exit" {
 						pod.Status.ContainerStatuses[0].State.Terminated.ExitCode = 1
 					}
+					mu.Lock()
+					current, logs = pod.DeepCopy(), result
+					mu.Unlock()
 					if mode == "lost-create-ack" {
 						w.WriteHeader(503)
 						return
@@ -180,39 +185,55 @@ func TestBrowserTransportOriginalIdentityAndFailClosedCleanup(t *testing.T) {
 					return
 				case r.URL.Path == base+"/pods":
 					items := []core.Pod{}
+					mu.Lock()
+					pod := current.DeepCopy()
+					mu.Unlock()
 					if pod != nil {
 						items = append(items, *pod)
 					}
 					obj = core.PodList{Items: items}
 				case strings.HasPrefix(r.URL.Path, base+"/pods/"):
-					if pod == nil {
+					isLog := strings.HasSuffix(r.URL.Path, "/log")
+					var options meta.DeleteOptions
+					deleting := !isLog && r.Method == http.MethodDelete
+					if deleting && json.NewDecoder(r.Body).Decode(&options) != nil {
+						w.WriteHeader(409)
+						return
+					}
+
+					// Snapshot before delaying logs so cleanup can proceed on another connection.
+					mu.Lock()
+					if current == nil {
+						mu.Unlock()
 						w.WriteHeader(404)
 						return
 					}
-					if strings.HasSuffix(r.URL.Path, "/log") {
+					if !isLog && mode == "replacement-pod" {
+						current.UID = types.UID(consoleUID(51))
+					}
+					switch {
+					case isLog:
+						obj = logs
+					case deleting:
+						if options.Preconditions == nil || options.Preconditions.UID == nil || *options.Preconditions.UID != current.UID {
+							mu.Unlock()
+							w.WriteHeader(409)
+							return
+						}
+						deleteCalls.Add(1)
+						current = nil
+						obj = meta.Status{Status: "Success"}
+					default:
+						obj = current.DeepCopy()
+					}
+					mu.Unlock()
+					if isLog {
 						if mode == "cleanup-claim-cancel" {
 							cancelParent()
 						}
 						if mode == "cleanup-claim-expiry" || mode == "cleanup-smoke-expiry" {
 							time.Sleep(800 * time.Millisecond)
 						}
-						obj = result
-						break
-					}
-					if mode == "replacement-pod" {
-						pod.UID = types.UID(consoleUID(51))
-					}
-					if r.Method == http.MethodDelete {
-						var options meta.DeleteOptions
-						if json.NewDecoder(r.Body).Decode(&options) != nil || options.Preconditions == nil || options.Preconditions.UID == nil || *options.Preconditions.UID != pod.UID {
-							w.WriteHeader(409)
-							return
-						}
-						deletes++
-						pod = nil
-						obj = meta.Status{Status: "Success"}
-					} else {
-						obj = pod
 					}
 				default:
 					f.serve(w, r)
@@ -260,6 +281,7 @@ func TestBrowserTransportOriginalIdentityAndFailClosedCleanup(t *testing.T) {
 				gate.until = time.Now().Add(5 * time.Second)
 			}
 			_, evidence, e := b.Verify(context.Background(), snapshot, route, gate)
+			creates, deletes := createCalls.Load(), deleteCalls.Load()
 			wantAbort := 0
 			if mode == "gate-denied" || mode == "scope-during-gate" {
 				wantAbort = 1
@@ -306,6 +328,7 @@ func TestBrowserTransportOriginalIdentityAndFailClosedCleanup(t *testing.T) {
 					originalUID = ""
 				}
 				err = cleaner.CleanupBrowser(fresh, profile, request, route, originalUID, containment)
+				deletes = deleteCalls.Load()
 				if mode == "cleanup-claim-expiry" {
 					if err != nil || deletes != 1 || containment.records != 1 || gate.record != 0 {
 						t.Fatal("bounded containment failed or invented health", err)

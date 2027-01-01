@@ -69,7 +69,7 @@ func (s *source) BaseSHA(context.Context, string) (string, error) {
 func TestSnapshotRevisionAndScope(t *testing.T) {
 	s := fakeSource()
 	p := Poller{Config: config(), Source: s}
-	snapshot, err := p.snapshot(context.Background(), 3)
+	snapshot, _, err := p.snapshot(context.Background(), 3)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -94,7 +94,7 @@ func TestSnapshotRevisionAndScope(t *testing.T) {
 		t.Fatal("wrong repository accepted")
 	}
 	s.changed = true
-	if _, err := p.snapshot(context.Background(), 3); err == nil {
+	if _, _, err := p.snapshot(context.Background(), 3); err == nil {
 		t.Fatal("concurrent issue change accepted")
 	}
 }
@@ -289,7 +289,7 @@ func TestRateLimitAndPartialScanRetainCursor(t *testing.T) {
 func TestOutboxFailureRollsBackRevision(t *testing.T) {
 	f := setup(t)
 	ctx := context.Background()
-	snapshot, err := f.poller.snapshot(ctx, 3)
+	snapshot, _, err := f.poller.snapshot(ctx, 3)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -301,7 +301,7 @@ func TestOutboxFailureRollsBackRevision(t *testing.T) {
 	if err != nil || reserved == nil {
 		t.Fatal("fixture lease unavailable")
 	}
-	if _, err := f.poller.record(ctx, snapshot, reserved.token, time.Now()); err == nil {
+	if _, err := f.poller.record(ctx, snapshot, authorization{}, reserved.token, time.Now()); err == nil {
 		t.Fatal("outbox failure hidden")
 	}
 	if records, events := f.counts(t); records != 0 || events != 0 {
@@ -399,4 +399,53 @@ func TestReviewedBindingChangesProduceFreshGeneration(t *testing.T) {
 	if snapshot.Generation != 3 || snapshot.ConfigDigest != f.poller.Config.Digest() || snapshot.AuthorityRevision != f.policy.Revision() {
 		t.Fatal("new observation retained stale binding")
 	}
+}
+
+func TestUnchangedIneligibleTrackedIssueIsNotReread(t *testing.T) {
+	f := setup(t)
+	ctx := context.Background()
+	scan := func(label string, wantRecorded int, wantReread bool) {
+		t.Helper()
+		calls := f.source.calls
+		f.due(t)
+		if n, err := f.poller.PollOnce(ctx, time.Now()); err != nil || n != wantRecorded {
+			t.Fatalf("%s: recorded %d, %v", label, n, err)
+		}
+		if reread := f.source.calls-calls > 1; reread != wantReread {
+			t.Fatalf("%s: re-read %v, want %v", label, reread, wantReread)
+		}
+	}
+	if n, err := f.poller.PollOnce(ctx, time.Now()); err != nil || n != 1 {
+		t.Fatalf("first scan: %d %v", n, err)
+	}
+	// Withdrawing the label is read and recorded once, then skipped.
+	f.source.issue.Labels = nil
+	f.source.issue.UpdatedAt = f.source.issue.UpdatedAt.Add(time.Second)
+	scan("withdrawal", 1, true)
+	scan("unchanged", 0, false)
+	// Comments advance updated_at only: still skipped on every later scan.
+	for i := 0; i < 3; i++ {
+		f.source.issue.UpdatedAt = f.source.issue.UpdatedAt.Add(time.Second)
+		scan("comment", 0, false)
+	}
+	// A content edit is read (and recorded as a new ineligible revision).
+	f.source.issue.Body += " clarified"
+	scan("edit", 1, true)
+	scan("after edit", 0, false)
+	// An authority revision change re-reads and re-records the ineligible head
+	// once, so planning can still see the withdrawal under the new revision.
+	f.policy.ProjectSHA256 = strings.Repeat("b", 64)
+	scan("authority rotation", 1, true)
+	scan("after rotation", 0, false)
+	// Closed with the label kept: ineligible on both sides, so skipped after
+	// it is recorded once.
+	f.source.issue.State = "closed"
+	f.source.issue.Labels = []forge.Label{{Name: "ready"}}
+	scan("closed labeled", 1, true)
+	scan("closed labeled unchanged", 0, false)
+	// Reopening is read, and with the label it creates work again.
+	f.source.issue.State = "open"
+	scan("reopened", 1, true)
+	// An open, labeled issue is always read.
+	scan("open labeled", 0, true)
 }

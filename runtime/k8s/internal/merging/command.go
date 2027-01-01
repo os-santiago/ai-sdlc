@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/authority"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/mergegate"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/project"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/workspacebundle"
 )
@@ -32,9 +33,19 @@ type Command struct {
 	BaseSHA                 string `json:"baseSHA"`
 	TreeSHA                 string `json:"treeSHA"`
 	Branch                  string `json:"branch"`
-	AuthorityRevision       string `json:"authorityRevision"`
-	IssuedAt                int64  `json:"issuedAt"`
-	ExpiresAt               int64  `json:"expiresAt"`
+	// Lineage is the head's recorded parent chain back to the published
+	// commit (mergegate.Expected.Lineage), empty and omitted for the
+	// published commit itself, so a command without rounds is unchanged.
+	Lineage           string `json:"lineage,omitempty"`
+	AuthorityRevision string `json:"authorityRevision"`
+	IssuedAt          int64  `json:"issuedAt"`
+	ExpiresAt         int64  `json:"expiresAt"`
+}
+
+// Expected is the pull request state the command binds: its signed gate's
+// expectation.
+func (c Command) Expected() mergegate.Expected {
+	return mergegate.Expected{Repository: c.Repository, PullRequest: c.PullRequest, HeadSHA: c.HeadSHA, BaseSHA: c.BaseSHA, TreeSHA: c.TreeSHA, Branch: c.Branch, Lineage: c.Lineage}
 }
 
 func (c Command) ID() string { raw, _ := json.Marshal(c); return "merge-" + authority.Digest(raw) }
@@ -47,6 +58,9 @@ func Verify(p authority.Policy, receipt authority.Receipt, raw []byte, now time.
 		if !workspacebundle.ValidSourceSHA(sha) {
 			return Command{}, ErrMerge
 		}
+	}
+	if _, ok := c.Expected().Parents(); !ok {
+		return Command{}, ErrMerge
 	}
 	for _, hash := range []string{c.PublicationRecordSHA256, c.GateSHA256, c.AuthorityRevision} {
 		if !workspacebundle.ValidDigest(hash) {

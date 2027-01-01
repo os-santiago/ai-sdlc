@@ -30,6 +30,10 @@ func AssertComponent(ctx context.Context, q Querier, component string) error {
 	if err != nil {
 		return err
 	}
+	return assertRole(ctx, q, want)
+}
+
+func assertRole(ctx context.Context, q Querier, want string) error {
 	var actual, session string
 	var elevated bool
 	if err := q.QueryRowContext(ctx, `SELECT current_user, session_user,
@@ -87,6 +91,45 @@ func (db *DB) ProvisionRolesForPromotion(ctx context.Context, passwords map[stri
 
 // Deployment grants require their own explicit reviewed installation option.
 func (db *DB) ProvisionRolesForDeployment(ctx context.Context, passwords map[string]string, mode string, review, publication, merge, build, provenance, promotion, deployment bool) error {
+	return db.ProvisionRolesForExternalReview(ctx, passwords, mode, review, publication, merge, build, provenance, promotion, deployment, false)
+}
+
+// ProvisionRolesForExternalReview also grants the external review repair
+// privileges (round hand-off and push, child derivation, the child's round
+// read and allowance) only when the installation enables the feature, which
+// requires verification, independent review, publication and merge.
+func (db *DB) ProvisionRolesForExternalReview(ctx context.Context, passwords map[string]string, mode string, review, publication, merge, build, provenance, promotion, deployment, externalReview bool) error {
+	return db.ProvisionRolesForAdmissionFeedback(ctx, passwords, mode, review, publication, merge, build, provenance, promotion, deployment, externalReview, false)
+}
+
+// ProvisionRolesForAdmissionFeedback also grants the admission feedback
+// journal (docs/operations/admission-feedback.md) only when the installation
+// enables the feature, which requires publication: the admission controller
+// may then record a pending comment and the release manager may send it.
+func (db *DB) ProvisionRolesForAdmissionFeedback(ctx context.Context, passwords map[string]string, mode string, review, publication, merge, build, provenance, promotion, deployment, externalReview, admissionFeedback bool) error {
+	return db.ProvisionRolesForVerificationRepair(ctx, passwords, mode, review, publication, merge, build, provenance, promotion, deployment, externalReview, admissionFeedback, false)
+}
+
+// ProvisionRolesForVerificationRepair also grants the verification repair
+// ledger (docs/operations/verification-repair.md) only when the installation
+// enables the feature, which requires verification and independent review
+// (and review repair's profile, checked by the installer and the chart).
+func (db *DB) ProvisionRolesForVerificationRepair(ctx context.Context, passwords map[string]string, mode string, review, publication, merge, build, provenance, promotion, deployment, externalReview, admissionFeedback, verificationRepair bool) error {
+	// The delivery controller's credential is optional, like the console's:
+	// present, its role is provisioned with the delivery journal grants. It
+	// acts on merged records only, so it requires the merge capability.
+	if _, delivery := passwords[DeliveryControllerComponent]; delivery && !merge {
+		return errors.New("delivery requires verified merge capability")
+	}
+	if verificationRepair && (mode != "verification" || !review) {
+		return errors.New("verification repair requires verification and independent review")
+	}
+	if admissionFeedback && !publication {
+		return errors.New("admission feedback requires verified publication")
+	}
+	if externalReview && (mode != "verification" || !review || !publication || !merge) {
+		return errors.New("external review repair requires verification, independent review, publication and merge")
+	}
 	if deployment && !promotion {
 		return errors.New("deployment requires verified promotion capability")
 	}
@@ -185,6 +228,8 @@ func (db *DB) ProvisionRolesForDeployment(ctx context.Context, passwords map[str
 				`GRANT USAGE ON SCHEMA ` + quotedSchema + ` TO ` + role,
 				`REVOKE ALL ON ALL TABLES IN SCHEMA ` + quotedSchema + ` FROM ` + role,
 				`REVOKE ALL ON FUNCTION public.lock_repair_parent_budget(uuid) FROM ` + role,
+				`REVOKE ALL ON FUNCTION public.intake_plan_admission_exhausted(text) FROM ` + role,
+				`REVOKE ALL ON FUNCTION public.flow_console_held_decision(text,integer) FROM ` + role,
 				`GRANT SELECT ON schema_migrations TO ` + role,
 			}
 			if component == "relay" {
@@ -199,15 +244,36 @@ func (db *DB) ProvisionRolesForDeployment(ctx context.Context, passwords map[str
 			for _, table := range tables {
 				statements = append(statements, `GRANT SELECT, INSERT, UPDATE ON `+table+` TO `+role)
 			}
+			if component == "intake" {
+				statements = append(statements, intakePrivileges...)
+			}
 			if component == "worker" && (mode == "candidate" || mode == "verification") {
 				statements = append(statements, executionPrivileges...)
+				statements = append(statements, readinessWorkerPrivileges...)
+				statements = append(statements, dispositionWorkerPrivileges...)
 			}
 			if mode == "verification" {
 				if component == "orchestrator" && review {
 					statements = append(statements, repairOrchestratorPrivileges...)
 				}
+				if component == "orchestrator" && externalReview {
+					statements = append(statements, externalRepairOrchestratorPrivileges...)
+				}
+				if component == "worker" && externalReview {
+					statements = append(statements, externalRepairWorkerPrivileges...)
+				}
 				if component == "worker" {
 					statements = append(statements, `GRANT SELECT,INSERT ON verification_handoffs TO `+role)
+				}
+				if verificationRepair {
+					switch component {
+					case "orchestrator":
+						statements = append(statements, verificationRepairOrchestratorPrivileges...)
+					case "verifier":
+						statements = append(statements, verificationRepairVerifierPrivileges...)
+					case "worker":
+						statements = append(statements, verificationRepairWorkerPrivileges...)
+					}
 				}
 				if component == "verifier" {
 					statements = append(statements, verificationPrivileges...)
@@ -227,6 +293,17 @@ func (db *DB) ProvisionRolesForDeployment(ctx context.Context, passwords map[str
 			}
 			if merge && component == "release-manager" {
 				statements = append(statements, mergePrivileges...)
+			}
+			if externalReview && component == "release-manager" {
+				statements = append(statements, externalRepairReleaseManagerPrivileges...)
+			}
+			if admissionFeedback && component == "admission-controller" {
+				statements = append(statements, admissionFeedbackRecorderPrivileges...)
+			}
+			if admissionFeedback && component == "release-manager" {
+				statements = append(statements, admissionFeedbackSenderPrivileges...)
+				statements = append(statements, stopFeedbackSenderPrivileges...)
+				statements = append(statements, readinessFeedbackSenderPrivileges...)
 			}
 			if build && component == "release-manager" {
 				statements = append(statements, `GRANT SELECT ON build_handoffs TO aisdlc_release_manager`, `GRANT INSERT(merge_id,command_id,payload_digest) ON build_handoffs TO aisdlc_release_manager`)
@@ -275,6 +352,16 @@ func (db *DB) ProvisionRolesForDeployment(ctx context.Context, passwords map[str
 				}
 			}
 		}
+		// The optional read-only flow console observer (never a component).
+		consolePassword, console := passwords[FlowConsoleComponent]
+		if err := reconcileFlowConsoleRole(ctx, tx, quotedSchema, columnRevocations, consolePassword, console); err != nil {
+			return err
+		}
+		// The optional delivery controller (docs/operations/delivery-controller.md).
+		deliveryPassword, delivery := passwords[DeliveryControllerComponent]
+		if err := reconcileDeliveryControllerRole(ctx, tx, quotedSchema, columnRevocations, deliveryPassword, delivery); err != nil {
+			return err
+		}
 		// PostgreSQL installations may grant PUBLIC schema creation by default.
 		if _, err := tx.ExecContext(ctx, `REVOKE CREATE ON SCHEMA `+quotedSchema+` FROM PUBLIC`); err != nil {
 			return errors.New("public schema privilege reconciliation failed")
@@ -287,13 +374,22 @@ func (db *DB) ProvisionRolesForDeployment(ctx context.Context, passwords map[str
 }
 
 // ValidateRoleCredentials must run before privileged installation effects.
+// The flow console and delivery controller credentials are optional: present,
+// the role is provisioned; absent, a previously provisioned one is disabled.
 func ValidateRoleCredentials(passwords map[string]string) error {
-	if len(passwords) != len(componentTables) {
+	required := len(componentTables)
+	if _, console := passwords[FlowConsoleComponent]; console {
+		required++
+	}
+	if _, delivery := passwords[DeliveryControllerComponent]; delivery {
+		required++
+	}
+	if len(passwords) != required {
 		return errors.New("all component database credentials required")
 	}
 	seenPasswords := map[string]bool{}
 	for component, password := range passwords {
-		if _, err := ComponentRole(component); err != nil {
+		if _, err := ComponentRole(component); err != nil && component != FlowConsoleComponent && component != DeliveryControllerComponent {
 			return err
 		}
 		if !rolePasswordPattern.MatchString(password) {

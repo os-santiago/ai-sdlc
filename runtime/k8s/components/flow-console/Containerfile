@@ -1,0 +1,28 @@
+# Build context: runtime/k8s/ (not the repo root)
+#   podman build -f components/flow-console/Containerfile -t ai-sdlc-flow-console:dev .
+# The UI is embedded in the binary (internal/flowconsole/ui); the image has no
+# shell, package manager or Node runtime. The demo fixture is not shipped.
+FROM docker.io/library/node:22-alpine@sha256:83d923b3c7447fd998cbada9d918d67f64efc7375a104f4ce681f0e8cd496400 AS webbuild
+WORKDIR /src
+COPY internal/flowconsole/web/package.json internal/flowconsole/web/package-lock.json ./internal/flowconsole/web/
+RUN cd internal/flowconsole/web && npm ci --ignore-scripts --no-audit --no-fund
+COPY internal/flowconsole/web/index.html internal/flowconsole/web/tsconfig.json internal/flowconsole/web/tsconfig.build.json internal/flowconsole/web/vite.config.ts ./internal/flowconsole/web/
+COPY internal/flowconsole/web/scripts ./internal/flowconsole/web/scripts
+COPY internal/flowconsole/web/src ./internal/flowconsole/web/src
+COPY internal/flowconsole/ui/i18n.js ./internal/flowconsole/ui/i18n.js
+RUN cd internal/flowconsole/web && npm run build && npm run check:bundle
+
+FROM docker.io/library/golang:1.27.5@sha256:3e9fdd830830e9c6005d172aefd8a14aa1fd193c9975c6cb244b7810173f6d1a AS build
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY internal ./internal
+COPY --from=webbuild /src/internal/flowconsole/ui/pf ./internal/flowconsole/ui/pf
+COPY components/flow-console/cmd ./components/flow-console/cmd
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/component ./components/flow-console/cmd
+
+FROM gcr.io/distroless/static-debian12:nonroot@sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab
+COPY --from=build /out/component /component
+USER 65532:65532
+EXPOSE 8091
+ENTRYPOINT ["/component"]

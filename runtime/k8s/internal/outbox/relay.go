@@ -15,17 +15,15 @@ import (
 )
 
 // DefaultRoutes mirrors ADR-0004/ADR-0005's four-stage event trail,
-// addressed via localhost: deploy/kustomize/base/deployment.yaml
-// co-locates all five containers (admission-controller, orchestrator,
-// worker, release-manager, relay) in one pod sharing one network
-// namespace (ADR-0001: "Initially co-locate them in a pod, preserving the
-// option to split deployments without changing behavior"), so relay
-// reaches its siblings over the loopback interface — no NetworkPolicy
-// egress rule is needed for this traffic, and no Service hop either.
-// If a deployment splits components into separate Deployments, override
-// the affected entries via AI_SDLC_RELAY_ROUTES (a JSON object;
-// components/relay/cmd/main.go merges it over these defaults) instead of
-// changing this file.
+// addressed via localhost for a topology that co-locates the five
+// containers (admission-controller, orchestrator, worker, release-manager,
+// relay) in one pod sharing one network namespace (ADR-0001: "Initially
+// co-locate them in a pod, preserving the option to split deployments
+// without changing behavior"). A deployment that splits components into
+// separate Deployments, as the Helm chart does, overrides the affected
+// entries via AI_SDLC_RELAY_ROUTES (a JSON object;
+// components/relay/cmd/main.go merges it over these defaults; the chart
+// renders it in templates/configmap.yaml) instead of changing this file.
 var DefaultRoutes = map[string]string{
 	"IssueAdmissionDecided.v1":        "http://localhost:8082/v1/plans/events/issue-admission-decided",
 	"WorkItemReady.v1":                "http://localhost:8083/v1/attempts/dispatch",

@@ -1,0 +1,24 @@
+---
+# The runtime base image seed of the production baseline on OpenShift, alone
+# (roles/production/tasks/seed.yml): ./install.sh openshift up runs it as
+# the cluster administrator before the installer when the configuration
+# sets production.bootstrap, so the first install binds the project manifest
+# variant that names the seeded digest (docs/operations/openshift.md#production-bootstrap).
+# production.yml runs the rest of the role after the installer. There is no
+# preview mode: --check is refused.
+- name: Seed the production runtime base image
+  hosts: localhost
+  gather_facts: false
+  pre_tasks:
+    - name: Refuse check mode
+      ansible.builtin.assert:
+        that: not ansible_check_mode
+        fail_msg: production-seed.yml has no preview mode; it builds and pushes the base image.
+        quiet: true
+  roles:
+    - common
+  tasks:
+    - name: Seed the base image
+      ansible.builtin.include_role:
+        name: production
+        tasks_from: seed.yml

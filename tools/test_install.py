@@ -1,4 +1,5 @@
 import importlib.util
+import inspect
 import json
 from pathlib import Path
 import tempfile
@@ -6,6 +7,8 @@ import subprocess
 import os
 import unittest
 from unittest.mock import patch
+
+import openshift_install
 
 spec = importlib.util.spec_from_file_location('installer', Path(__file__).with_name('install.py'))
 installer = importlib.util.module_from_spec(spec)
@@ -120,6 +123,117 @@ class InstallerBoundaryTests(unittest.TestCase):
         for args in (['local', '--cluster', '../existing'], ['local', '--timeout', '0m']):
             with patch.object(installer, 'tools') as tools:
                 with self.assertRaises(ValueError): installer.main(args)
+                tools.assert_not_called()
+
+    def test_invalid_runtime_class_scope_never_runs_tools(self):
+        openshift = ['--platform', 'openshift', '--kubeconfig', 'k', '--context', 'admin']
+        for args in (['plan', '--profile', 'candidate', '--runtime-class', 'kata'],
+                     ['plan', '--profile', 'maintenance', '--runtime-class', 'ai-sdlc-offline'],
+                     ['plan', '--profile', 'candidate', '--runtime-class', 'Kata/../runc', *openshift],
+                     ['plan', '--profile', 'shadow', '--runtime-class', 'kata', *openshift],
+                     ['status', '--runtime-class', 'kata', *openshift]):
+            with self.subTest(args=args), patch.object(installer, 'tools') as tools:
+                with self.assertRaises(ValueError): installer.main(args)
+                tools.assert_not_called()
+
+    def test_openshift_runtime_class_reaches_rendered_configuration(self):
+        rendered = []
+        def run(command, **kwargs):
+            values = [str(command[i + 1]) for i, arg in enumerate(command) if arg == '-f']
+            rendered.append(json.loads(Path(values[-1]).read_text()))
+            return subprocess.CompletedProcess(command, 0, '')
+        with patch.object(installer, 'tools', return_value={'helm': 'helm'}), patch.object(installer, 'run', side_effect=run):
+            self.assertEqual(installer.main(['plan', '--profile', 'verification', '--independent-review', '--runtime-class', 'kata',
+                                             '--platform', 'openshift', '--kubeconfig', 'k', '--context', 'admin']), 0)
+        values = rendered[-1]
+        self.assertEqual(values['sandbox'], {'runtimeClassName': 'kata'})
+        self.assertEqual(json.loads(values['candidate']['configJSON'])['placement']['RuntimeClass'], 'kata')
+        self.assertEqual(json.loads(values['review']['configJSON'])['runtimeClass'], 'kata')
+
+    def test_verifier_mcs_is_aligned_on_openshift_verification_before_the_warm_fill(self):
+        # #1200: the sealed caches filled in ai-sdlc-ci must be readable in
+        # ai-sdlc-verifiers before the warm fill and the first verification.
+        for openshift, profile, warm, expected in ((True, 'verification', True, ['align', 'warm']),
+                                                   (True, 'verification', False, ['align']),
+                                                   (False, 'verification', True, ['warm']),
+                                                   (True, 'candidate', True, ['warm']),
+                                                   (True, 'shadow', False, []),
+                                                   (False, 'candidate', False, [])):
+            calls = []
+            with self.subTest(openshift=openshift, profile=profile, warm=warm):
+                result = installer.verifier_mcs_then_warm(
+                    openshift, profile, lambda: calls.append('align') or {'changed': True},
+                    (lambda: calls.append('warm') or {'sealed': True}) if warm else None)
+                self.assertEqual(calls, expected)
+                self.assertEqual(result, ({'changed': True} if 'align' in expected else None,
+                                          {'sealed': True} if warm else None))
+
+    def test_local_runs_the_mcs_alignment_through_the_ordered_step_only(self):
+        source = inspect.getsource(installer._main)
+        self.assertEqual(source.count('verifier_mcs_then_warm('), 1)
+        self.assertEqual(source.count('align_verifier_mcs('), 1)
+        self.assertEqual(source.count('dependency_cache_warm.after_install('), 1)
+        step = source.index('verifier_mcs_then_warm(')
+        self.assertLess(source.rindex("'upgrade', '--install', 'ai-sdlc'"), step)
+        self.assertLess(source.rindex('tekton_ci = install_tekton_ci()'), step)
+        self.assertLess(step, source.index('dependency_cache_warm.after_install('))
+        self.assertLess(source.index('align_verifier_mcs('), source.index('dependency_cache_warm.after_install('))
+
+    def test_plan_names_the_mcs_alignment_only_for_openshift_verification(self):
+        def plan(*args):
+            printed = []
+            with patch.object(installer, 'tools', return_value={'helm': 'helm'}), \
+                    patch.object(installer, 'run', return_value=subprocess.CompletedProcess([], 0, '')), \
+                    patch('builtins.print', side_effect=lambda *a, **k: printed.append(a[0] if a else '')):
+                self.assertEqual(installer.main(['plan', *args]), 0)
+            return json.loads([p for p in printed if isinstance(p, str) and p.lstrip().startswith('{')][-1])
+        openshift = ['--platform', 'openshift', '--kubeconfig', 'k', '--context', 'admin', '--runtime-class', 'kata']
+        self.assertEqual(plan('--profile', 'verification', '--independent-review', *openshift)['verifierMCS'],
+                         openshift_install.VERIFIER_MCS_PLAN)
+        self.assertNotIn('verifierMCS', plan('--profile', 'candidate', *openshift))
+        self.assertNotIn('verifierMCS', plan('--profile', 'verification', '--independent-review'))
+
+    def test_flow_console_pin_scope_and_default_render(self):
+        lock = self.lock()
+        lock['image']['tag'] = 'd' * 40
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'images.json'
+            path.write_text(json.dumps(lock))
+            rendered, printed = [], []
+            def run(command, **kwargs):
+                values = [str(command[i + 1]) for i, arg in enumerate(command) if arg == '-f']
+                rendered.append(json.loads(Path(values[-1]).read_text()))
+                return subprocess.CompletedProcess(command, 0, '')
+            with patch.object(installer, 'tools', return_value={'helm': 'helm'}), patch.object(installer, 'run', side_effect=run), \
+                 patch('builtins.print', side_effect=lambda *a, **k: printed.append(a[0])):
+                self.assertEqual(installer.main(['plan', '--images', str(path)]), 0)
+                default_values, default_plan = rendered[-1], json.loads(printed[-1])
+                # Without a pin a plan still renders the console.
+                self.assertEqual(installer.main(['plan', '--images', str(path), '--flow-console']), 0)
+                self.assertEqual(rendered[-1], dict(default_values, console={'enabled': True}))
+                pin = {'version': 'ai-sdlc.console-images/v1', 'revision': lock['image']['tag'], 'digest': 'sha256:' + 'c' * 64}
+                (Path(tmp) / 'console-images.json').write_text(json.dumps(pin))
+                self.assertEqual(installer.main(['plan', '--images', str(path), '--flow-console']), 0)
+                self.assertEqual(rendered[-1]['console'], {'enabled': True, 'digest': 'sha256:' + 'c' * 64})
+                self.assertTrue(json.loads(printed[-1])['flowConsoleEnabled'])
+            # Default installs are unchanged: no console values or plan field.
+            self.assertNotIn('console', default_values)
+            self.assertNotIn('flowConsoleEnabled', default_plan)
+            for bad in (dict(pin, revision='f' * 40), dict(pin, digest='latest'), dict(pin, extra=1)):
+                (Path(tmp) / 'console-images.json').write_text(json.dumps(bad))
+                with self.subTest(bad=bad), self.assertRaises(ValueError):
+                    installer.console_images(Path(tmp) / 'console-images.json', lock)
+                # A present but invalid pin also fails a plan, unlike an absent one.
+                with self.subTest(plan=bad), patch.object(installer, 'tools', return_value={'helm': 'helm'}), \
+                     patch.object(installer, 'run', side_effect=run), self.assertRaises(ValueError):
+                    installer.main(['plan', '--images', str(path), '--flow-console'])
+            with patch.object(installer, 'tools', return_value={'helm': 'helm'}), patch.object(installer, 'run', side_effect=run), \
+                 self.assertRaises(ValueError):
+                installer.main(['plan', '--images', str(path), '--flow-console', '--console-images', str(Path(tmp) / 'absent.json')])
+        for args in (['status', '--flow-console'], ['credentials', '--flow-console'], ['plan', '--console-images', 'x.json'],
+                     ['plan', '--flow-console', '--platform', 'konflux']):
+            with self.subTest(args=args), patch.object(installer, 'tools') as tools:
+                with self.assertRaises((ValueError, SystemExit)): installer.main(args)
                 tools.assert_not_called()
 
     def test_corrupt_download_never_becomes_executable(self):

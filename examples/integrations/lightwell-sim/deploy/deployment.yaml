@@ -1,0 +1,91 @@
+# SIMULATED Lightwell advisory service. Serves CSAF 2.0 VEX, a ROLIE feed and OSV 1.6 JSON built from the
+# catalog ConfigMap; every route except the provider metadata and /healthz needs the bearer token.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: lightwell-sim
+  labels:
+    app.kubernetes.io/name: lightwell-sim
+  annotations:
+    ai-sdlc.io/simulated: "SIMULATED Lightwell advisory service; not Lightwell, Red Hat or IBM."
+spec:
+  replicas: 1
+  revisionHistoryLimit: 3
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: lightwell-sim
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: lightwell-sim
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: lightwell-sim
+          image: gcr.io/distroless/python3-debian12:nonroot@sha256:7d1042ce588ab97019fe95c24ffca7bc5a82ccdac572511d5e09bda4435c89c5
+          command: ["/usr/bin/python3", "-I", "-B", "/opt/lightwell-sim/lightwell_sim.py"]
+          args:
+            - --catalog
+            - /etc/lightwell-sim/catalog.json
+            - --token-file
+            - /var/run/lightwell-sim/token
+            - --listen
+            - 0.0.0.0:8080
+          env:
+            # The Route's https:// origin: the feed and provider metadata link to it.
+            - name: LIGHTWELL_SIM_PUBLIC_URL
+              value: https://lightwell-sim.apps.example.invalid
+            - name: PYTHONDONTWRITEBYTECODE
+              value: "1"
+          ports:
+            - name: http
+              containerPort: 8080
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 20
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: code
+              mountPath: /opt/lightwell-sim
+              readOnly: true
+            - name: catalog
+              mountPath: /etc/lightwell-sim
+              readOnly: true
+            - name: token
+              mountPath: /var/run/lightwell-sim
+              readOnly: true
+      volumes:
+        - name: code
+          configMap:
+            name: lightwell-sim-code
+        - name: catalog
+          configMap:
+            name: lightwell-sim-catalog
+        - name: token
+          secret:
+            # Created from a file by deploy/create-token-secret.sh; never committed.
+            secretName: lightwell-sim-token
+            defaultMode: 0444

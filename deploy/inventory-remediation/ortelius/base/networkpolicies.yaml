@@ -1,0 +1,105 @@
+# Ortelius login is not a security boundary (the upstream JWT key is hard-coded; anonymous callers
+# can read GraphQL and write releases), so network isolation is the control:
+# - default deny in and out; DNS egress comes from the platform component;
+# - the API (8080) admits only the AI-SDLC namespaces that publish or run the trigger, and the
+#   admin rotation Job; there is no Route or Ingress (kubectl port-forward is not affected);
+# - ArangoDB (8529) admits only the API, the OSV loader and the database init Job;
+# - the loader reaches HTTPS on public addresses only (the OSV bucket); NetworkPolicy cannot filter by
+#   host name. The installer adds the cluster's own service and pod networks to the exceptions when
+#   they lie outside these private ranges.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-all
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: api-ingress
+spec:
+  podSelector:
+    matchLabels: {app: ortelius}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchExpressions:
+              - key: kubernetes.io/metadata.name
+                operator: In
+                values: [ai-sdlc-runtime, ai-sdlc-ci, ai-sdlc-vuln-intake]
+        - podSelector:
+            matchLabels: {app: ortelius-admin-rotate}
+      ports:
+        - {protocol: TCP, port: 8080}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: admin-rotate-egress-to-api
+spec:
+  podSelector:
+    matchLabels: {app: ortelius-admin-rotate}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - podSelector:
+            matchLabels: {app: ortelius}
+      ports:
+        - {protocol: TCP, port: 8080}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: arangodb-ingress
+spec:
+  podSelector:
+    matchLabels: {app: arangodb}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchExpressions:
+              - {key: app, operator: In, values: [ortelius, osvdev-job, ortelius-db-init]}
+      ports:
+        - {protocol: TCP, port: 8529}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: egress-to-arangodb
+spec:
+  podSelector:
+    matchExpressions:
+      - {key: app, operator: In, values: [ortelius, osvdev-job, ortelius-db-init]}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - podSelector:
+            matchLabels: {app: arangodb}
+      ports:
+        - {protocol: TCP, port: 8529}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: osv-loader-egress-https
+spec:
+  podSelector:
+    matchLabels: {app: osvdev-job}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 10.0.0.0/8
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+              - 100.64.0.0/10
+              - 169.254.0.0/16
+              - 127.0.0.0/8
+      ports:
+        - {protocol: TCP, port: 443}
