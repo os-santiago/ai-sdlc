@@ -154,15 +154,26 @@ var (
 
 type sourceLoader func(context.Context, string, string) (workspacebundle.Bundle, error)
 
+// prepareStop names which bounded preparation step failed, for the safe
+// diagnostic only. Every cause still stops the review the same way.
+type prepareStop struct{ step string }
+
+func (e prepareStop) Error() string { return ErrReview.Error() }
+func (e prepareStop) Unwrap() error { return ErrReview }
+
 // fetchSource is the anonymous reader used by Run; Runtime.PollOnce passes
 // the installation's reader instead.
 func fetchSource(ctx context.Context, repository, sha string) (workspacebundle.Bundle, error) {
 	return sourcefetch.Reader{}.Fetch(ctx, repository, sha)
 }
 
-// sourceError maps a source failure to its named preparation stop.
-func sourceError(err error) error {
+// sourceError maps a source failure to its named preparation stop: the
+// caller's or the fetch's bounded wait, the forge's rate limit, the
+// installation's read credential, or plain unavailability.
+func sourceError(ctx context.Context, err error) error {
 	switch {
+	case ctx.Err() != nil:
+		return prepareStop{"source-deadline"}
 	case sourcefetch.RateLimited(err):
 		return errSourceRateLimited
 	case sourcefetch.CredentialRejected(err):
@@ -170,7 +181,7 @@ func sourceError(err error) error {
 	case sourcefetch.CredentialInvalid(err):
 		return errSourceCredentialInvalid
 	}
-	return ErrReview
+	return prepareStop{"source-unavailable"}
 }
 
 // preparationStage names a failed preparation for the stop log.
@@ -182,6 +193,10 @@ func preparationStage(err error) string {
 		return "preparation-source-credential-rejected"
 	case errors.Is(err, errSourceCredentialInvalid):
 		return "preparation-source-credential-invalid"
+	}
+	var stop prepareStop
+	if errors.As(err, &stop) && stop.step != "" {
+		return "preparation-" + stop.step
 	}
 	return "preparation"
 }
@@ -197,19 +212,19 @@ func prepare(ctx context.Context, db *store.DB, policy verificationflow.PolicyLo
 	}
 	command, record, snapshot, e := verificationflow.CurrentProof(ctx, db, policy, id)
 	if e != nil {
-		return prepared{}, e
+		return prepared{}, prepareStop{"authority"}
 	}
 	raw, e := db.ReadBehaviorProof(ctx, id)
 	if e != nil {
-		return prepared{}, e
+		return prepared{}, prepareStop{"proof"}
 	}
 	var behavior verificationflow.BehaviorProof
 	if authority.DecodeStrict(raw, &behavior) != nil || !verificationflow.ValidBehaviorProof(behavior, command) {
-		return prepared{}, ErrReview
+		return prepared{}, prepareStop{"proof"}
 	}
 	source, e := fetch(ctx, command.Repository, command.SourceSHA)
 	if e != nil {
-		return prepared{}, sourceError(e)
+		return prepared{}, sourceError(ctx, e)
 	}
 	if _, e = verification.Prepare(command.Repository, command.Recipe, snapshot.Issue.Body, source, record.Delta); e != nil {
 		return prepared{}, ErrReview
@@ -266,15 +281,15 @@ func prepare(ctx context.Context, db *store.DB, policy verificationflow.PolicyLo
 	}
 	current, _, _, e := verificationflow.CurrentProof(ctx, db, policy, id)
 	if e != nil || current != command {
-		return prepared{}, ErrReview
+		return prepared{}, prepareStop{"revalidate"}
 	}
 	latest, e := loadConfiguration(ctx, load)
 	if e != nil || latest.Digest() != config.Digest() {
-		return prepared{}, ErrReview
+		return prepared{}, prepareStop{"revalidate"}
 	}
 	proof, e := db.ReadBehaviorProof(ctx, id)
 	if e != nil || !bytes.Equal(raw, proof) {
-		return prepared{}, ErrReview
+		return prepared{}, prepareStop{"revalidate"}
 	}
 	run := store.ReviewRun{ID: store.ReviewID(id, authority.Digest(raw), a.ProfileSHA256, config.Digest(), authority.Digest(assignment)), VerificationID: id, CandidateID: command.CandidateID, WorkItem: command.WorkItemID, BehaviorDigest: authority.Digest(raw), ProfileDigest: a.ProfileSHA256, ConfigurationDigest: config.Digest(), AssignmentDigest: authority.Digest(assignment), ExpiresAt: time.UnixMilli(command.ExpiresAt)}
 	return prepared{run: run, command: command, binding: podtransport.Binding{Namespace: config.Namespace, WorkerImage: config.WorkerImage, MailboxImage: config.MailboxImage, RuntimeClass: config.SandboxRuntimeClass(), Assignment: assignment, Profile: config.Profile, ADev: config.ADev}, source: sourceRaw, tree: treeDigest, config: config, items: items, changes: changes, criteria: len(a.AcceptanceCriteria)}, nil

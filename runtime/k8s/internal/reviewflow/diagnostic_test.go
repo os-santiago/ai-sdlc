@@ -19,6 +19,7 @@ import (
 func TestReviewDiagnosticStageIsBounded(t *testing.T) {
 	for err, want := range map[error]string{
 		ControllerError{Stage: "readiness"}:                         "readiness",
+		ControllerError{Stage: "readiness-deadline"}:                "readiness-deadline",
 		ControllerError{Stage: "import"}:                            "import",
 		ControllerError{Stage: "import-helper-upgrade"}:             "import-helper-upgrade",
 		ControllerError{Stage: "import-before"}:                     "import-before",
@@ -46,7 +47,13 @@ func TestReviewDiagnosticStageIsBounded(t *testing.T) {
 		ControllerError{Stage: "model-mailbox-read-helper-exit-2"}:  "model-mailbox-read-helper-exit-2",
 		ControllerError{Stage: "model-mailbox-read-sensitive"}:      "model-unknown",
 		ControllerError{Stage: "cleanup-pod-sensitive"}:             "unknown",
+		ControllerError{Stage: "preparation"}:                       "preparation",
+		ControllerError{Stage: "preparation-authority"}:             "preparation-authority",
+		ControllerError{Stage: "preparation-proof"}:                 "preparation-proof",
+		ControllerError{Stage: "preparation-revalidate"}:            "preparation-revalidate",
 		ControllerError{Stage: "preparation-source-rate-limited"}:   "preparation-source-rate-limited",
+		ControllerError{Stage: "preparation-source-unavailable"}:    "preparation-source-unavailable",
+		ControllerError{Stage: "preparation-source-deadline"}:       "preparation-source-deadline",
 		ControllerError{Stage: "preparation-sensitive"}:             "unknown",
 
 		// Mailbox read transport failures, by cause (issue #826).
@@ -110,7 +117,7 @@ func TestSourceCredentialFailuresAreNamedPreparationStops(t *testing.T) {
 	}
 	runtime := Runtime{Source: reader}
 	_, err = runtime.Source.Fetch(context.Background(), "fixture/product", strings.Repeat("a", 40))
-	stop := sourceError(err)
+	stop := sourceError(context.Background(), err)
 	if !errors.Is(stop, ErrReview) || preparationStage(stop) != "preparation-source-credential-invalid" {
 		t.Fatal("an unusable credential must stop preparation by name")
 	}
@@ -122,7 +129,7 @@ func TestSourceCredentialFailuresAreNamedPreparationStops(t *testing.T) {
 			t.Fatal(stage)
 		}
 	}
-	if sourceError(errors.New("other")) != ErrReview {
-		t.Fatal("an unclassified source failure stays a rejected preparation")
+	if stop := sourceError(context.Background(), errors.New("other")); !errors.Is(stop, ErrReview) || preparationStage(stop) != "preparation-source-unavailable" {
+		t.Fatal("an unclassified source failure must name the unavailable source")
 	}
 }

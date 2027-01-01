@@ -474,7 +474,7 @@ func runWithMailbox(ctx context.Context, db *store.DB, load PolicyLoader, id str
 	stage = "source"
 	source, e := reader.Fetch(ctx, c.Repository, c.SourceSHA)
 	if e != nil {
-		stage = sourceStage(e)
+		stage = sourceStage(ctx, e)
 		return proof, ControllerError{stage}
 	}
 	create := func(kind string, apply func(context.Context) (string, error)) error {

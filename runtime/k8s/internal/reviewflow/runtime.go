@@ -28,17 +28,27 @@ type Runtime struct {
 // VerificationMayProceed keeps independent queues moving only when review has
 // completed its work or performed no new work. Cleanup uncertainty and
 // post-claim failures stop both; review-passed already confirms cleanup. An
-// unavailable gateway or sandbox RuntimeClass stops review before any claim.
-// Only the exact stops PollOnce returns for those checks count: the bare
-// ControllerError, or the sandbox stop with the check's reason attached. A
-// stop wrapped any other way could come from a later step.
+// unavailable gateway or sandbox RuntimeClass stops review before any claim,
+// and preparation is strictly pre-claim, so a transient source flake there
+// defers the verification rather than stopping it. Only the exact stops
+// PollOnce returns for those checks count: the bare ControllerError, or the
+// sandbox stop with the check's reason attached. A stop wrapped any other way
+// could come from a later step.
 func VerificationMayProceed(state string, err error) bool {
 	if err != nil {
 		if cause, ok := podtransport.RuntimeClassStopCause(err); ok {
 			err = cause
 		}
 		diagnostic, ok := err.(ControllerError)
-		return ok && !diagnostic.CleanupPending && (diagnostic.Stage == "gateway-unavailable" || diagnostic.Stage == "gateway-profile-unfit" || diagnostic.Stage == "sandbox-runtime-class")
+		if !ok || diagnostic.CleanupPending {
+			return false
+		}
+		switch diagnostic.Stage {
+		case "gateway-unavailable", "gateway-profile-unfit", "sandbox-runtime-class",
+			"preparation-source-unavailable", "preparation-source-rate-limited", "preparation-source-deadline":
+			return true
+		}
+		return false
 	}
 	return state == "" || state == "rejected" || state == "review-passed"
 }

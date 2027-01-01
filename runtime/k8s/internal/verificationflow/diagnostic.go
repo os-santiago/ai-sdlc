@@ -71,8 +71,10 @@ func DiagnosticStage(err error) string {
 // rate limit, or repair the installation's read credential (rejected by the
 // forge, or missing, malformed or bound to another repository). A credential
 // failure never falls back to an anonymous read.
-func sourceStage(err error) string {
+func sourceStage(ctx context.Context, err error) string {
 	switch {
+	case ctx.Err() != nil:
+		return "source-deadline"
 	case sourcefetch.RateLimited(err):
 		return "source-rate-limited"
 	case sourcefetch.CredentialRejected(err):
@@ -549,7 +551,7 @@ func knownStage(stage string) bool {
 		return renewalStageBase(base)
 	}
 	switch stage {
-	case "source-rate-limited", "source-credential-rejected", "source-credential-invalid", "sandbox-runtime-class", "runs-deadline", "runs-renew", "runs-context",
+	case "source-rate-limited", "source-deadline", "source-credential-rejected", "source-credential-invalid", "sandbox-runtime-class", "runs-deadline", "runs-renew", "runs-context",
 		verificationWindowStage, string(stopDependencyKey), string(stopDependencyUnavailable), "already-satisfied-review-renew":
 		return true
 	}

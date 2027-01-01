@@ -58,6 +58,17 @@ func TestDiagnosticNamesTheFailedCreateStep(t *testing.T) {
 	}
 }
 
+func TestDiagnosticNamesTheBoundedSourceWait(t *testing.T) {
+	for _, stage := range []string{"source", "source-rate-limited", "source-deadline"} {
+		if got := DiagnosticStage(ControllerError{stage}); got != stage {
+			t.Fatalf("got %q, want %q", got, stage)
+		}
+	}
+	if DiagnosticStage(ControllerError{"source-sensitive-fixture"}) != "unknown" {
+		t.Fatal("unbounded source step")
+	}
+}
+
 // A definitive create refusal names its bounded reason (issue #1186): the
 // beta's quota refusal reads config-refused-quota, not a bare stop.
 func TestDiagnosticNamesTheCreateRefusalReason(t *testing.T) {
@@ -273,13 +284,13 @@ func TestSourceCredentialFailuresAreNamedStops(t *testing.T) {
 	}
 	runtime := Runtime{Source: reader}
 	_, err = runtime.Source.Fetch(context.Background(), "fixture/product", strings.Repeat("a", 40))
-	if got := sourceStage(err); got != "source-credential-invalid" {
+	if got := sourceStage(context.Background(), err); got != "source-credential-invalid" {
 		t.Fatal(got)
 	}
 	if strings.Contains(err.Error(), "github_pat_") {
 		t.Fatal("credential in error")
 	}
-	if sourceStage(errors.New("other")) != "source" {
+	if sourceStage(context.Background(), errors.New("other")) != "source" {
 		t.Fatal("an unclassified source failure keeps the source stage")
 	}
 	for _, stage := range []string{"source-credential-rejected", "source-credential-invalid"} {

@@ -240,6 +240,9 @@ func run(ctx context.Context, db *store.DB, policy verificationflow.PolicyLoader
 	stage = "readiness"
 	session, e := resources.WaitRunning(ctx, podUID)
 	if e != nil {
+		if podtransport.ReadinessStep(e) == "deadline" || ctx.Err() != nil {
+			return proof, ControllerError{Stage: "readiness-deadline"}
+		}
 		return proof, ControllerError{Stage: stage}
 	}
 	stage = "import"
