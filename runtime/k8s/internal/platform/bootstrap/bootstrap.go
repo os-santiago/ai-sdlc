@@ -64,7 +64,24 @@ func ValidateMode() error {
 	if release == "true" && provenance != "true" {
 		return errors.New("release requires verified provenance")
 	}
+	feedback := os.Getenv("AI_SDLC_ADMISSION_FEEDBACK")
+	if feedback != "" && feedback != "false" && feedback != "true" {
+		return errors.New("invalid admission feedback option")
+	}
+	if feedback == "true" && option != "true" {
+		return errors.New("admission feedback requires verified publication")
+	}
 	return nil
+}
+
+// AdmissionFeedbackEnabled reports whether the installation enables admission
+// feedback (AI_SDLC_ADMISSION_FEEDBACK, off by default): the admission
+// controller journals a fixed-template issue comment for a decision the
+// issue author can act on, and the release manager posts it once with the
+// publication credential. It requires publication, which holds that
+// credential.
+func AdmissionFeedbackEnabled() bool {
+	return PublicationEnabled() && os.Getenv("AI_SDLC_ADMISSION_FEEDBACK") == "true"
 }
 func ReleaseEnabled() bool { return ValidateMode() == nil && os.Getenv("AI_SDLC_RELEASE") == "true" }
 
@@ -87,6 +104,15 @@ func candidateAutonomy(p authority.Policy, supported bool) bool {
 
 // PublicationEnabled is a trusted capability ceiling, not a route or grant.
 // No installed component activates a writer merely by setting this option.
+// ExternalReviewEnabled reports whether the installation enables external
+// review repair (AI_SDLC_EXTERNAL_REVIEW, set only when the installer renders
+// an enabled external review policy). It requires verification, independent
+// review, publication and merge.
+func ExternalReviewEnabled() bool {
+	return MergeEnabled() && PublicationEnabled() && os.Getenv("AI_SDLC_RUNTIME_MODE") == "verification" &&
+		os.Getenv("AI_SDLC_INDEPENDENT_REVIEW") == "true" && os.Getenv("AI_SDLC_EXTERNAL_REVIEW") == "true"
+}
+
 func PublicationEnabled() bool {
 	return ValidateMode() == nil && os.Getenv("AI_SDLC_PUBLICATION") == "true"
 }
@@ -164,6 +190,9 @@ func (c *Component) Authority() (authority.Policy, authority.Identity, error) {
 	// load, so delivery scope always follows the current reviewed policy.
 	if p.ProjectSHA256 != "" {
 		manifest, err := project.Load(ProjectManifestPath(), p)
+		if errors.Is(err, project.ErrManifestNotCanonical) {
+			return authority.Policy{}, authority.Identity{}, errors.New("project manifest is not in canonical form; reinstall it with the installer")
+		}
 		if err != nil {
 			return authority.Policy{}, authority.Identity{}, errors.New("project manifest does not match the installed policy")
 		}
@@ -186,7 +215,7 @@ func (c *Component) Authority() (authority.Policy, authority.Identity, error) {
 			return authority.Policy{}, authority.Identity{}, errors.New("candidate authority ceiling does not match installed capabilities")
 		}
 		for _, grant := range p.Grants {
-			if grant.Operation != "admit-issue" && grant.Operation != "plan-admission" && grant.Operation != "execute-work" && !(os.Getenv("AI_SDLC_RUNTIME_MODE") == "verification" && grant.Operation == "verify-artifact") && !(os.Getenv("AI_SDLC_RUNTIME_MODE") == "verification" && os.Getenv("AI_SDLC_INDEPENDENT_REVIEW") == "true" && (grant.Operation == "repair-candidate" || grant.Operation == "stop-rejected-work")) && !(PublicationEnabled() && grant.Operation == "publish-candidate") && !(MergeEnabled() && grant.Operation == "merge-publication") {
+			if grant.Operation != "admit-issue" && grant.Operation != "plan-admission" && grant.Operation != "execute-work" && !(os.Getenv("AI_SDLC_RUNTIME_MODE") == "verification" && grant.Operation == "verify-artifact") && !(os.Getenv("AI_SDLC_RUNTIME_MODE") == "verification" && os.Getenv("AI_SDLC_INDEPENDENT_REVIEW") == "true" && (grant.Operation == "repair-candidate" || grant.Operation == "stop-rejected-work")) && !(PublicationEnabled() && grant.Operation == "publish-candidate") && !(MergeEnabled() && grant.Operation == "merge-publication") && !(ExternalReviewEnabled() && grant.Operation == "repair-external-review") {
 				return authority.Policy{}, authority.Identity{}, errors.New("candidate mode denies downstream authority")
 			}
 		}
@@ -225,6 +254,44 @@ func (c *Component) Ready(ctx context.Context) error {
 func IntakeEnabled() bool {
 	m := os.Getenv("AI_SDLC_RUNTIME_MODE")
 	return m == "shadow" || m == "candidate" || m == "verification"
+}
+
+// SignedOperations lists, once, the signed component operations the installed
+// capability flags enable. The relay requires exactly one route for each and
+// the runtime boundary admits exactly POST /internal/<operation> for each, so
+// an operation enabled for delivery can never stay closed at its receiver's
+// boundary. It is empty when the mode is invalid or delivers nothing; every
+// inbox still authenticates each message.
+func SignedOperations() []string {
+	if ValidateMode() != nil || !IntakeEnabled() {
+		return nil
+	}
+	operations := []string{"admit-issue", "plan-admission"}
+	if CandidateEnabled() {
+		operations = append(operations, "execute-work")
+	}
+	if os.Getenv("AI_SDLC_RUNTIME_MODE") == "verification" {
+		operations = append(operations, "verify-artifact")
+		if os.Getenv("AI_SDLC_INDEPENDENT_REVIEW") == "true" {
+			operations = append(operations, "repair-candidate", "stop-rejected-work")
+		}
+	}
+	if PublicationEnabled() {
+		operations = append(operations, "publish-candidate")
+	}
+	if ExternalReviewEnabled() {
+		operations = append(operations, "repair-external-review")
+	}
+	if BuildEnabled() {
+		operations = append(operations, "build-merged")
+	}
+	if ProvenanceEnabled() {
+		operations = append(operations, "verify-built")
+	}
+	if ReleaseEnabled() {
+		operations = append(operations, "promote-artifact", "deploy-release", "record-deployment", "record-production")
+	}
+	return operations
 }
 
 // CandidateEnabled includes the explicitly enabled independent verification stage.

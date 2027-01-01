@@ -1,0 +1,313 @@
+{
+  "version": "ai-sdlc.context-pack/v2",
+  "files": [
+    {
+      "path": "rest-heroes/src/main/java/io/quarkus/sample/superheroes/hero/Hero.java",
+      "reason": "counterpart",
+      "bytes": 116,
+      "content": "package io.quarkus.sample.superheroes.hero;\n\npublic class Hero {\n  private String name;\n  private String picture;\n}\n"
+    },
+    {
+      "path": "rest-villains/src/main/java/io/quarkus/sample/superheroes/villain/Villain.java",
+      "reason": "analog",
+      "bytes": 237,
+      "content": "package io.quarkus.sample.superheroes.villain;\n\npublic class Villain {\n  private String name;\n  @Size(max = 2048)\n  @Pattern(regexp = \"^https?://.+\", message = \"picture must be an absolute http or https URL\")\n  private String picture;\n}\n"
+    },
+    {
+      "path": "rest-villains/src/test/java/io/quarkus/sample/superheroes/villain/rest/VillainPictureValidationTests.java",
+      "reason": "analog",
+      "bytes": 181,
+      "content": "class VillainPictureValidationTests {\n  void rejectsJavascriptPicture() {}\n  void rejectsDataPicture() {}\n  void rejectsSchemeRelativePicture() {}\n  void acceptsHttpsPicture() {}\n}\n"
+    },
+    {
+      "path": "rest-heroes/src/main/java/io/quarkus/sample/superheroes/hero/rest/HeroResource.java",
+      "reason": "counterpart",
+      "bytes": 130,
+      "content": "package io.quarkus.sample.superheroes.hero.rest;\n\nclass HeroResource {\n  Response createHero(@Valid Hero hero) { return null; }\n}\n"
+    },
+    {
+      "path": "rest-villains/src/main/java/io/quarkus/sample/superheroes/villain/rest/VillainResource.java",
+      "reason": "analog",
+      "bytes": 145,
+      "content": "package io.quarkus.sample.superheroes.villain.rest;\n\nclass VillainResource {\n  Response createVillain(@Valid Villain villain) { return null; }\n}\n"
+    },
+    {
+      "path": "rest-heroes/src/test/java/io/quarkus/sample/superheroes/hero/HeroTests.java",
+      "reason": "test",
+      "bytes": 19,
+      "content": "class HeroTests {}\n"
+    },
+    {
+      "path": "rest-villains/src/test/java/io/quarkus/sample/superheroes/villain/VillainTests.java",
+      "reason": "test",
+      "bytes": 22,
+      "content": "class VillainTests {}\n"
+    },
+    {
+      "path": "rest-heroes/src/test/java/io/quarkus/sample/superheroes/hero/rest/HeroResourceTests.java",
+      "reason": "test",
+      "bytes": 57,
+      "content": "class HeroResourceTests {\n  void shouldCreateHero() {}\n}\n"
+    }
+  ],
+  "modules": [
+    {
+      "path": "rest-heroes",
+      "build": "rest-heroes/pom.xml",
+      "roots": [
+        "rest-heroes/src/main/java",
+        "rest-heroes/src/main/resources",
+        "rest-heroes/src/test/java"
+      ],
+      "dirs": [
+        {
+          "path": "rest-heroes",
+          "files": [
+            {
+              "name": "README.md",
+              "bytes": 8
+            },
+            {
+              "name": "pom.xml",
+              "bytes": 11
+            }
+          ]
+        },
+        {
+          "path": "rest-heroes/src/main/java/io/quarkus/sample/superheroes/hero",
+          "files": [
+            {
+              "name": "Hero.java",
+              "bytes": 116
+            }
+          ]
+        },
+        {
+          "path": "rest-heroes/src/main/java/io/quarkus/sample/superheroes/hero/mapping",
+          "files": [
+            {
+              "name": "HeroMapper.java",
+              "bytes": 77
+            }
+          ]
+        },
+        {
+          "path": "rest-heroes/src/main/java/io/quarkus/sample/superheroes/hero/rest",
+          "files": [
+            {
+              "name": "HeroResource.java",
+              "bytes": 130
+            }
+          ]
+        },
+        {
+          "path": "rest-heroes/src/main/java/io/quarkus/sample/superheroes/hero/service",
+          "files": [
+            {
+              "name": "HeroService.java",
+              "bytes": 74
+            }
+          ]
+        },
+        {
+          "path": "rest-heroes/src/main/resources",
+          "files": [
+            {
+              "name": "application.properties",
+              "bytes": 23
+            }
+          ]
+        },
+        {
+          "path": "rest-heroes/src/main/resources/openapi",
+          "files": [
+            {
+              "name": "openapi.yml",
+              "bytes": 15
+            }
+          ]
+        },
+        {
+          "path": "rest-heroes/src/test/java/io/quarkus/sample/superheroes/hero",
+          "files": [
+            {
+              "name": "HeroTests.java",
+              "bytes": 19
+            }
+          ]
+        },
+        {
+          "path": "rest-heroes/src/test/java/io/quarkus/sample/superheroes/hero/rest",
+          "files": [
+            {
+              "name": "HeroResourceTests.java",
+              "bytes": 57
+            }
+          ]
+        }
+      ],
+      "moreFiles": 2
+    },
+    {
+      "path": "rest-villains",
+      "build": "rest-villains/pom.xml",
+      "roots": [
+        "rest-villains/src/main/java",
+        "rest-villains/src/main/resources",
+        "rest-villains/src/test/java"
+      ],
+      "dirs": [
+        {
+          "path": "rest-villains",
+          "files": [
+            {
+              "name": "pom.xml",
+              "bytes": 11
+            }
+          ]
+        },
+        {
+          "path": "rest-villains/src/main/java/io/quarkus/sample/superheroes/villain",
+          "files": [
+            {
+              "name": "Villain.java",
+              "bytes": 237
+            }
+          ]
+        },
+        {
+          "path": "rest-villains/src/main/java/io/quarkus/sample/superheroes/villain/mapping",
+          "files": [
+            {
+              "name": "VillainMapper.java",
+              "bytes": 83
+            }
+          ]
+        },
+        {
+          "path": "rest-villains/src/main/java/io/quarkus/sample/superheroes/villain/rest",
+          "files": [
+            {
+              "name": "VillainResource.java",
+              "bytes": 145
+            }
+          ]
+        },
+        {
+          "path": "rest-villains/src/main/java/io/quarkus/sample/superheroes/villain/service",
+          "files": [
+            {
+              "name": "VillainService.java",
+              "bytes": 80
+            }
+          ]
+        },
+        {
+          "path": "rest-villains/src/main/resources",
+          "files": [
+            {
+              "name": "application.properties",
+              "bytes": 23
+            },
+            {
+              "name": "villain-extra.txt",
+              "bytes": 6
+            }
+          ]
+        },
+        {
+          "path": "rest-villains/src/main/resources/openapi",
+          "files": [
+            {
+              "name": "openapi.yml",
+              "bytes": 46
+            }
+          ]
+        },
+        {
+          "path": "rest-villains/src/test/java/io/quarkus/sample/superheroes/villain",
+          "files": [
+            {
+              "name": "VillainTests.java",
+              "bytes": 22
+            }
+          ]
+        },
+        {
+          "path": "rest-villains/src/test/java/io/quarkus/sample/superheroes/villain/rest",
+          "files": [
+            {
+              "name": "VillainPictureValidationTests.java",
+              "bytes": 181
+            },
+            {
+              "name": "VillainResourceTests.java",
+              "bytes": 63
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "analogs": [
+    {
+      "target": "rest-heroes/src/main/java/io/quarkus/sample/superheroes/hero/Hero.java",
+      "reference": "rest-villains/src/main/java/io/quarkus/sample/superheroes/villain/Villain.java"
+    },
+    {
+      "target": "rest-heroes/src/main/java/io/quarkus/sample/superheroes/hero/rest/HeroResource.java",
+      "reference": "rest-villains/src/main/java/io/quarkus/sample/superheroes/villain/rest/VillainResource.java"
+    },
+    {
+      "target": "rest-heroes/src/test/java/io/quarkus/sample/superheroes/hero/HeroTests.java",
+      "reference": "rest-villains/src/test/java/io/quarkus/sample/superheroes/villain/VillainTests.java"
+    },
+    {
+      "target": "rest-heroes/src/test/java/io/quarkus/sample/superheroes/hero/rest/HeroResourceTests.java",
+      "reference": "rest-villains/src/test/java/io/quarkus/sample/superheroes/villain/rest/VillainResourceTests.java"
+    },
+    {
+      "target": "rest-heroes/pom.xml",
+      "reference": "rest-villains/pom.xml"
+    },
+    {
+      "target": "rest-heroes/src/main/java/io/quarkus/sample/superheroes/hero/mapping/HeroMapper.java",
+      "reference": "rest-villains/src/main/java/io/quarkus/sample/superheroes/villain/mapping/VillainMapper.java"
+    },
+    {
+      "target": "rest-heroes/src/main/java/io/quarkus/sample/superheroes/hero/service/HeroService.java",
+      "reference": "rest-villains/src/main/java/io/quarkus/sample/superheroes/villain/service/VillainService.java"
+    },
+    {
+      "target": "rest-heroes/src/main/resources/application.properties",
+      "reference": "rest-villains/src/main/resources/application.properties"
+    },
+    {
+      "target": "rest-heroes/src/main/resources/openapi/openapi.yml",
+      "reference": "rest-villains/src/main/resources/openapi/openapi.yml"
+    }
+  ],
+  "layout": [
+    {
+      "path": ".",
+      "build": "pom.xml"
+    },
+    {
+      "path": "docs",
+      "build": "docs/pom.xml"
+    },
+    {
+      "path": "rest-fights",
+      "build": "rest-fights/pom.xml"
+    },
+    {
+      "path": "ui-super-heroes",
+      "build": "ui-super-heroes/pom.xml"
+    },
+    {
+      "path": "ui-super-heroes/src/main/webui",
+      "build": "ui-super-heroes/src/main/webui/package.json"
+    }
+  ],
+  "direction": "directed"
+}

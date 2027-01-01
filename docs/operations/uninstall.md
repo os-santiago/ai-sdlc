@@ -1,14 +1,16 @@
 # Uninstall owned runtime resources
 
-`./install.sh uninstall` removes only the resources this installer created and
+`./install.sh uninstall-runtime` removes only the resources this installer created and
 retains durable data and recovery metadata by default. It never deletes the
 recorded kind/Konflux cluster, the `ai-sdlc-runtime` namespace, unrelated
 resources, imported or generated credentials, or the Helm release history.
+To remove the whole installer-owned kind cluster and its local state instead,
+use `./install.sh uninstall` (docs/quickstart.md#uninstall).
 
 ```bash
-./install.sh uninstall --cluster ai-sdlc            # read-only plan; changes nothing
-./install.sh uninstall --cluster ai-sdlc --apply    # perform the planned removal
-./install.sh uninstall --cluster ai-sdlc --apply \
+./install.sh uninstall-runtime --cluster ai-sdlc            # read-only plan; changes nothing
+./install.sh uninstall-runtime --cluster ai-sdlc --apply    # perform the planned removal
+./install.sh uninstall-runtime --cluster ai-sdlc --apply \
     --delete-data data-ai-sdlc-postgres-0           # also purge the named owned claim
 ```
 

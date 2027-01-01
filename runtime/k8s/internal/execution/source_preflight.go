@@ -15,8 +15,11 @@ type revokedSourceAuthority struct{}
 func (revokedSourceAuthority) Error() string { return "queued source authority revoked" }
 func (revokedSourceAuthority) Unwrap() error { return ControllerError{"source-preflight-authority"} }
 
-// Retire only conclusively invalid authority. Observation failures and source
-// outages retain the original queue lifetime; no failed claim is reopened.
+// Retire only conclusively invalid authority. Observation failures,
+// unchanged issue evidence behind a stale repository watermark
+// (ErrSnapshotStale: intake scans are failing) and source outages retain the
+// original queue lifetime; no failed claim is reopened. A single issue's old
+// observation while scans are healthy is not ErrSnapshotStale and retires.
 func acquireQueuedSource(ctx context.Context, db *store.DB, load PreparationLoader, id string, fetch sourceLoader) (acquiredSource, error) {
 	source, e := preflightSource(ctx, db, load, id, fetch)
 	var revoked revokedSourceAuthority
@@ -31,7 +34,26 @@ func preflightReadinessError(ctx context.Context, err error) error {
 	if ctx.Err() != nil || errors.Is(err, store.ErrObservationUnavailable) {
 		return ControllerError{"source-preflight-authority"}
 	}
+	// Unchanged evidence behind a stale repository watermark authorizes
+	// nothing, but the next complete scan refreshes it: retiring the request
+	// would leave the
+	// issue's eligible, planned revision without work until an operator
+	// re-labels it (#1286). The request stays queued until it is claimed or
+	// expires.
+	if errors.Is(err, ErrSnapshotStale) {
+		return ControllerError{"source-preflight-snapshot-stale"}
+	}
 	return revokedSourceAuthority{}
+}
+
+// RetainQueued reports whether a refused Claim leaves the queued request for
+// a later attempt instead of retiring it: the refusal was only
+// repository-wide stale (failing intake scans) or unobservable issue
+// evidence, not a changed or revoked authorization. Because NextExecution is
+// a global FIFO, a per-issue stale observation is deliberately not retained:
+// it would hold the queue head until its expiry.
+func RetainQueued(err error) bool {
+	return errors.Is(err, ErrSnapshotStale) || errors.Is(err, store.ErrObservationUnavailable)
 }
 
 type acquiredSource struct {

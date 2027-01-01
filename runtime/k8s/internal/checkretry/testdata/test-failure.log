@@ -1,0 +1,12 @@
+2026-12-16T18:01:58.4410021Z ##[group]Run ./mvnw -B verify
+2026-12-16T18:02:09.9001234Z [INFO] Running io.quarkus.sample.superheroes.villain.VillainResourceTest
+2026-12-16T18:02:11.0123456Z 2026-12-16 18:02:11,012 INFO  [tc.testcontainers/ryuk:0.14.0] (build-7) Pulling docker image: testcontainers/ryuk:0.14.0. Please be patient; this may take some time but only needs to be done once.
+2026-12-16T18:02:14.0000000Z 2026-12-16 18:02:14,000 INFO  [tc.testcontainers/ryuk:0.14.0] (build-7) Container testcontainers/ryuk:0.14.0 started in PT2.1S
+2026-12-16T18:02:40.3000000Z [ERROR] Tests run: 12, Failures: 1, Errors: 0, Skipped: 0, Time elapsed: 30.4 s <<< FAILURE! -- in io.quarkus.sample.superheroes.villain.VillainResourceTest
+2026-12-16T18:02:40.3100000Z [ERROR] io.quarkus.sample.superheroes.villain.VillainResourceTest.shouldGetRandomVillain -- Time elapsed: 0.21 s <<< FAILURE!
+2026-12-16T18:02:40.3200000Z java.lang.AssertionError: 1 expectation failed.
+2026-12-16T18:02:40.3300000Z Expected status code <200> but was <429>.
+2026-12-16T18:02:40.3400000Z [ERROR] Failures:
+2026-12-16T18:02:40.3500000Z [ERROR]   VillainResourceTest.shouldGetRandomVillain:88 1 expectation failed. Too many requests are rejected with status 429 by the fight limiter
+2026-12-16T18:02:48.0000000Z [INFO] BUILD FAILURE
+2026-12-16T18:02:48.0100000Z ##[error]Process completed with exit code 1.

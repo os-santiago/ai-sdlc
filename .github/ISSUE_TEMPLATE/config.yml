@@ -1,0 +1,11 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Report a security vulnerability
+    url: https://github.com/os-santiago/ai-sdlc/security/advisories/new
+    about: Report vulnerabilities privately, never in a public issue. See SECURITY.md for the scope and what never to share.
+  - name: Security policy (SECURITY.md)
+    url: https://github.com/os-santiago/ai-sdlc/blob/main/SECURITY.md
+    about: The private disclosure path, the supported scope for the beta and what testers must never share.
+  - name: Beta testing guide
+    url: https://github.com/os-santiago/ai-sdlc/blob/main/docs/beta-testing.md
+    about: Install, first issue, outcomes, known limitations and how to report results.

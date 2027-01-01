@@ -1,0 +1,19 @@
+---
+# The production baseline of the delivery demo: the delivery registry, the
+# runtime base image, and each module with its PostgreSQL in the production
+# namespace, bootstrapped from ai-sdlc-maven-image builds of the source
+# repository (docs/operations/production-delivery.md). Needs a cluster
+# installed with --tekton-ci (the pipeline) and podman on this host. There is
+# no preview mode: --check is refused.
+- name: Reconcile the production delivery baseline
+  hosts: localhost
+  gather_facts: false
+  pre_tasks:
+    - name: Refuse check mode
+      ansible.builtin.assert:
+        that: not ansible_check_mode
+        fail_msg: production.yml has no preview mode; it builds images and writes the production node.
+        quiet: true
+  roles:
+    - common
+    - production

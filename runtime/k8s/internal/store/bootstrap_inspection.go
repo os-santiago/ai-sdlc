@@ -14,19 +14,20 @@ var ErrBootstrapInspection = errors.New("initial installation requires an empty,
 // This is deliberately a closed inventory. Adding a durable aggregate requires
 // reviewing bootstrap exclusion; unknown tables must never be silently ignored.
 var bootstrapTables = []string{
-	"admission_heads", "admissions", "attempts", "authorized_inbox", "authorized_nonces", "authorized_outbox",
+	"admission_feedback", "admission_heads", "admissions", "attempts", "authorized_inbox", "authorized_nonces", "authorized_outbox",
 	"build_cleanups", "build_contexts", "build_effects", "build_handoffs", "build_observations", "build_plans", "build_requests", "build_slots", "built_records",
-	"completion_handoffs",
+	"completion_handoffs", "delivery_approvals", "delivery_drill_uses", "delivery_drills", "delivery_effects", "delivery_quarantine_clears", "delivery_runs", "dependency_dispositions",
 	"deployment_browser_cleanups", "deployment_browser_evidence", "deployment_browser_intents", "deployment_browser_pods", "deployment_browser_sends",
-	"deployment_handoffs", "deployment_health", "deployment_intents", "deployment_receipts", "deployment_requests", "deployment_sends",
-	"execution_candidates", "execution_effects", "execution_failures", "execution_lifecycles", "execution_models", "execution_repairs", "execution_requests",
-	"intake_cursors", "intake_heads", "intake_observations", "intake_revisions",
-	"managed_component_roles", "merge_effects", "merge_requests", "merged_records", "model_allocations", "model_budgets", "model_calls",
+	"deployment_handoffs", "deployment_health", "deployment_intents", "deployment_receipts", "deployment_requests", "deployment_sends", "disposition_feedback",
+	"execution_candidates", "execution_effects", "execution_engine_metrics", "execution_failures", "execution_lifecycles", "execution_models", "execution_repairs", "execution_requests",
+	"external_repair_executions", "external_repair_model_budgets", "external_review_replies", "external_review_rounds",
+	"intake_backoff_resets", "intake_cursors", "intake_heads", "intake_lane_holds", "intake_observations", "intake_revisions",
+	"managed_component_roles", "merge_effects", "merge_requests", "merge_strandings", "merged_records", "model_allocations", "model_budgets", "model_calls",
 	"outbox", "planning_heads", "plans", "production_handoffs", "production_records", "promotion_handoffs", "promotion_records", "promotion_requests", "provenance_handoffs", "provenance_records", "provenance_requests",
-	"publication_effects", "publication_handoffs", "publication_requests", "published_records", "release_gates",
-	"repair_model_budgets", "review_effects", "review_feedback", "review_model_calls", "review_repair_handoffs", "review_repair_stops", "review_runs", "schema_migrations",
-	"terminal_intents", "terminal_receipts", "terminal_requests", "terminal_sends",
-	"verification_effects", "verification_handoffs", "verification_requests", "work_items",
+	"publication_effects", "publication_handoffs", "publication_requests", "published_records", "readiness_feedback", "release_gates",
+	"repair_model_budgets", "repository_allowlist_revisions", "repository_connect_plans", "repository_connections", "repository_home_plans", "repository_home_revisions", "repository_readiness", "review_effects", "review_feedback", "review_findings", "review_model_calls", "review_repair_handoffs", "review_repair_stops", "review_runs", "schema_migrations", "stop_feedback",
+	"terminal_intents", "terminal_receipts", "terminal_requests", "terminal_sends", "tool_calls",
+	"verification_effects", "verification_failures", "verification_handoffs", "verification_refusals", "verification_repair_feedback", "verification_repair_handoffs", "verification_repair_stops", "verification_requests", "verification_stops", "work_items",
 }
 
 // InspectEmptyBootstrap observes one snapshot without changing schema, roles or

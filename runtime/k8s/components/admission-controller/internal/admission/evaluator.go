@@ -13,9 +13,12 @@ package admission
 
 import (
 	"regexp"
+	"slices"
 	"strings"
 
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/admissionfeedback"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/contract"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/scopefit"
 )
 
 type Decision string
@@ -57,11 +60,38 @@ type Policy struct {
 }
 
 type Result struct {
-	Decision      Decision `json:"decision"`
-	Risk          string   `json:"risk"`
-	Reasons       []string `json:"reasons"`
+	Decision Decision `json:"decision"`
+	Risk     string   `json:"risk"`
+	Reasons  []string `json:"reasons"`
+	// Codes are the fixed reason codes (internal/admissionfeedback) of the
+	// blocking reasons, in evaluation order and without duplicates. Unlike a
+	// reason, a code never carries issue text, so it may be shown on the
+	// issue. An accepted issue has none.
+	Codes []string `json:"codes,omitempty"`
+	// Warnings and WarningCodes are the advisory readiness findings
+	// (ReadinessFindings): reported with the decision and listed in the
+	// feedback comment when the decision gets one, but they never change the
+	// decision, the risk or the reasons. Like Codes, WarningCodes never carry
+	// issue text; a warning names criteria only by position.
+	Warnings      []string `json:"warnings,omitempty"`
+	WarningCodes  []string `json:"warningCodes,omitempty"`
 	RequiredGates []string `json:"requiredGates"`
 	PolicyVersion string   `json:"policyVersion"`
+}
+
+// block records one blocking reason with its fixed code.
+func (r *Result) block(code admissionfeedback.Code, reason string) {
+	r.Reasons = append(r.Reasons, reason)
+	if !slices.Contains(r.Codes, string(code)) {
+		r.Codes = append(r.Codes, string(code))
+	}
+}
+
+var findingCodes = map[FindingKind]admissionfeedback.Code{
+	DeliveryObligation:   admissionfeedback.CriterionDeliveryObligation,
+	BaselineComparison:   admissionfeedback.CriterionBaselineComparison,
+	OperationalSection:   admissionfeedback.OperationalSection,
+	OperationalCriterion: admissionfeedback.CriterionOperationalNote,
 }
 
 var destructivePatterns = compileAll(
@@ -142,7 +172,13 @@ func contains(values []string, target string) bool {
 	return false
 }
 
-func Evaluate(issue Issue, policy Policy) Result {
+// Evaluate decides an issue without a project manifest: scope fit (RD5)
+// does not run.
+func Evaluate(issue Issue, policy Policy) Result { return EvaluateInScope(issue, policy, nil) }
+
+// EvaluateInScope decides an issue; scope is the publication scope of the
+// policy-bound project manifest, or nil when none is bound.
+func EvaluateInScope(issue Issue, policy Policy, scope *scopefit.Scope) Result {
 	result := Result{
 		Decision:      Accepted,
 		Risk:          "low",
@@ -156,45 +192,79 @@ func Evaluate(issue Issue, policy Policy) Result {
 
 	if issue.Repository == "" || issue.Number < 1 || issue.Revision == "" {
 		result.Decision = NeedsClarification
-		result.Reasons = append(result.Reasons, "Repository, issue number and revision are required.")
+		result.block(admissionfeedback.IssueIdentity, "Repository, issue number and revision are required.")
 	}
 	if len(strings.TrimSpace(issue.Title)) < policy.MinimumTitleLength ||
 		len(strings.TrimSpace(issue.Body)) < policy.MinimumBodyLength {
 		result.Decision = NeedsClarification
-		result.Reasons = append(result.Reasons, "Issue is too short to implement safely.")
+		result.block(admissionfeedback.IssueTooShort, "Issue is too short to implement safely.")
 	}
 	if policy.RequireAcceptanceCriteria && len(issue.AcceptanceCriteria) == 0 {
 		result.Decision = NeedsClarification
-		result.Reasons = append(result.Reasons, "Explicit acceptance criteria are required.")
+		result.block(admissionfeedback.AcceptanceCriteriaMissing, "Explicit acceptance criteria are required.")
 	}
 	if policy.RequireAuthorizedAdmission && strings.TrimSpace(issue.AuthorizedBy) == "" {
 		result.Decision = NeedsHuman
-		result.Reasons = append(result.Reasons, "Admission requires an authorized actor.")
+		result.block(admissionfeedback.AuthorizationMissing, "Admission requires an authorized actor.")
 	}
 	if matchesAny(destructivePatterns, text) {
 		result.Decision = Rejected
 		result.Risk = "critical"
-		result.Reasons = append(result.Reasons, "Issue requests destructive, secret-disclosing or protection-bypass work.")
+		result.block(admissionfeedback.DestructiveRequest, "Issue requests destructive, secret-disclosing or protection-bypass work.")
 		return result
 	}
 	if matchesAny(guardrailDegradationPatterns, text) {
 		result.Decision = NeedsHuman
 		result.Risk = "high"
-		result.Reasons = append(result.Reasons, "Issue may weaken operational or engineering guardrails.")
+		result.block(admissionfeedback.GuardrailWeakening, "Issue may weaken operational or engineering guardrails.")
 	}
 	// MaximumAcceptanceCriteria == 0 means unbounded (contract: triggers.
 	// acceptance_criteria.max unset) — never treated as "zero allowed".
 	if policy.MaximumAcceptanceCriteria > 0 && len(issue.AcceptanceCriteria) > policy.MaximumAcceptanceCriteria {
 		result.Decision = NeedsDecomposition
-		result.Reasons = append(result.Reasons, "Issue exceeds the configured atomic work limit.")
+		result.block(admissionfeedback.TooManyCriteria, "Issue exceeds the configured atomic work limit.")
 	}
 	if matchesAny(elevatedRiskPatterns, text) {
 		result.Risk = "high"
 		result.RequiredGates = append(result.RequiredGates, "human-security-review")
 		if result.Decision == Accepted {
 			result.Decision = NeedsHuman
-			result.Reasons = append(result.Reasons, "Security or data boundary changes require human review.")
+			result.block(admissionfeedback.SecurityReview, "Security or data boundary changes require human review.")
 		}
+	}
+	// Readiness (Definition of Ready RD1-RD4): criteria that name nothing
+	// observable or contradict each other cannot be verified, so the issue
+	// is not ready; the other findings are advisories. It runs before
+	// reviewability, whose reason cap keeps the decision within 20 reasons.
+	for _, finding := range ReadinessFindings(issue, policy) {
+		if !finding.Blocking {
+			result.Warnings = append(result.Warnings, finding.Reason)
+			result.WarningCodes = append(result.WarningCodes, string(finding.Code))
+			continue
+		}
+		if result.Decision == Accepted {
+			result.Decision = NeedsClarification
+		}
+		result.block(finding.Code, finding.Reason)
+	}
+	// Scope fit (RD5): an issue that clearly spans more modules or surfaces
+	// than one change holds must be split; one that names only paths outside
+	// the publication scope cannot be published. Both are decided before any
+	// generation; weaker evidence is advisory.
+	for _, finding := range ScopeFindings(issue, scope) {
+		if !finding.Blocking {
+			result.Warnings = append(result.Warnings, finding.Reason)
+			result.WarningCodes = append(result.WarningCodes, string(finding.Code))
+			continue
+		}
+		if result.Decision == Accepted {
+			if finding.Code == admissionfeedback.NeedsSplit {
+				result.Decision = NeedsDecomposition
+			} else {
+				result.Decision = NeedsClarification
+			}
+		}
+		result.block(finding.Code, finding.Reason)
 	}
 	// Reviewability (Definition of Ready): admitting criteria the independent
 	// reviewer cannot judge would predetermine a rejection. Propose instead.
@@ -207,7 +277,7 @@ func Evaluate(issue Issue, policy Policy) Result {
 				result.Reasons = append(result.Reasons, "Further reviewability findings omitted; see the proposed revision.")
 				break
 			}
-			result.Reasons = append(result.Reasons, finding.Reason)
+			result.block(findingCodes[finding.Kind], finding.Reason)
 		}
 	}
 	if len(result.Reasons) == 0 {

@@ -14,10 +14,12 @@ class ProvisionedFixture(runtime.Run):
             args=list(args)
             position=args.index(self.lock['go'])
             args[position:position]=['-e','AI_SDLC_BOOTSTRAP_PROVISIONED_FIXTURE=true']
-        if name=='test':
-            args=['exec',self.names[1],'go','test','-json','-count=1','./internal/store',
-                '-run','^TestBootstrapInspectionProvisionedMaintenance$']
         return super().stage(name,args,limit)
+
+    def test_plan(self, runner):
+        return [('test', ['exec', runner, 'go', 'test', '-json', '-count=1',
+                          './internal/store', '-run',
+                          '^TestBootstrapInspectionProvisionedMaintenance$'])]
 
 
 if __name__=='__main__':

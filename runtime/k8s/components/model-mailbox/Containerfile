@@ -1,5 +1,5 @@
 # Hidden offline transport prerequisite; no provider or control-plane client.
-FROM docker.io/library/golang@sha256:ea30e25680a5470bac02b08bb0e0a735fb75bd0ab7d431b9b95ee0abef362586 AS build
+FROM docker.io/library/golang:1.27.5@sha256:3e9fdd830830e9c6005d172aefd8a14aa1fd193c9975c6cb244b7810173f6d1a AS build
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
@@ -10,7 +10,7 @@ RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/model-mailbox ./co
     && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/executor-control ./components/model-mailbox/executor-cmd \
     && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/executor-render ./components/model-mailbox/render-cmd \
     && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/repository-tests ./components/model-mailbox/tests-cmd
-FROM gcr.io/distroless/static-debian12:nonroot
+FROM gcr.io/distroless/static-debian12:nonroot@sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab
 COPY --from=build /out/model-mailbox /model-mailbox
 COPY --from=build /out/workspace-transfer /workspace-transfer
 COPY --from=build /out/executor-control /executor-control

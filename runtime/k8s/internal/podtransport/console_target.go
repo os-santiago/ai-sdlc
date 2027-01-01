@@ -84,8 +84,8 @@ func (c *ConsoleDeployment) request(ctx context.Context, method, path string, bo
 	if method == http.MethodPatch {
 		req.Header.Set("Content-Type", "application/json-patch+json")
 	}
-	if c.client.config.BearerToken != "" {
-		req.Header.Set("Authorization", "Bearer "+c.client.config.BearerToken)
+	if token := c.client.bearer(); token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
 	}
 	res, e := c.client.http.Do(req)
 	if e != nil {

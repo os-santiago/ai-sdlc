@@ -1,0 +1,22 @@
+{
+  "apiVersion": "ai-sdlc.io/evaluation/v1",
+  "kind": "Evaluation",
+  "runId": "20261201a",
+  "release": {
+    "revision": "0000000000000000000000000000000000000000",
+    "imagesLock": "images/images.lock.json"
+  },
+  "owner": "os-santiago",
+  "corpus": {"version": "v1", "roles": ["go", "python", "java"]},
+  "model": {
+    "upstream": "model-upstream.json",
+    "credentialFile": "model-credential",
+    "cell": "hosted-api"
+  },
+  "cluster": {"name": "ai-sdlc-eval-a", "provider": "podman", "workers": 2},
+  "run": {"attempts": 2, "timeoutMinutes": 15, "settleMinutes": 5},
+  "install": {
+    "flags": {"generation-seconds": 900, "generation-steps": 32, "timeout": "25m"}
+  },
+  "output": "eval-20261201a"
+}

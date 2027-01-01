@@ -1,0 +1,17 @@
+{
+ "schema": "ai-sdlc.vulnerability-intake-policy/v1",
+ "dependencyTrigger": {
+  "enabled": true,
+  "minSeverity": "medium",
+  "ecosystems": ["maven"],
+  "allowedSources": ["lightwell/csaf-vex"]
+ },
+ "platformUpgrade": {
+  "enabled": true
+ },
+ "advisedOverride": {
+  "enabled": true,
+  "minSeverity": "medium",
+  "allowedSources": ["lightwell/csaf-vex"]
+ }
+}

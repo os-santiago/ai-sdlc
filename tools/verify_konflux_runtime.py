@@ -76,7 +76,8 @@ def runtime_identity(pod, uid, image, container_id=None):
     return status['containerID']
 
 
-def cleanup_runtime_namespace(call, namespace, uid, output, report, save):
+def cleanup_runtime_namespace(call, namespace, uid, output, report, save, deadline=None):
+    """deadline: an absolute time.monotonic() value the namespace wait ends by."""
     def save_during_cleanup():
         try: save()
         except OSError: report['reportWriteFailure'] = True
@@ -87,8 +88,8 @@ def cleanup_runtime_namespace(call, namespace, uid, output, report, save):
             (output/'application.log').write_text(logs[-32768:])
         except (ValueError, OSError, subprocess.SubprocessError):
             report['logCollectionFailed'] = True
-        network_probe.cleanup_namespace(call, namespace, uid)
-        report['cleanupComplete'] = True; save_during_cleanup()
+        report['cleanupComplete'] = network_probe.cleanup_namespace(call, namespace, uid, deadline=deadline)
+        save_during_cleanup()
     except BaseException as exc:
         report['cleanupFailure'] = str(exc)[:1500]; save_during_cleanup(); raise
     if report.get('reportWriteFailure'):
@@ -263,7 +264,9 @@ def main():
     finally:
         deadline = supply_chain_install.Deadline(90)
         if uid:
-            cleanup_runtime_namespace(call, namespace, uid, args.output, report, save)
+            # The wait ends 10 s before the 90 s cleanup deadline, after log
+            # collection and any DELETE time (#1364).
+            cleanup_runtime_namespace(call, namespace, uid, args.output, report, save, deadline=deadline.end-10)
     return 0
 
 

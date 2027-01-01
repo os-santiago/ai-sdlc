@@ -8,8 +8,8 @@ GitHub Actions validates this repository. AI-SDLC execution lives only in
 | `quality.yml` | `contract`: portable schema examples, rejection tests, Go build/vet and PostgreSQL tests; security-log tamper/signature tests; Codex wrapper protocol tests |
 | `secret-scan.yml` | `gitleaks`: incoming commits on PR/push, full history weekly |
 | `codeql.yml` | Go runtime, JavaScript security log and Python wrapper static analysis, SARIF in Code scanning |
-| `sbom.yml` | `sbom`: CycloneDX inventory of Go dependencies, retained 14 days |
-| `actionlint.yml` | Workflow syntax, expressions and shell checks |
+| `sbom.yml` | `sbom`: CycloneDX inventory of Go dependencies, retained 14 days. Syft comes from `tools/ci_install_syft.py`: a checksum-pinned release asset, with a bounded retry of 403, 408, 429, 5xx, connection errors and bodies shorter than their Content-Length, all within a 240 s deadline |
+| `actionlint.yml` | Workflow syntax, expressions and shell checks, plus the CI lints in `tools/check_*.py`. `check_syft_pins.py` parses workflows and actions with PyYAML and refuses a workflow or action step that runs Syft without a covering `tools/ci_install_syft.py` step, any Syft download or second pin in the repository's scripts, and a Syft run in a shell, make or task script, a Dockerfile, or a Python process call. Residual: Python that builds a Syft command at run time is not recognized |
 | `security-log-validate.yml` | Integrity of `SECURITY_LOG.md` when present |
 | `security-log-sign.yml` | Weekly signature evidence for the log when present, not a software release |
 
@@ -45,6 +45,14 @@ from `runtime/k8s`. Use a new database on every invocation: fixtures share
 stable IDs and are not designed for concurrent package execution or reuse.
 CI provisions a fresh service for every run. Without the variable, database
 tests skip; a green local unit run alone is not persistence evidence.
+
+`Migrate` records migration file names only. When a database is reused anyway
+(for example across SQL mutation checks), the shared fixture
+(`internal/testsupport`) keeps the embedded migration catalog digest as the
+database comment and recreates the `public` schema when the catalog differs,
+so a changed migration is applied. Tests that open the database without that
+fixture do not do this: for them, use a new database after changing a
+migration.
 
 CodeQL and SBOM evidence are produced by the SHA-pinned actions. Download the
 SBOM from the run's artifacts and review the Code scanning results before

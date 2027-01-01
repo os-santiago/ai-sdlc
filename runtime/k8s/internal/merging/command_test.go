@@ -88,3 +88,34 @@ func TestMergeCommandCannotCarryUnreviewedDestinationOrInstructions(t *testing.T
 		}
 	}
 }
+
+// A command binds the head's recorded lineage (issue #1505); without rounds
+// it encodes, and so is identified, exactly as before the lineage existed.
+func TestCommandBindsTheRecordedLineage(t *testing.T) {
+	m, c, now := fixture(t)
+	raw, _ := json.Marshal(c)
+	if strings.Contains(string(raw), "lineage") || c.Expected().Lineage != "" || c.Expected().HeadSHA != c.HeadSHA {
+		t.Fatal("command without rounds changed", string(raw))
+	}
+	sign := func(c Command) error {
+		raw, _ := json.Marshal(c)
+		receipt, e := m.Identities["release-manager"].Seal(m.Policy, c.ID(), "merge-publication", raw)
+		if e != nil {
+			return e
+		}
+		_, e = Verify(m.Policy, receipt, raw, now)
+		return e
+	}
+	chained := c
+	chained.Lineage = strings.Repeat("e", 40) + "," + strings.Repeat("f", 40)
+	if e := sign(chained); e != nil || chained.ID() == c.ID() || chained.Expected().Lineage != chained.Lineage {
+		t.Fatal("recorded lineage refused or unbound", e)
+	}
+	for _, lineage := range []string{c.BaseSHA, c.HeadSHA, "not-a-sha", strings.Repeat("e", 40) + "," + strings.Repeat("e", 40), strings.Repeat("1", 40) + "," + strings.Repeat("2", 40) + "," + strings.Repeat("3", 40) + "," + strings.Repeat("4", 40)} {
+		bad := c
+		bad.Lineage = lineage
+		if sign(bad) == nil {
+			t.Fatal("malformed lineage accepted", lineage)
+		}
+	}
+}

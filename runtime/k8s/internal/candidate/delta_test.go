@@ -125,3 +125,45 @@ func TestDeltaRejectsEmptyOversizedAndAmbiguousEncodings(t *testing.T) {
 		}
 	}
 }
+
+// The launcher's budget codes, SCC's livelock code and the launcher's
+// unbuilt-final-edit code (#1097) are the only nonzero exits whose workspace
+// is exported, each with its own marker (#1023).
+func TestExportedExitCodesAndTheirMarkers(t *testing.T) {
+	for code, want := range map[int32]string{StepBudgetExitCode: GenerationEndedStepBudget, TimeBudgetExitCode: GenerationEndedTimeBudget, LivelockExitCode: GenerationEndedLivelock,
+		UnbuiltFinalEditExitCode: GenerationEndedUnbuiltFinalEdit} {
+		if !ExportedExitCode(code) || GenerationEnded(code) != want {
+			t.Fatal("exported code", code, GenerationEnded(code))
+		}
+	}
+	if BudgetExitCode(LivelockExitCode) || BudgetExitCode(UnbuiltFinalEditExitCode) {
+		t.Fatal("livelock and unbuilt-final-edit are not budget codes")
+	}
+	for _, code := range []int32{StepBudgetExitCode, TimeBudgetExitCode, LivelockExitCode, ModelFailureExitCode, NoChangeExitCode, 20, 21, 22, 124} {
+		if code == UnbuiltFinalEditExitCode {
+			t.Fatal("ambiguous exit code", code)
+		}
+	}
+	for _, code := range []int32{0, 1, NoChangeExitCode, 20, 21, 22, 24, 124, 255} {
+		if ExportedExitCode(code) || GenerationEnded(code) != "" {
+			t.Fatal("not exported", code)
+		}
+	}
+}
+
+// The launcher's model-failure stop code (#1054) has its own marker but is
+// not exported on its own: only a stop the controller requested after a
+// failed model call is, so ExportedExitCode stays false for it.
+func TestModelFailureExitCodeIsMarkedButNotExportedOnItsOwn(t *testing.T) {
+	if ExportedExitCode(ModelFailureExitCode) || BudgetExitCode(ModelFailureExitCode) {
+		t.Fatal("model-failure code exported on its own")
+	}
+	if GenerationEnded(ModelFailureExitCode) != GenerationEndedModelFailure {
+		t.Fatal("marker", GenerationEnded(ModelFailureExitCode))
+	}
+	for _, code := range []int32{StepBudgetExitCode, TimeBudgetExitCode, LivelockExitCode, NoChangeExitCode, 20, 21, 22, 124} {
+		if code == ModelFailureExitCode {
+			t.Fatal("ambiguous exit code", code)
+		}
+	}
+}

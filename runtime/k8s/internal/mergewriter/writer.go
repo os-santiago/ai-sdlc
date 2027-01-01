@@ -28,6 +28,7 @@ import (
 var ErrMerge = errors.New("merge transport unavailable or denied")
 
 var branch = regexp.MustCompile(`^ai-sdlc/issue-([1-9][0-9]{0,9})-[a-f0-9]{32}$`)
+var repositoryName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}/[A-Za-z0-9_.-]{1,100}$`)
 
 type Writer struct {
 	token, base, repository string
@@ -43,6 +44,22 @@ type Receipt struct {
 	PullRequest int    `json:"pullRequest"`
 }
 
+// GitHub answers a merge PUT only after it has written the merge commit and
+// moved the base branch, which takes several seconds (about 1.5 to 5 s in
+// battery 39). A response deadline at that scale turns a merge GitHub completed
+// into an unacknowledged effect that quarantines every later merge, so the
+// transport waits well beyond it. The controller's claim deadline (at most the
+// gate observation's lifetime) still bounds the whole request.
+const (
+	responseHeaderTimeout = 20 * time.Second
+	requestTimeout        = 25 * time.Second
+)
+
+// RequestTimeout is the longest one forge write of this writer takes (its
+// client timeout). store.FeedbackSendWindow must exceed it plus the outcome
+// record's bound (mergeflow.SupersessionFinishTimeout), issue #1761.
+const RequestTimeout = requestTimeout
+
 func New(credential forge.Credential) (*Writer, error) {
 	if !project.Supported(credential.Repository) {
 		return nil, ErrMerge
@@ -50,8 +67,79 @@ func New(credential forge.Credential) (*Writer, error) {
 	if _, e := forge.New(credential, credential.Repository); e != nil {
 		return nil, ErrMerge
 	}
-	transport := &http.Transport{Proxy: nil, DisableKeepAlives: true, DisableCompression: true, DialContext: (&net.Dialer{Timeout: 3 * time.Second, KeepAlive: -1}).DialContext, TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12, NextProtos: []string{"http/1.1"}}, TLSNextProto: map[string]func(string, *tls.Conn) http.RoundTripper{}, TLSHandshakeTimeout: 3 * time.Second, ResponseHeaderTimeout: 5 * time.Second, MaxResponseHeaderBytes: 8192}
-	return &Writer{token: credential.Token, base: "https://api.github.com", repository: credential.Repository, http: &http.Client{Transport: transport, Timeout: 8 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}, nil
+	transport := &http.Transport{Proxy: nil, DisableKeepAlives: true, DisableCompression: true, DialContext: (&net.Dialer{Timeout: 3 * time.Second, KeepAlive: -1}).DialContext, TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12, NextProtos: []string{"http/1.1"}}, TLSNextProto: map[string]func(string, *tls.Conn) http.RoundTripper{}, TLSHandshakeTimeout: 3 * time.Second, ResponseHeaderTimeout: responseHeaderTimeout, MaxResponseHeaderBytes: 8192}
+	return &Writer{token: credential.Token, base: "https://api.github.com", repository: credential.Repository, http: &http.Client{Transport: transport, Timeout: requestTimeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}, nil
+}
+
+// mergeMessage is the merge commit body. It carries no Signed-off-by: GitHub
+// sets the merge commit's author and committer from the credential's account,
+// so a trailer naming any other identity would attest a sign-off by someone
+// who did not create the commit. The merged change keeps the publication
+// commit's sign-off by the installation's configured commit identity.
+func mergeMessage(issue int) string { return "Refs #" + strconv.Itoa(issue) }
+
+// Plan is the exact merge request the transport sends for an expected pull
+// request and issue: the path, the JSON body and the digest of method, path
+// and body that the pre-send fence journals. A reconciler re-derives it from
+// the journaled command to prove that it observes the merge the journal
+// recorded. A Plan authorizes nothing by itself.
+type Plan struct {
+	Expected       mergegate.Expected
+	Issue          int
+	Path           string
+	Title, Message string
+	Body           []byte
+	RequestDigest  string
+}
+
+// PlanMerge validates the expected pull request and builds the single request
+// Merge sends. It reads nothing and sends nothing.
+func PlanMerge(e mergegate.Expected, issue int) (Plan, error) {
+	// The transport and the reader additionally require their credential's
+	// supported repository; a plan only needs a well-formed path.
+	if !repositoryName.MatchString(e.Repository) || issue < 1 || issue > 2147483647 || e.PullRequest < 1 || e.PullRequest > 2147483647 || e.HeadSHA == e.BaseSHA {
+		return Plan{}, ErrMerge
+	}
+	match := branch.FindStringSubmatch(e.Branch)
+	if len(match) != 2 || match[1] != strconv.Itoa(issue) {
+		return Plan{}, ErrMerge
+	}
+	for _, sha := range []string{e.HeadSHA, e.BaseSHA, e.TreeSHA} {
+		if !workspacebundle.ValidSourceSHA(sha) {
+			return Plan{}, ErrMerge
+		}
+	}
+	// A head with recorded rounds (several commits on the base) merges the
+	// same way: the merge commit's parents are the base and the head, so
+	// only the lineage's shape is checked here; the gate verified it.
+	if _, ok := e.Parents(); !ok {
+		return Plan{}, ErrMerge
+	}
+	title := "fix(ai-sdlc): integrate issue #" + strconv.Itoa(issue) + " [skip release]"
+	value := struct {
+		SHA     string `json:"sha"`
+		Method  string `json:"merge_method"`
+		Title   string `json:"commit_title"`
+		Message string `json:"commit_message"`
+	}{e.HeadSHA, "merge", title, mergeMessage(issue)}
+	body, _ := json.Marshal(value)
+	path := "/repos/" + e.Repository + "/pulls/" + strconv.Itoa(e.PullRequest) + "/merge"
+	binding, _ := json.Marshal(struct {
+		Method, Path string
+		Body         json.RawMessage
+	}{http.MethodPut, path, body})
+	return Plan{Expected: e, Issue: issue, Path: path, Title: title, Message: mergeMessage(issue), Body: body, RequestDigest: authority.Digest(binding)}, nil
+}
+
+// mergedAsPlanned reports whether a merge commit is exactly the planned one:
+// the reviewed tree, the expected base and head as its parents in that order,
+// and the fixed title followed by the fixed message.
+func (p Plan) mergedAsPlanned(sha, tree string, parents []string, message string) bool {
+	if !workspacebundle.ValidSourceSHA(sha) || sha == p.Expected.HeadSHA || sha == p.Expected.BaseSHA || tree != p.Expected.TreeSHA || len(parents) != 2 || parents[0] != p.Expected.BaseSHA || parents[1] != p.Expected.HeadSHA {
+		return false
+	}
+	rest, ok := strings.CutPrefix(message, p.Title+"\n")
+	return ok && strings.TrimSpace(rest) == p.Message
 }
 
 // Merge sends exactly one PUT, guarded by the expected head SHA and native
@@ -60,17 +148,12 @@ func New(credential forge.Credential) (*Writer, error) {
 // It does not retry, adopt an already-merged PR, close an issue or deploy.
 func (w *Writer) Merge(ctx context.Context, e mergegate.Expected, issue int, fence Fence) (Receipt, error) {
 	deny := func() (Receipt, error) { return Receipt{}, ErrMerge }
-	if w == nil || w.http == nil || e.Repository != w.repository || !project.Supported(w.repository) || fence == nil || issue < 1 || issue > 2147483647 || e.PullRequest < 1 || e.PullRequest > 2147483647 || e.HeadSHA == e.BaseSHA {
+	if w == nil || w.http == nil || e.Repository != w.repository || !project.Supported(w.repository) || fence == nil {
 		return deny()
 	}
-	match := branch.FindStringSubmatch(e.Branch)
-	if len(match) != 2 || match[1] != strconv.Itoa(issue) {
+	plan, err := PlanMerge(e, issue)
+	if err != nil {
 		return deny()
-	}
-	for _, sha := range []string{e.HeadSHA, e.BaseSHA, e.TreeSHA} {
-		if !workspacebundle.ValidSourceSHA(sha) {
-			return deny()
-		}
 	}
 	// The fresh authority owns a tighter deadline; the transport cannot create one
 	// on behalf of an unbounded caller or outlive its original context.
@@ -78,20 +161,7 @@ func (w *Writer) Merge(ctx context.Context, e mergegate.Expected, issue int, fen
 	if !ok || !deadline.After(time.Now()) || deadline.After(time.Now().Add(90*time.Second)) {
 		return deny()
 	}
-	title := "fix(ai-sdlc): integrate issue #" + strconv.Itoa(issue) + " [skip release]"
-	value := struct {
-		SHA     string `json:"sha"`
-		Method  string `json:"merge_method"`
-		Title   string `json:"commit_title"`
-		Message string `json:"commit_message"`
-	}{e.HeadSHA, "merge", title, "Refs #" + strconv.Itoa(issue) + "\n\nSigned-off-by: Sergio Canales <sergio.canales.e@gmail.com>"}
-	body, _ := json.Marshal(value)
-	path := "/repos/" + w.repository + "/pulls/" + strconv.Itoa(e.PullRequest) + "/merge"
-	binding, _ := json.Marshal(struct {
-		Method, Path string
-		Body         json.RawMessage
-	}{http.MethodPut, path, body})
-	digest := authority.Digest(binding)
+	path, body, digest := plan.Path, plan.Body, plan.RequestDigest
 	if ctx.Err() != nil || fence(ctx, digest) != nil {
 		return deny()
 	}
@@ -107,7 +177,7 @@ func (w *Writer) Merge(ctx context.Context, e mergegate.Expected, issue int, fen
 		Tree         struct{ SHA string }
 		Parents      []struct{ SHA string }
 	}
-	if w.request(ctx, http.MethodGet, "/repos/"+w.repository+"/git/commits/"+response.SHA, nil, &commit) != nil || commit.SHA != response.SHA || commit.Tree.SHA != e.TreeSHA || len(commit.Parents) != 2 || commit.Parents[0].SHA != e.BaseSHA || commit.Parents[1].SHA != e.HeadSHA || !strings.HasPrefix(commit.Message, title+"\n") {
+	if w.request(ctx, http.MethodGet, "/repos/"+w.repository+"/git/commits/"+response.SHA, nil, &commit) != nil || commit.SHA != response.SHA || commit.Tree.SHA != e.TreeSHA || len(commit.Parents) != 2 || commit.Parents[0].SHA != e.BaseSHA || commit.Parents[1].SHA != e.HeadSHA || !strings.HasPrefix(commit.Message, plan.Title+"\n") {
 		return deny()
 	}
 	if ctx.Err() != nil || fence(ctx, digest) != nil {

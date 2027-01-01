@@ -1,0 +1,11 @@
+---
+# Create (or reuse) this run's repository for one corpus role with
+# tools/evaluation/eval_repos.py, then seed its corpus issues with
+# tools/evaluation/seed.py (outward: creates a GitHub repository and issues).
+- name: Prepare the per-run repository and its corpus issues
+  hosts: localhost
+  gather_facts: false
+  roles:
+    - common
+    - evaluation
+    - corpus

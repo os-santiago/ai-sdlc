@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/execution"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/externalreview"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/externalreviewflow"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/repairflow"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/workspacebundle"
 	"net/http"
@@ -31,6 +33,10 @@ func SignedRoutes(component *bootstrap.Component, config intake.Config) service.
 			mux.Handle("POST /internal/repair-candidate", in.Handler(component.Authority, "repair-candidate", "/internal/repair-candidate", repairflow.Effect(load)))
 			mux.Handle("POST /internal/stop-rejected-work", in.Handler(component.Authority, "stop-rejected-work", "/internal/stop-rejected-work", repairflow.StopEffect(func() (authority.Policy, error) { p, _, e := component.Authority(); return p, e })))
 		}
+		if bootstrap.ExternalReviewEnabled() {
+			load := externalreviewflow.InstalledDeriveLoader(component.Authority, os.Getenv("AI_SDLC_EXECUTION_CONFIG_PATH"), os.Getenv("AI_SDLC_INTAKE_CONFIG_PATH"))
+			mux.Handle("POST /internal/"+externalreview.Operation, in.Handler(component.Authority, externalreview.Operation, "/internal/"+externalreview.Operation, externalreviewflow.DeriveEffect(load)))
+		}
 	}
 }
 func signedEffect(component *bootstrap.Component, config intake.Config) delivery.Effect {
@@ -54,18 +60,32 @@ func signedEffect(component *bootstrap.Component, config intake.Config) delivery
 		if !advanced {
 			return []byte(`{"ignored":"superseded"}`), nil
 		}
-		// Preserve older plans as evidence but never leave a superseded item
-		// eligible for later execution. Shadow has no running generated Jobs.
-		if err := store.BlockSupersededIssue(ctx, tx, snapshot.Repository, snapshot.Issue.Number); err != nil {
-			return nil, err
+		// An admission-only revision (issue #1355) was decided while the
+		// intake holds the issue for another issue's lane or for readiness:
+		// it is never dispatched and never supersedes in-flight work. The
+		// work already running keeps its lane until the gate opens — the
+		// dispatchable revision the intake then records supersedes it.
+		// Blocking the running work here would lose progress the held
+		// revision can never replace (issue #1384).
+		if !snapshot.AdmissionOnly {
+			// Preserve older plans as evidence but never leave a superseded
+			// item eligible for later execution. Shadow has no running
+			// generated Jobs.
+			if err := store.BlockSupersededIssue(ctx, tx, snapshot.Repository, snapshot.Issue.Number); err != nil {
+				return nil, err
+			}
 		}
 		if admission.Decision != "accepted" {
 			return []byte(`{"recorded":true,"planCreated":false}`), nil
 		}
+		if snapshot.AdmissionOnly {
+			return []byte(`{"recorded":true,"planCreated":false,"waitingForLane":true}`), nil
+		}
 		state := Blocked
 		var profile []byte
+		var installed execution.RuntimeConfig
 		if bootstrap.CandidateAutonomy(policy) && admission.Risk == "low" {
-			_, profile, err = execution.LoadRuntime(os.Getenv("AI_SDLC_EXECUTION_CONFIG_PATH"))
+			installed, profile, err = execution.LoadRuntime(os.Getenv("AI_SDLC_EXECUTION_CONFIG_PATH"))
 			if err != nil {
 				return nil, err
 			}
@@ -84,7 +104,7 @@ func signedEffect(component *bootstrap.Component, config intake.Config) delivery
 			return nil, err
 		}
 		if state == Ready {
-			command := execution.Command{Version: execution.Version, WorkItemID: itemID, Attempt: 1, Repository: snapshot.Repository, IssueNumber: snapshot.Issue.Number, Generation: snapshot.Generation, AdmissionID: admission.ID(), SourceSHA: snapshot.BaseSHA, ProfileSHA256: workspacebundle.Digest(profile), AuthorityRevision: policy.Revision(), ExpiresAt: time.Now().Add(20 * time.Minute).UnixMilli()}
+			command := execution.Command{Version: execution.Version, WorkItemID: itemID, Attempt: 1, Repository: snapshot.Repository, IssueNumber: snapshot.Issue.Number, Generation: snapshot.Generation, AdmissionID: admission.ID(), SourceSHA: snapshot.BaseSHA, ProfileSHA256: workspacebundle.Digest(profile), AuthorityRevision: policy.Revision(), ExpiresAt: time.Now().Add(execution.CommandWindowFor(snapshot.Repository, policy.ProjectSHA256, installed.Profile.MaxSeconds)).UnixMilli()}
 			payload, e := json.Marshal(command)
 			if e != nil {
 				return nil, e

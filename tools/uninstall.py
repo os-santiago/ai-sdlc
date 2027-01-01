@@ -299,7 +299,7 @@ def connect(run, binaries, state, args):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(prog='install.sh uninstall-runtime', description=__doc__)
     parser.add_argument('--cluster', default='ai-sdlc')
     parser.add_argument('--platform', choices=sorted(MARKERS), default='kind')
     parser.add_argument('--provider', choices=['auto', 'docker', 'podman'], default='auto')

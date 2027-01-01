@@ -1,0 +1,118 @@
+---
+# Recheck after bootstrap in case storage or Secret presence changed.
+- name: Recheck database storage before creating the Secret
+  ansible.builtin.include_tasks: database-guard.yml
+  when: ai_sdlc_production_module.database_service is defined
+
+# Keep the original application and database password across pod replacements.
+- name: Create the database Secret of {{ ai_sdlc_production_module.name }}
+  ansible.builtin.command:
+    argv: "{{ ai_sdlc_kubectl + ['create', '-f', '-'] }}"
+    stdin: >-
+      {{ {'apiVersion': 'v1', 'kind': 'Secret', 'type': 'Opaque',
+          'metadata': {'name': ai_sdlc_production_module.name + '-database', 'namespace': ai_sdlc_production_namespace,
+                       'labels': {'app.kubernetes.io/part-of': 'ai-sdlc'}},
+          'stringData': {'password': lookup('ansible.builtin.password', '/dev/null', chars=['ascii_letters', 'digits'], length=32)}}
+         | to_json }}
+  changed_when: true
+  no_log: true
+  when: ai_sdlc_production_module.database_service is defined and not ai_sdlc_production_secret_exists
+
+- name: Read the running image of {{ ai_sdlc_production_module.name }}
+  ansible.builtin.command:
+    argv: >-
+      {{ ai_sdlc_kubectl + ['get', 'deployment', ai_sdlc_production_module.name, '-n', ai_sdlc_production_namespace,
+                            '--ignore-not-found', '-o',
+                            'jsonpath={.spec.template.spec.containers[?(@.name=="' + ai_sdlc_production_module.name + '")].image}'] }}
+  register: ai_sdlc_production_current_image
+  changed_when: false
+
+# A Deployment already running a registry image keeps it: after the
+# bootstrap, images belong to the delivery controller.
+- name: Choose the image of {{ ai_sdlc_production_module.name }}
+  ansible.builtin.set_fact:
+    ai_sdlc_production_module_image: >-
+      {{ ai_sdlc_production_current_image.stdout
+         if ai_sdlc_production_current_image.stdout is match(ai_sdlc_production_module_pattern) and not ai_sdlc_production_rebuild | bool
+         else '' }}
+  vars:
+    ai_sdlc_production_module_pattern: >-
+      ^{{ (ai_sdlc_production_image_registry + '/' + ai_sdlc_production_module.name) | regex_escape }}@sha256:[0-9a-f]{64}$
+
+- name: Build the bootstrap image of {{ ai_sdlc_production_module.name }}
+  ansible.builtin.include_tasks: build.yml
+  when: ai_sdlc_production_module_image == ''
+
+# route: <module>-<namespace>.<apps domain>, or empty for a router-assigned host.
+- name: Choose the Route host of {{ ai_sdlc_production_module.name }}
+  ansible.builtin.set_fact:
+    ai_sdlc_production_route_host: >-
+      {{ ai_sdlc_production_module.name + '-' + ai_sdlc_production_namespace + '.' + ai_sdlc_production_apps_domain
+         if ai_sdlc_production_exposure == 'route' and ai_sdlc_production_apps_domain != '' else '' }}
+
+- name: Reconcile the application and database of {{ ai_sdlc_production_module.name }}
+  ansible.builtin.include_tasks: apply.yml
+  vars:
+    ai_sdlc_production_manifest: "{{ lookup('ansible.builtin.template', 'module.yaml.j2') }}"
+    ai_sdlc_production_manifest_name: module {{ ai_sdlc_production_module.name }}
+
+- name: Wait for the application and database of {{ ai_sdlc_production_module.name }}
+  ansible.builtin.command:
+    argv: >-
+      {{ ai_sdlc_kubectl + ['rollout', 'status', 'deployment/' + item, '-n', ai_sdlc_production_namespace,
+                            '--timeout', ai_sdlc_production_rollout_seconds | string + 's'] }}
+  changed_when: false
+  loop: >-
+    {{ ([ai_sdlc_production_module.database_service] if ai_sdlc_production_module.database_service is defined else [])
+       + [ai_sdlc_production_module.name] }}
+
+# The host a router admitted (status.ingress[] with Admitted=True) for the
+# current spec.host (the configured one, or the one it assigned): a status
+# left from an earlier host never counts; a Route no router admits fails.
+- name: Read the admitted Route host of {{ ai_sdlc_production_module.name }}
+  ansible.builtin.command:
+    argv: >-
+      {{ ai_sdlc_kubectl + ['get', 'route.route.openshift.io', ai_sdlc_production_module.name, '-n', ai_sdlc_production_namespace,
+                            '-o', 'json'] }}
+  register: ai_sdlc_production_route
+  changed_when: false
+  retries: 12
+  delay: 5
+  until: ai_sdlc_production_route.rc == 0 and (ai_sdlc_production_route.stdout | ai_sdlc_admitted_route_host(ai_sdlc_production_route_host)) != ''
+  when: ai_sdlc_production_exposure == 'route'
+
+- name: Record the production URL of {{ ai_sdlc_production_module.name }}
+  ansible.builtin.set_fact:
+    ai_sdlc_production_url: >-
+      {{ 'https://' + (ai_sdlc_production_route.stdout | ai_sdlc_admitted_route_host(ai_sdlc_production_route_host))
+         if ai_sdlc_production_exposure == 'route'
+         else 'http://' + ai_sdlc_production_node_ip + ':' + ai_sdlc_production_module.node_port | string }}
+
+- name: Add the production URL of {{ ai_sdlc_production_module.name }}
+  ansible.builtin.set_fact:
+    ai_sdlc_production_urls: "{{ ai_sdlc_production_urls + [[ai_sdlc_production_module.name, ai_sdlc_production_url + '/']] }}"
+
+# From this host, through the NodePort (or the Route, with the router's
+# certificate verified): readiness, the page (a Qute page) and the API.
+- name: Check from this host {{ ai_sdlc_production_module.name }}
+  ansible.builtin.uri:
+    url: "{{ ai_sdlc_production_url }}{{ item.path }}"
+    ca_path: "{{ ai_sdlc_production_route_ca_file if ai_sdlc_production_exposure == 'route' and ai_sdlc_production_route_ca_file != '' else omit }}"
+    validate_certs: true
+    status_code: 200
+    return_content: true
+    timeout: 10
+  register: ai_sdlc_production_smoke
+  retries: "{{ (ai_sdlc_production_smoke_seconds | int / 5) | int }}"
+  delay: 5
+  until: >-
+    ai_sdlc_production_smoke.status | default(0) == 200
+    and (item.contains == '' or item.contains in ai_sdlc_production_smoke.content | default(''))
+  # page (default /): a module without a page sets it empty.
+  loop: >-
+    {{ [{'path': '/q/health/ready', 'contains': '"UP"'}]
+       + ([{'path': ai_sdlc_production_module.page | default('/'), 'contains': '<html'}]
+          if ai_sdlc_production_module.page | default('/') != '' else [])
+       + [{'path': ai_sdlc_production_module.smoke, 'contains': ''}] }}
+  loop_control:
+    label: "{{ item.path }}"

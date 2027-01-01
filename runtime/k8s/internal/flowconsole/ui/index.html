@@ -1,0 +1,304 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<title>AI-SDLC flow console</title>
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<!-- Strings live in i18n.js: data-i18n sets the text, data-i18n-<attr> an attribute. -->
+<header class="top">
+  <div class="brand">
+    <h1 data-i18n="title">AI-SDLC flow</h1>
+    <span class="header-repo" id="header-repo" hidden data-i18n-title="repo.title"></span>
+    <span class="subtitle" data-i18n="subtitle">read-only timeline of the autonomous flow</span>
+  </div>
+  <div class="top-right">
+    <div class="source" id="source" role="status" aria-live="polite">
+      <span class="dot" id="source-dot" aria-hidden="true"></span>
+      <span id="source-text">…</span>
+    </div>
+    <div class="seg" role="group" id="view-switch" data-i18n-aria-label="view.aria">
+      <button type="button" data-view="timeline" aria-pressed="true" data-i18n="view.timeline">Timeline</button>
+      <button type="button" data-view="factory" aria-pressed="false" data-i18n="view.factory" data-i18n-title="view.factory.title">Factory</button>
+    </div>
+    <button type="button" id="lang" class="toggle compact" data-i18n-title="lang.title" lang="">ES</button>
+    <button type="button" id="theme" class="toggle compact"></button>
+    <button type="button" id="motion" class="toggle" aria-pressed="false" data-i18n="motion" data-i18n-title="motion.title">Reduce motion</button>
+    <button type="button" id="feed-toggle" class="toggle" aria-pressed="false" aria-controls="feed" data-i18n="feed.toggle">Live events</button>
+  </div>
+</header>
+
+<!-- Factory view (factory.js): every figure from /api/factory. -->
+<section class="factory" id="factory" hidden aria-labelledby="fx-title">
+  <div class="fx-head">
+    <h2 id="fx-title" data-i18n="fx.title"></h2>
+    <p class="fx-window muted" id="fx-window" data-i18n="fx.loading"></p>
+    <p class="fx-error" id="fx-error" hidden data-i18n="fx.error"></p>
+  </div>
+  <div class="tiles fx-tiles" id="fx-tiles" data-i18n-aria-label="fx.tiles"></div>
+  <p class="fx-dora-title muted" data-i18n="fx.dora.title"></p>
+  <div class="tiles fx-tiles fx-dora" id="fx-dora" data-i18n-aria-label="fx.dora.title"></div>
+  <p class="fx-dora-title muted" data-i18n="fx.eng.title"></p>
+  <div class="tiles fx-tiles fx-eng" id="fx-eng" data-i18n-aria-label="fx.eng.title"></div>
+  <p class="muted fx-sub fx-eng-note" id="fx-eng-note"></p>
+  <details class="fx-more fx-eng-more" id="fx-eng-more" hidden>
+    <summary data-i18n="fx.eng.table"></summary>
+    <div class="fx-scroll">
+      <table class="fx-table">
+        <thead><tr><th scope="col" data-i18n="fx.eng.col.revision"></th><th scope="col" class="num" data-i18n="fx.eng.col.flows"></th><th scope="col" class="num" data-i18n="fx.eng.col.attempts"></th><th scope="col" class="num" data-i18n="fx.eng.tools"></th><th scope="col" class="num" data-i18n="fx.eng.budget"></th><th scope="col" class="num" data-i18n="fx.eng.nochange"></th><th scope="col" class="num" data-i18n="fx.eng.usage"></th><th scope="col" class="num" data-i18n="fx.eng.wait"></th></tr></thead>
+        <tbody id="fx-eng-revisions"></tbody>
+      </table>
+    </div>
+  </details>
+  <div class="fx-outcomes-row">
+    <div class="fx-outcomes" id="fx-outcomes" role="img"></div>
+    <p class="fx-outcomes-text muted" id="fx-outcomes-text"></p>
+  </div>
+  <div class="fx-grid">
+    <section class="fx-card fx-wide" aria-labelledby="fx-stations-title">
+      <h3 id="fx-stations-title" data-i18n="fx.stations"></h3>
+      <p class="fx-bn" id="fx-bottleneck"></p>
+      <div class="fx-scroll">
+        <table class="fx-table">
+          <thead><tr>
+            <th scope="col" data-i18n="fx.col.station"></th><th scope="col" data-i18n="fx.col.work" data-i18n-title="fx.col.work.help"></th>
+            <th scope="col" class="num" data-i18n="fx.col.completed" data-i18n-title="fx.col.completed.help"></th>
+            <th scope="col" class="num" data-i18n="fx.col.wip" data-i18n-title="fx.col.wip.help"></th>
+            <th scope="col" class="num" data-i18n="fx.col.queue" data-i18n-title="fx.col.queue.help"></th>
+            <th scope="col" class="num" data-i18n="fx.col.processing" data-i18n-title="fx.col.processing.help"></th>
+            <th scope="col" class="num" data-i18n="fx.col.stops" data-i18n-title="fx.col.stops.help"></th>
+            <th scope="col" data-i18n="fx.col.share" data-i18n-title="fx.col.share.help"></th>
+          </tr></thead>
+          <tbody id="fx-stations"></tbody>
+        </table>
+      </div>
+    </section>
+    <section class="fx-card fx-wide" aria-labelledby="fx-dfn-title">
+      <h3 id="fx-dfn-title" data-i18n="fx.dfn"></h3>
+      <p class="muted fx-sub" data-i18n="fx.dfn.sub"></p>
+      <label class="fx-dfn-repo" id="fx-dfn-repo-label" hidden><span data-i18n="fx.dfn.repo"></span> <select id="fx-dfn-repo"></select></label>
+      <p class="fx-dfn-headline" id="fx-dfn-headline"></p>
+      <div class="fx-dfn-body">
+        <table class="fx-table fx-dfn-stages">
+          <thead><tr><th scope="col" data-i18n="fx.dfn.stage"></th><th scope="col" class="num" data-i18n="fx.dfn.reached"></th><th scope="col" data-i18n="fx.dfn.share"></th></tr></thead>
+          <tbody id="fx-dfn-stages"></tbody>
+        </table>
+        <div class="fx-scroll">
+          <table class="fx-table">
+            <thead><tr>
+              <th scope="col" data-i18n="fx.dfn.class"></th><th scope="col" data-i18n="fx.dfn.phase" data-i18n-title="fx.dfn.phase.help"></th>
+              <th scope="col" class="num" data-i18n="fx.dfn.count"></th>
+              <th scope="col" class="num" data-i18n="fx.dfn.early"></th><th scope="col" class="num" data-i18n="fx.dfn.late"></th>
+              <th scope="col" class="num" data-i18n="fx.dfn.cost" data-i18n-title="fx.dfn.cost.help"></th>
+              <th scope="col" data-i18n="fx.dfn.causes"></th>
+            </tr></thead>
+            <tbody id="fx-dfn-stops"></tbody>
+          </table>
+          <p class="muted" id="fx-dfn-empty" hidden data-i18n="fx.dfn.none"></p>
+        </div>
+      </div>
+    </section>
+    <section class="fx-card" aria-labelledby="fx-failures-title">
+      <h3 id="fx-failures-title" data-i18n="fx.failures"></h3>
+      <p class="muted fx-sub" data-i18n="fx.failures.sub"></p>
+      <ul class="fx-failures" id="fx-failures"></ul>
+      <p class="muted" id="fx-failures-empty" hidden data-i18n="fx.failures.none"></p>
+    </section>
+    <section class="fx-card" aria-labelledby="fx-lots-title">
+      <h3 id="fx-lots-title"></h3>
+      <svg class="fx-lots" id="fx-lots" role="img"></svg>
+      <p class="muted fx-sub" id="fx-lots-note"></p>
+      <details class="fx-more">
+        <summary data-i18n="fx.lots.table"></summary>
+        <table class="fx-table">
+          <thead><tr><th scope="col" data-i18n="fx.col.merged"></th><th scope="col" data-i18n="fx.col.flow"></th><th scope="col" class="num" data-i18n="fx.col.attempt"></th><th scope="col" class="num" data-i18n="fx.col.lead"></th></tr></thead>
+          <tbody id="fx-deliveries"></tbody>
+        </table>
+      </details>
+    </section>
+    <section class="fx-card" aria-labelledby="fx-incidents-title">
+      <h3 id="fx-incidents-title"><span data-i18n="fx.incidents"></span> <span class="muted" id="fx-incidents-count"></span></h3>
+      <p class="muted fx-sub" data-i18n="fx.incidents.sub"></p>
+      <p class="fx-blocked" id="fx-blocked" role="status" hidden></p>
+      <p class="fx-blocked fx-awaiting" id="fx-awaiting" role="status" hidden></p>
+      <ol class="fx-incidents" id="fx-incidents"></ol>
+      <p class="muted" id="fx-incidents-empty" hidden data-i18n="fx.incidents.none"></p>
+    </section>
+    <section class="fx-card" aria-labelledby="fx-flows-title">
+      <h3 id="fx-flows-title"><span data-i18n="fx.flows"></span> <span class="muted" id="fx-flows-count"></span></h3>
+      <p class="muted fx-sub" data-i18n="fx.flows.sub"></p>
+      <div class="fx-flows" id="fx-flows"></div>
+    </section>
+  </div>
+  <details class="fx-card fx-defs">
+    <summary data-i18n="fx.defs"></summary>
+    <ul>
+      <li data-i18n="fx.def.flow"></li>
+      <li data-i18n="fx.def.outcome"></li>
+      <li data-i18n="fx.def.rates"></li>
+      <li data-i18n="fx.def.cause"></li>
+      <li data-i18n="fx.def.funnel"></li>
+      <li data-i18n="fx.def.stations"></li>
+      <li data-i18n="fx.def.times"></li>
+      <li data-i18n="fx.def.bottleneck"></li>
+      <li data-i18n="fx.def.lots"></li>
+      <li data-i18n="fx.def.dora"></li>
+      <li data-i18n="fx.def.engine"></li>
+      <li data-i18n="fx.def.incidents"></li>
+      <li data-i18n="fx.def.window"></li>
+    </ul>
+  </details>
+</section>
+
+<!-- Per-flow view (app.js, progress.js): #/flow/<owner>/<repo>/<n>, from /api/factory?lane=. -->
+<section class="flowview" id="flowview" hidden aria-labelledby="fv-title">
+  <div class="fv-head">
+    <a class="fv-back" href="#" data-i18n="flow.back" data-i18n-title="flow.back.title"></a>
+    <h2 id="fv-title" tabindex="-1"></h2>
+    <span class="fv-repo muted" id="fv-repo"></span>
+    <span class="chip" id="fv-outcome" hidden></span>
+    <span class="fv-badge" id="fv-badge" hidden></span>
+  </div>
+  <p class="fv-summary" id="fv-summary" role="status" aria-live="polite"></p>
+  <p class="fv-activity" id="fv-activity"></p>
+  <p class="fv-links" id="fv-links"></p>
+  <p class="fx-error" id="fv-error" hidden data-i18n="flow.error"></p>
+  <div class="fv-stepper" id="fv-stepper"></div>
+  <div class="fv-modules" id="fv-modules-box" hidden>
+    <h3 id="fv-modules-title"></h3>
+    <ul id="fv-modules"></ul>
+  </div>
+  <p class="muted fv-note" id="fv-outer" hidden data-i18n="flow.outer.off"></p>
+  <p class="muted fv-note" data-i18n="flow.def"></p>
+  <p class="muted fv-note" id="fv-read"></p>
+</section>
+
+<section class="tiles" data-i18n-aria-label="tiles">
+  <div class="tile"><div class="tile-label" data-i18n="tile.inflight"></div><div class="tile-value" id="t-inflight">–</div><div class="tile-note" id="t-inflight-note"></div></div>
+  <div class="tile"><div class="tile-label" data-i18n="tile.delivered"></div><div class="tile-row"><div class="tile-value" id="t-delivered">–</div><svg class="spark" id="s-delivered" role="img"></svg></div><div class="tile-note" id="t-delivered-note"></div></div>
+  <div class="tile"><div class="tile-label" data-i18n="tile.failed"></div><div class="tile-row"><div class="tile-value" id="t-failed">–</div><svg class="spark" id="s-stops" role="img"></svg></div><div class="tile-note" id="t-failed-note"></div></div>
+  <div class="tile"><div class="tile-label" data-i18n="tile.blocked"></div><div class="tile-value" id="t-blocked">–</div><div class="tile-note" id="t-blocked-note"></div></div>
+  <div class="tile"><div class="tile-label" data-i18n="tile.ttd"></div><div class="tile-value" id="t-ttd">–</div><div class="tile-note" id="t-ttd-note"></div></div>
+  <div class="tile"><div class="tile-label" data-i18n="tile.latency"></div><div class="tile-row"><div class="tile-value" id="t-latency">–</div><svg class="spark" id="s-latency" role="img"></svg></div><div class="tile-note" id="t-latency-note"></div></div>
+</section>
+
+<section class="work" aria-labelledby="work-title">
+  <h2 id="work-title"><span data-i18n="work.title"></span> <span class="work-share" id="work-share">–</span></h2>
+  <div class="work-split" id="work-split"></div>
+  <p class="work-sentence" id="work-sentence"></p>
+  <p class="work-key"><span class="work-glyph generative" aria-hidden="true">✦</span> <span data-i18n="work.key.generative"></span> <span class="work-glyph automated" aria-hidden="true">⚙</span> <span data-i18n="work.key.automated"></span></p>
+</section>
+
+<details class="trend-table" id="trend-table">
+  <summary data-i18n="trend.summary"></summary>
+  <table>
+    <thead><tr><th scope="col" data-i18n="trend.interval"></th><th scope="col" data-i18n="trend.latency"></th><th scope="col" data-i18n="trend.stops"></th><th scope="col" data-i18n="trend.deliveries"></th></tr></thead>
+    <tbody></tbody>
+  </table>
+</details>
+
+<section class="filters" data-i18n-aria-label="filters">
+  <div class="seg" role="group" data-i18n-aria-label="status.filter" id="status-filter">
+    <button type="button" data-status="all" aria-pressed="true" data-i18n="f.all"></button>
+    <button type="button" data-status="inflight" aria-pressed="false" data-i18n="f.inflight"></button>
+    <button type="button" data-status="delivered" aria-pressed="false" data-i18n="f.delivered"></button>
+    <button type="button" data-status="failed" aria-pressed="false" data-i18n="f.failed"></button>
+    <button type="button" data-status="blocked" aria-pressed="false" data-i18n="f.blocked"></button>
+  </div>
+  <div class="seg" role="group" data-i18n-aria-label="work.filter" id="work-filter">
+    <button type="button" data-work="all" aria-pressed="true" data-i18n="w.all"></button>
+    <button type="button" data-work="automated" aria-pressed="false"><span class="work-glyph automated" aria-hidden="true">⚙</span> <span data-i18n="w.automated"></span></button>
+    <button type="button" data-work="generative" aria-pressed="false"><span class="work-glyph generative" aria-hidden="true">✦</span> <span data-i18n="w.generative"></span></button>
+  </div>
+  <label class="field"><span data-i18n="component"></span>
+    <select id="component-filter">
+      <option value="" data-i18n="component.all"></option>
+      <option>intake</option><option>admission-controller</option><option>orchestrator</option>
+      <option>worker</option><option>verifier</option><option>release-manager</option>
+    </select>
+  </label>
+  <label class="field"><span data-i18n="issue"></span>
+    <input id="issue-filter" type="search" data-i18n-placeholder="issue.placeholder" autocomplete="off" spellcheck="false">
+  </label>
+  <label class="field"><span data-i18n="sort"></span>
+    <select id="sort">
+      <option value="recent" data-i18n="sort.recent"></option>
+      <option value="problems" data-i18n="sort.problems"></option>
+    </select>
+  </label>
+  <div class="spacer"></div>
+  <div class="seg" role="group" data-i18n-aria-label="range">
+    <button type="button" data-range="1">1 h</button>
+    <button type="button" data-range="6">6 h</button>
+    <button type="button" data-range="24">24 h</button>
+    <button type="button" data-range="fit" data-i18n="fit"></button>
+  </div>
+  <button type="button" id="follow" class="toggle" aria-pressed="true" data-i18n="follow" data-i18n-title="follow.title"></button>
+</section>
+
+<nav class="funnel" id="funnel" data-i18n-aria-label="funnel.aria"></nav>
+
+<section class="problems" id="problems" hidden aria-labelledby="problems-title">
+  <h2 id="problems-title"><span data-i18n="problems.title"></span> <span class="muted" id="problem-count"></span></h2>
+  <ul id="problem-list"></ul>
+  <button type="button" class="problem-more" id="problem-more" hidden></button>
+</section>
+
+<main class="timeline" id="timeline">
+  <div class="axis-row">
+    <div class="lane-head"><span><span data-i18n="lanes.head"></span> <span class="muted" id="lane-count"></span></span><span class="tz" id="timezone"></span></div>
+    <svg id="axis" class="axis" aria-hidden="true"></svg>
+  </div>
+  <div class="lanes" id="lanes" tabindex="-1">
+    <div class="labels" id="labels" role="list" data-i18n-aria-label="lanes.aria"></div>
+    <svg id="chart" class="chart" role="img" data-i18n-aria-label="chart.aria"></svg>
+  </div>
+  <div class="empty" id="empty" hidden></div>
+  <div class="hint perf" id="perf" hidden></div>
+  <div class="hint" data-i18n="hint"></div>
+</main>
+
+<section class="legend" data-i18n-aria-label="legend">
+  <h2 data-i18n="legend"></h2>
+  <ul id="legend"></ul>
+</section>
+
+<aside class="panel" id="panel" hidden aria-labelledby="panel-title">
+  <div class="panel-head">
+    <h2 id="panel-title"></h2>
+    <button type="button" id="panel-close" data-i18n-aria-label="panel.close">×</button>
+  </div>
+  <div class="panel-meta" id="panel-meta"></div>
+  <div class="breakdown" id="breakdown"></div>
+  <ol class="panel-events" id="panel-events"></ol>
+</aside>
+
+<aside class="feed" id="feed" hidden aria-labelledby="feed-title">
+  <div class="panel-head">
+    <h2 id="feed-title" data-i18n="feed.title"></h2>
+    <button type="button" id="feed-close" data-i18n-aria-label="feed.close">×</button>
+  </div>
+  <div class="feed-filters">
+    <input id="feed-filter" type="search" data-i18n-placeholder="feed.filter" autocomplete="off" spellcheck="false" data-i18n-aria-label="feed.filter.aria">
+    <label class="feed-every"><input type="checkbox" id="feed-every"> <span data-i18n="feed.every"></span></label>
+    <select id="feed-kind" data-i18n-aria-label="feed.kinds">
+      <option value="" data-i18n="feed.allkinds"></option>
+      <option value="problems" data-i18n="feed.problems"></option>
+      <option value="lifecycle" data-i18n="feed.lifecycle"></option>
+    </select>
+  </div>
+  <button type="button" class="feed-new" id="feed-new" hidden></button>
+  <ol class="feed-list" id="feed-list" aria-live="off"></ol>
+</aside>
+
+<div class="tooltip" id="tooltip" role="tooltip" hidden></div>
+<script src="i18n.js"></script>
+<script src="work.js"></script>
+<script src="progress.js"></script>
+<script src="app.js"></script>
+<script src="factory.js"></script>
+</body>
+</html>

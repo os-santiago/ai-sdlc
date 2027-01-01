@@ -9,7 +9,12 @@ milestones that apply to kind pass there (for M5: the kit and installer run on
 kind without kind-specific mechanisms), testing, adjustment and evolution move
 to an OpenShift cluster, where the remaining M5 criteria are validated. Milestones keep their original
 numbers: M3 (the outer loop) was moved after M4 when the inner loop was chosen
-as the v1 core, and M5 (platform portability) was added after it. Status of each capability: [capability matrix](capabilities.md).
+as the v1 core, and M5 (platform portability) was added after it. Status of each capability: [capability matrix](capabilities.md). The long-term coverage target beyond v1 is in the [delivery roadmap](delivery-roadmap.md).
+
+The milestones below are sequenced against the
+[strategic principles](architecture/strategic-principles.md); the
+[principles audit](architecture/principles-audit-2026-11-24.md) maps each
+remaining gap to a phase.
 
 ## M0: Truthful positioning
 
@@ -45,8 +50,12 @@ independent review passed.
 ([evidence](evidence/2026-11-21-generic-inner-loop-e2e.md)). Follow-ups:
 running the repository's tests inside the generator's sandbox, strong
 decisions from a JUnit report (`verification.result.junitPath` is supported;
-the evaluated repository does not emit one yet), and closing the issue from the
-generated pull request.
+the evaluated repository does not emit one yet). The generated pull request
+now closes its issue for manifest repositories (`Closes #N`); the built-in
+references keep `Refs #N` because their outer loop continues after the merge.
+The merge controller checks issue currency only until the merge request is
+sent, so the closure caused by the merge itself cannot stop or quarantine the
+merge run ([merge controller](operations/merge-controller.md)).
 
 ## M2: Repeatable operations
 
@@ -72,6 +81,9 @@ bespoke intervention.
 
 **Accepted when** an external team can reproduce the published results in under
 a day.
+
+The same kit runs the weekly regression battery that gates every release; see
+[regression watch](development/regression-watch.md).
 
 ## M5: Platform portability (v1)
 

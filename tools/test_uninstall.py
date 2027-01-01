@@ -420,7 +420,7 @@ metadata:
 
     def test_delegation_reaches_the_uninstall_entrypoint(self):
         with patch.object(uninstall, 'main', return_value=0) as delegated:
-            install.main(['uninstall', '--cluster', 'test-cluster'])
+            install.main(['uninstall-runtime', '--cluster', 'test-cluster'])
             delegated.assert_called_once_with(['--cluster', 'test-cluster'])
 
 

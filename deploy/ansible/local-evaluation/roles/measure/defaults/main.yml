@@ -1,0 +1,10 @@
+---
+# Count records created at or after this time (ISO 8601); empty: all.
+ai_sdlc_measure_since: ""
+# Where report-<time>.json and report-<time>.md are written.
+ai_sdlc_measure_output_dir: "{{ ai_sdlc_work_dir }}/measurements"
+# Runtime database pod; queried through kubectl exec in a read-only transaction.
+ai_sdlc_measure_namespace: ai-sdlc-runtime
+ai_sdlc_measure_pod: ai-sdlc-postgres-0
+ai_sdlc_measure_database: ai_sdlc
+ai_sdlc_measure_user: ai_sdlc
